@@ -12,7 +12,7 @@ import {
   type AdmissionInput,
   type AdmissionRefusal,
   type AdmissionResult,
-  admit,
+  admitForRouting,
   type RoutingRow,
   type WindowRef,
 } from './admission.js'
@@ -135,6 +135,14 @@ export function decideStickyBreak(input: {
   }
 
   for (const limit of windowReadings(input.quota)) {
+    // Once the reset passes, the old reading cannot confirm exhaustion.
+    // Keep checking the other windows before deciding whether to move the pin.
+    if (
+      typeof limit.resetsAt === 'string' &&
+      Date.parse(limit.resetsAt) <= input.now
+    ) {
+      continue
+    }
     const remaining = limit.remainingPercent
     if (
       typeof remaining === 'number' &&
@@ -436,7 +444,7 @@ export type StickyRoute =
  * admitted row or with no admissible account.
  */
 export function routeSticky(input: StickyRouteInput): StickyRoute {
-  const admission = admit(input)
+  const admission = admitForRouting(input, input.killswitch)
   const admitted = new Map(admission.admitted.map((row) => [row.id, row]))
   const refusals = new Map(admission.refused.map((r) => [r.id, r]))
   const excluded = new Set(admission.excluded.map((row) => row.id))

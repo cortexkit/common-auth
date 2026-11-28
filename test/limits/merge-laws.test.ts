@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { EnvelopeGuard } from '../../src/limits/envelope.js'
+import type { StoredLimitsNamespace } from '../../src/limits/evidence-state.js'
 import type {
   IdentityBinding,
   LimitsCommand,
@@ -66,7 +68,10 @@ function mark(
   }
 }
 
-function clear(snapshot: Snapshot, operationId: string): Command {
+function clear(
+  snapshot: Snapshot,
+  operationId: string,
+): Extract<Command, { type: 'clear' }> {
   return {
     type: 'clear',
     producerId: 'p1',
@@ -258,6 +263,132 @@ describe('timed-mark contribution algebra', () => {
 })
 
 describe('namespace publication and reload', () => {
+  test('a clear removes older weekly evidence and leaves newer short-window evidence', () => {
+    const weekly = { ...target, window: '7d' }
+    const weeklyUntil = now + 7 * 24 * 60 * 60_000
+    const shortUntil = now + 5 * 60_000
+    const initial = empty()
+    const withWeekly = commit(initial, {
+      ...mark(initial, 'weekly', weeklyUntil, 'latest-evidence', now - 3),
+      ...weekly,
+    })
+    const clearBoth: Command = {
+      ...clear(withWeekly, 'clear-both'),
+      keys: [weekly, target],
+      evidenceAt: now - 2,
+    }
+    const withBoth = commit(
+      withWeekly,
+      mark(withWeekly, 'short', shortUntil, 'latest-evidence', now - 1),
+    )
+    const result = applyLimitsCommands(withBoth, [clearBoth], context)
+
+    expect(result.snapshot.tombstones.map(({ key }) => key.window)).toEqual([
+      '7d',
+    ])
+    expect({
+      windowsAfterClear: result.snapshot.marks.map((mark) => mark.key.window),
+      windowsAfterShortReset: reload(result.snapshot, shortUntil + 1).marks.map(
+        (mark) => mark.key.window,
+      ),
+    }).toEqual({ windowsAfterClear: ['5h'], windowsAfterShortReset: [] })
+  })
+
+  test('newer mark evidence survives an older clear in either commit order', () => {
+    const initial = empty()
+    const older = { ...clear(initial, 'older-clear'), evidenceAt: now - 2 }
+    const newer = mark(
+      initial,
+      'newer-mark',
+      now + 60_000,
+      'latest-evidence',
+      now - 1,
+    )
+
+    const markFirst = commit(initial, newer)
+    const clearLast = applyLimitsCommands(markFirst, [older], context)
+    expect(clearLast.outcomes[0]?.reason).toBe('newer-evidence')
+    expect(clearLast.snapshot.marks).toEqual(markFirst.marks)
+
+    const clearFirst = reload(commit(initial, older))
+    const markLast = applyLimitsCommands(clearFirst, [newer], context)
+    const evidence = (snapshot: Snapshot) =>
+      snapshot.marks.flatMap(({ entries }) =>
+        entries.map(({ evidenceAt, until }) => ({ evidenceAt, until })),
+      )
+    expect({
+      status: markLast.outcomes[0]?.status,
+      reason: markLast.outcomes[0]?.reason,
+      evidence: evidence(markLast.snapshot),
+    }).toEqual({
+      status: 'committed',
+      reason: undefined,
+      evidence: evidence(clearLast.snapshot),
+    })
+  })
+
+  test('expired newer evidence does not let a delayed older mark start a hold', () => {
+    const initial = empty()
+    const delayed = mark(
+      initial,
+      'delayed',
+      now + 60 * 60_000,
+      'latest-evidence',
+      now - 2,
+    )
+    const shortUntil = now + 30_000
+    const live = commit(
+      initial,
+      mark(initial, 'newer', shortUntil, 'latest-evidence', now - 1),
+    )
+    const afterExpiry = shortUntil + 1
+    const expired = reload(live, afterExpiry)
+    expect(expired.marks).toEqual([])
+
+    const result = applyLimitsCommands(expired, [delayed], {
+      ...context,
+      now: afterExpiry,
+    })
+    expect({
+      status: result.outcomes[0]?.status,
+      holdDeadlines: result.snapshot.marks.flatMap(({ entries }) =>
+        entries.map(({ until }) => until),
+      ),
+    }).toEqual({ status: 'committed', holdDeadlines: [] })
+
+    const loaded = reload(result.snapshot, afterExpiry)
+    expect(
+      applyLimitsCommands(
+        loaded,
+        [
+          mark(
+            loaded,
+            'old-reading',
+            afterExpiry + 1_000,
+            'latest-evidence',
+            now - 2,
+          ),
+        ],
+        { ...context, now: afterExpiry },
+      ).snapshot.marks,
+    ).toEqual([])
+    expect(
+      applyLimitsCommands(
+        loaded,
+        [
+          mark(
+            loaded,
+            'new-reading',
+            afterExpiry + 1_000,
+            'latest-evidence',
+            afterExpiry,
+          ),
+        ],
+        { ...context, now: afterExpiry },
+      ).snapshot.marks[0]?.entries[0]?.until,
+    ).toBe(afterExpiry + 1_000)
+  })
+
   for (const law of ['overwrite', 'latest-evidence'] as const) {
     test(`${law}: long-short-expiry and long-zero leave no mark through publication and reload`, () => {
       let snapshot = empty()
@@ -442,6 +573,169 @@ describe('namespace publication and reload', () => {
 })
 
 describe('namespace tombstones and bounded history', () => {
+  test('successive clears keep both newer-evidence and newer-revision fences', () => {
+    const initial = empty()
+    const first = commit(initial, {
+      ...clear(initial, 'newer-evidence'),
+      evidenceAt: now - 1,
+    })
+    const second = reload(
+      commit(first, { ...clear(first, 'newer-revision'), evidenceAt: now - 3 }),
+    )
+    expect(second.tombstones.map(({ revision }) => revision)).toEqual([1, 2])
+    for (const [base, evidenceAt, expected] of [
+      [initial, now - 2, 'cleared'],
+      [first, now - 3, 'cleared'],
+      [first, now - 2, undefined],
+    ] as const) {
+      const result = applyLimitsCommands(
+        second,
+        [mark(base, 'delayed', now + 1000, 'latest-evidence', evidenceAt)],
+        context,
+      )
+      expect(result.outcomes[0]?.reason).toBe(expected)
+      expect(result.snapshot.marks).toHaveLength(expected ? 0 : 1)
+    }
+  })
+
+  test('a restored undated fence checks the original observation revision', () => {
+    const initial = empty()
+    const legacy = commit(initial, clear(initial, 'manual'))
+    const later = commit(
+      { ...initial, revision: 1 },
+      {
+        ...clear(initial, 'older-evidence'),
+        evidenceAt: now - 2,
+      },
+    )
+    const withMark = commit(
+      later,
+      mark(initial, 'delayed', now + 1000, 'latest-evidence', now - 1),
+    )
+    expect(withMark.marks[0]?.entries[0]?.baseRevision).toBe(2)
+    expect(
+      reload({
+        ...withMark,
+        tombstones: [...legacy.tombstones, ...withMark.tombstones],
+      }).marks,
+    ).toEqual([])
+  })
+
+  test('schema-1 snapshots without evidence metadata keep legacy fences and expiry behaviour', () => {
+    const initial = empty()
+    const oldClear = { key: { ...target, account }, revision: 2 }
+    const oldSnapshot = { ...initial, revision: 2, tombstones: [oldClear] }
+    const loaded = new EnvelopeGuard(account.namespace).decode(
+      JSON.parse(JSON.stringify(oldSnapshot)),
+    )
+    expect(loaded.replacement).toBeUndefined()
+    expect(loaded.snapshot).toEqual(oldSnapshot)
+
+    const newerButDelayed = mark(
+      initial,
+      'delayed',
+      now + 1000,
+      'latest-evidence',
+      now + 1,
+    )
+    const delayed = applyLimitsCommands(
+      loaded.snapshot!,
+      [newerButDelayed],
+      context,
+    )
+    expect(delayed.outcomes[0]?.reason).toBe('cleared')
+    expect(delayed.snapshot.marks).toEqual([])
+
+    const older = mark(
+      oldSnapshot,
+      'older',
+      now + 1000,
+      'latest-evidence',
+      now - 1,
+    )
+    // The earlier writer expired and dropped the winner, so the new reader
+    // cannot infer any evidence about a key with no surviving history.
+    const afterOldExpiry = { ...oldSnapshot, revision: 3 }
+    expect(
+      applyLimitsCommands(afterOldExpiry, [older], context).snapshot.marks[0]
+        ?.entries[0]?.evidenceAt,
+    ).toBe(now - 1)
+  })
+
+  test('dropping optional metadata retains the published hold and the legacy clear fence', () => {
+    const initial = empty()
+    const cleared = commit(initial, {
+      ...clear(initial, 'dated'),
+      evidenceAt: now - 2,
+    })
+    const newer = mark(initial, 'newer', now + 1000, 'latest-evidence', now - 1)
+    const active = commit(cleared, newer)
+    const archivedKey = { ...target, window: '7d' }
+    const stored: StoredLimitsNamespace<Access> = commit(active, {
+      ...mark(active, 'expired', now, 'latest-evidence'),
+      ...archivedKey,
+    })
+    expect(stored.expiredLatestEvidence).toHaveLength(1)
+
+    // A writer that serializes only fields it knows can lose the new history,
+    // but it still writes the accepted live mark and the original clear fence.
+    const { expiredLatestEvidence, ...legacy } = stored
+    const rewritten = reload({
+      ...legacy,
+      marks: legacy.marks.map((mark) => ({
+        ...mark,
+        entries: mark.entries.map(
+          ({ until, evidenceAt, baseRevision, committedRevision }) => ({
+            until,
+            evidenceAt,
+            baseRevision,
+            committedRevision,
+          }),
+        ),
+      })),
+      tombstones: legacy.tombstones.map(({ key, revision }) => ({
+        key,
+        revision,
+      })),
+    })
+    const legacyResult = applyLimitsCommands(
+      rewritten,
+      [mark(initial, 'stale', now + 10_000, 'latest-evidence', now - 3)],
+      context,
+    )
+    expect(legacyResult.outcomes[0]?.reason).toBe('cleared')
+    expect(legacyResult.snapshot.marks[0]?.entries[0]?.until).toBe(now + 1000)
+    const delayed = {
+      ...mark(initial, 'old-delayed', now + 10_000, 'latest-evidence', now - 3),
+      ...archivedKey,
+    }
+    expect(commit(rewritten, delayed).marks).toHaveLength(2)
+    expect(commit(stored, delayed).marks).toHaveLength(1)
+  })
+
+  test('one key keeps at most one expired winner and bounds its clear history', () => {
+    let snapshot = empty()
+    for (let i = 0; i <= LIMITS_HISTORY_BOUND; i++) {
+      snapshot = commit(snapshot, {
+        ...clear(snapshot, `clear-${i}`),
+        evidenceAt: now - i,
+        cause: 'payment-balance',
+      })
+      snapshot = commit(
+        snapshot,
+        mark(snapshot, `expiry-${i}`, now, 'latest-evidence', now + i),
+      )
+    }
+    const stored: StoredLimitsNamespace<Access> = reload(snapshot)
+    expect(stored.marks).toEqual([])
+    expect(stored.tombstones).toHaveLength(LIMITS_HISTORY_BOUND)
+    expect(stored.operationIds).toHaveLength(LIMITS_HISTORY_BOUND)
+    expect(stored.expiredLatestEvidence).toHaveLength(1)
+    expect(stored.expiredLatestEvidence?.[0]?.entry.evidenceAt).toBe(
+      now + LIMITS_HISTORY_BOUND,
+    )
+  })
+
   test('a restored tombstone removes lower-based entries even if committed later', () => {
     const initial = empty()
     const retained = commit(initial, clear(initial, 'clear'))

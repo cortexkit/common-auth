@@ -12,6 +12,7 @@ import {
   MIN_RESET_HOURS,
   pendingBytesForPins,
   QUOTA_STALENESS_MS,
+  routeOrdered,
   routeSticky,
   type StickySelectionCandidate,
   type StickyStatusClass,
@@ -19,7 +20,15 @@ import {
   snapshotCheckedAt,
   sustainableWindowWeight,
 } from '../../src/routing/index.js'
-import { quotaMap, reading, retired } from '../quota/helpers.js'
+import {
+  at,
+  HOUR,
+  primaryAt,
+  quotaMap,
+  reading,
+  retired,
+  spentBudget,
+} from '../quota/helpers.js'
 import { apiKey, oauth } from './helpers.js'
 
 const now = Date.UTC(2026, 7, 10, 12, 0, 0)
@@ -97,6 +106,27 @@ function select(
   return result
 }
 
+test('a floor-skipped row does not block the last credit-budget path', () => {
+  const a = oauth('A', {
+    ...primaryAt(20),
+    budget: spentBudget(at(30 * 24 * HOUR)),
+  })
+  const b = oauth('B', primaryAt(95))
+  const killswitch = new Map([['B', false]])
+  const route = (rows: readonly (typeof a)[]) => {
+    const input = { rows, now, killswitch }
+    const sticky = routeSticky({ ...input, requestBytes: 10 })
+    return {
+      ordered: routeOrdered(input).order,
+      sticky: sticky.outcome === 'dispatch' ? sticky.accountId : sticky.outcome,
+    }
+  }
+
+  const expected = { ordered: ['A'], sticky: 'A' }
+  expect(route([a])).toEqual(expected)
+  expect(route([a, b])).toEqual(expected)
+})
+
 describe('sustainableWindowWeight', () => {
   test('keeps spendable capacity when the reset is unknown', () => {
     expect(sustainableWindowWeight({ remainingPercent: 40 }, 10, now)).toBe(30)
@@ -150,6 +180,35 @@ describe('snapshotCheckedAt', () => {
 })
 
 describe('decideStickyBreak', () => {
+  test('retains the pin after a 503 when an exhausted reading has reset', () => {
+    const checkedAt = now - 60_000
+    const weekly = projectQuota(primaryAt(100, checkedAt))
+    expect(
+      decideStickyBreak({ quota: weekly, status: 503, now }),
+    ).toMatchObject({
+      action: 'migrate',
+      reason: 'exhausted',
+    })
+
+    const lapsed = quota(0, checkedAt, at(-30_000))
+    expect(
+      decideStickyBreak({ quota: lapsed, status: 503, now }),
+    ).toMatchObject({
+      action: 'retain',
+    })
+  })
+
+  test('skips the longest exhausted window at its exact reset and checks shorter windows', () => {
+    const weekly = { remaining: 0, windowMinutes: 10_080, resetsAt: at(0) }
+    const short = { remaining: 0, windowMinutes: 300, resetsAt: at(HOUR) }
+    expect(
+      decideStickyBreak({ quota: twoWindows(weekly, short), status: 503, now }),
+    ).toMatchObject({
+      action: 'migrate',
+      window: { scope: 'all', label: 'secondary' },
+    })
+  })
+
   test.each([
     {
       name: 'migrates permanent authorization failures before quota ignorance',

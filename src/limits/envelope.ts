@@ -1,4 +1,8 @@
 import type { LimitsRecoveryLogger } from './envelope-loss.js'
+import type {
+  ExpiredLatestEvidence,
+  StoredLimitsNamespace,
+} from './evidence-state.js'
 import type { LimitsNamespace } from './namespace.js'
 
 export type LimitsAbandonReason = 'conflict' | 'unsupported'
@@ -69,6 +73,17 @@ function key(value: unknown, namespace: string): boolean {
       (scope.kind === 'model' && typeof scope.model === 'string'))
   )
 }
+function timedEntry(entry: unknown): boolean {
+  return (
+    record(entry) &&
+    cause(entry.cause) &&
+    finite(entry.until) &&
+    finite(entry.evidenceAt) &&
+    revision(entry.baseRevision) &&
+    revision(entry.committedRevision)
+  )
+}
+
 function validEnvelope(
   value: Record<string, unknown>,
   namespace: string,
@@ -86,16 +101,7 @@ function validEnvelope(
         ['latest-evidence', 'max-until', 'overwrite'].includes(
           mark.mergeLaw as string,
         ) &&
-        arrayOf(
-          mark.entries,
-          (entry) =>
-            record(entry) &&
-            cause(entry.cause) &&
-            finite(entry.until) &&
-            finite(entry.evidenceAt) &&
-            revision(entry.baseRevision) &&
-            revision(entry.committedRevision),
-        ),
+        arrayOf(mark.entries, timedEntry),
     ) &&
     arrayOf(
       value.tombstones,
@@ -122,6 +128,28 @@ function validEnvelope(
         revision(access.committedRevision),
     )
   )
+}
+
+function decodeSnapshot(
+  value: Record<string, unknown>,
+  namespace: string,
+): LimitsNamespace {
+  if (value.expiredLatestEvidence === undefined)
+    return value as unknown as LimitsNamespace
+  const { expiredLatestEvidence, ...base } = value
+  // Optional history cannot prevent a schema-1 reader from loading the live
+  // marks. If it is absent or invalid, there is no expiry evidence to apply.
+  const history = Array.isArray(expiredLatestEvidence)
+    ? expiredLatestEvidence.filter(
+        (item): item is ExpiredLatestEvidence =>
+          record(item) && key(item.key, namespace) && timedEntry(item.entry),
+      )
+    : []
+  const snapshot: StoredLimitsNamespace = {
+    ...(base as unknown as LimitsNamespace),
+    ...(history.length ? { expiredLatestEvidence: history } : {}),
+  }
+  return snapshot
 }
 
 /** Public calls and background envelope-loss repairs share one replacement allowance. */
@@ -154,7 +182,8 @@ export class EnvelopeGuard {
     )
       replacement = 'foreign-namespace'
     else if (!validEnvelope(value, this.namespace)) replacement = 'malformed'
-    if (!replacement) return { snapshot: value as LimitsNamespace }
+    if (!replacement && record(value))
+      return { snapshot: decodeSnapshot(value, this.namespace) }
     if (this.replaced) {
       this.terminal = new LimitsEnvelopeConflictError()
       throw this.terminal

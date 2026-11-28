@@ -225,6 +225,13 @@ function judgeStageOne(
 
 /** Runs both admission stages over `input.rows`. */
 export function admit(input: AdmissionInput): AdmissionResult {
+  return admitForRouting(input)
+}
+
+export function admitForRouting(
+  input: AdmissionInput,
+  killswitch?: ReadonlyMap<string, boolean>,
+): AdmissionResult {
   const scope = input.scope ?? ALL_SCOPE
   const requiredLabels = input.requiredLabels ?? DEFAULT_REQUIRED_LABELS
   const excluded: AdmissionExclusion[] = []
@@ -275,13 +282,17 @@ export function admit(input: AdmissionInput): AdmissionResult {
       return reset ? [[row.id, reset] as const] : []
     }),
   )
-  const lastPath = spent.size > 0 && spent.size === survivors.length
+  // Keep quota diagnostics and refresh pulls for every row, but a row the
+  // killswitch ruled out cannot take traffic from a spent-budget row.
+  const serving = survivors.filter((row) => killswitch?.get(row.id) !== false)
+  const lastPath =
+    serving.length > 0 && serving.every((row) => spent.has(row.id))
   const admitted: AdmittedRow[] = []
   for (const row of survivors) {
     const reset = spent.get(row.id)
     if (reset === undefined) {
       admitted.push(row)
-    } else if (lastPath) {
+    } else if (lastPath && killswitch?.get(row.id) !== false) {
       admitted.push({ ...row, lastPath: true })
     } else {
       refused.push({ id: row.id, stage: 2, reason: 'budget-spent', ...reset })

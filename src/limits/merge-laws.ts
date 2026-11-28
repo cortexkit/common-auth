@@ -1,3 +1,4 @@
+import { observedBaseRevision } from './evidence-state.js'
 import type { MergeLaw } from './marker.js'
 
 export interface TimedMarkEntry {
@@ -15,15 +16,23 @@ export function mergeTimedMarkEntries(
   now: number,
   clearRevision = 0,
 ): readonly TimedMarkEntry[] {
-  const candidates = entries.filter((e) => e.baseRevision >= clearRevision)
+  const candidates = entries.filter(
+    (e) => observedBaseRevision(e) >= clearRevision,
+  )
   if (law !== 'max-until') {
-    const winner = candidates.reduce<TimedMarkEntry | undefined>((best, e) => {
-      if (!best) return e
-      if (law === 'latest-evidence' && e.evidenceAt !== best.evidenceAt) {
-        return e.evidenceAt > best.evidenceAt ? e : best
-      }
-      return e.committedRevision > best.committedRevision ? e : best
-    }, undefined)
+    const winner =
+      law === 'latest-evidence'
+        ? candidates.reduce<TimedMarkEntry | undefined>(
+            latestEvidenceWinner,
+            undefined,
+          )
+        : candidates.reduce<TimedMarkEntry | undefined>(
+            (best, entry) =>
+              !best || entry.committedRevision > best.committedRevision
+                ? entry
+                : best,
+            undefined,
+          )
     return winner && now < winner.until ? [winner] : []
   }
 
@@ -35,14 +44,25 @@ export function mergeTimedMarkEntries(
           (other, j) =>
             j !== i &&
             other.until >= e.until &&
-            other.baseRevision >= e.baseRevision &&
+            observedBaseRevision(other) >= observedBaseRevision(e) &&
             (other.until > e.until ||
-              other.baseRevision > e.baseRevision ||
+              observedBaseRevision(other) > observedBaseRevision(e) ||
               other.committedRevision > e.committedRevision ||
               (other.committedRevision === e.committedRevision && j < i)),
         ),
     )
     .sort((a, b) => a.committedRevision - b.committedRevision)
+}
+
+export function latestEvidenceWinner<T extends TimedMarkEntry>(
+  best: T | undefined,
+  entry: T,
+): T {
+  if (!best) return entry
+  if (entry.evidenceAt !== best.evidenceAt) {
+    return entry.evidenceAt > best.evidenceAt ? entry : best
+  }
+  return entry.committedRevision > best.committedRevision ? entry : best
 }
 
 export interface AccessOrder {

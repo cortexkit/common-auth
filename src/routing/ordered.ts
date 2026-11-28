@@ -4,7 +4,7 @@
 import {
   type AdmissionInput,
   type AdmissionResult,
-  admit,
+  admitForRouting,
 } from './admission.js'
 
 export type RoutingMode = 'ordered' | 'sticky-balanced'
@@ -70,7 +70,7 @@ export interface OrderedRoute {
 }
 
 export function routeOrdered(input: OrderedRouteInput): OrderedRoute {
-  const admission = admit(input)
+  const admission = admitForRouting(input, input.killswitch)
   const admitted = new Set(admission.admitted.map((row) => row.id))
   const order = orderForPlacement(
     input.rows.map((row) => row.id),

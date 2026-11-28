@@ -1,14 +1,14 @@
 import { AsyncResource } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import type { StoredLimitsNamespace } from './evidence-state.js'
 import { mergeAccessState } from './merge-laws.js'
 import {
-  clearTombstoneId,
+  clearDominates,
   createLimitsNamespace,
   type LimitsNamespace,
   pruneLimitsNamespace,
   timedMarkKeyId,
-  tombstoneCoversCause,
 } from './namespace.js'
 
 const detached = new AsyncResource('common-auth-limits-recovery')
@@ -112,8 +112,7 @@ export class EnvelopeHistory {
             !present.tombstones.some(
               (current) =>
                 timedMarkKeyId(current.key) === timedMarkKeyId(clear.key) &&
-                tombstoneCoversCause(current, clear.cause) &&
-                current.revision >= clear.revision,
+                clearDominates(current, clear),
             ),
         ),
     )
@@ -130,9 +129,12 @@ export class EnvelopeHistory {
     const current =
       present ??
       createLimitsNamespace(namespace, this.missingGeneration ?? randomUUID())
-    const sources = [...this.retained(previous), current]
+    const sources: StoredLimitsNamespace[] = [
+      ...this.retained(previous),
+      current,
+    ]
     const marks = new Map<string, LimitsNamespace['marks'][number]>()
-    const tombstones = new Map<string, LimitsNamespace['tombstones'][number]>()
+    const tombstones: LimitsNamespace['tombstones'][number][] = []
     const operations = new Map<
       string,
       LimitsNamespace['operationIds'][number]
@@ -158,9 +160,7 @@ export class EnvelopeHistory {
           )
       }
       for (const clear of source.tombstones) {
-        const id = clearTombstoneId(clear)
-        const old = tombstones.get(id)
-        if (!old || old.revision < clear.revision) tombstones.set(id, clear)
+        tombstones.push(clear)
         highest = Math.max(highest, clear.revision)
       }
       for (const op of source.operationIds) {
@@ -182,17 +182,18 @@ export class EnvelopeHistory {
       throw new Error('limits-revision-exhausted')
     // The barrier rejects observations predating even a clear this process never
     // saw. Retain entry base revisions so a later restored clear can remove them.
-    return pruneLimitsNamespace(
-      {
-        ...current,
-        revision,
-        lowWatermark: revision,
-        marks: [...marks.values()],
-        tombstones: [...tombstones.values()],
-        operationIds: [...operations.values()],
-        access: [...access.values()],
-      },
-      now,
-    )
+    const recovered: StoredLimitsNamespace = {
+      ...current,
+      revision,
+      lowWatermark: revision,
+      marks: [...marks.values()],
+      tombstones,
+      expiredLatestEvidence: sources.flatMap(
+        (source) => source.expiredLatestEvidence ?? [],
+      ),
+      operationIds: [...operations.values()],
+      access: [...access.values()],
+    }
+    return pruneLimitsNamespace(recovered, now)
   }
 }

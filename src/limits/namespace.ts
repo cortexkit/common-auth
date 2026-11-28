@@ -1,13 +1,26 @@
+import {
+  clearEvidenceTime,
+  type ExpiredLatestEvidence,
+  observedBaseRevision,
+  type StoredClearTombstone,
+  type StoredLimitsNamespace,
+  type StoredTimedMarkEntry,
+} from './evidence-state.js'
 import type { AuthorizeCredentialEpoch, IdentityBinding } from './identity.js'
 import { validateIdentityFence } from './identity.js'
 import type { LimitMarkCause, MergeLaw } from './marker.js'
 import type { AccessOrder, TimedMarkEntry } from './merge-laws.js'
-import { mergeAccessState, mergeTimedMarkEntries } from './merge-laws.js'
+import {
+  latestEvidenceWinner,
+  mergeAccessState,
+  mergeTimedMarkEntries,
+} from './merge-laws.js'
 import { sameAccount } from './request-history.js'
 import type { Scope } from './scope.js'
 import type { AccountKey } from './signal.js'
 
 export const LIMITS_HISTORY_BOUND = 1024
+// Expired winner history below is separate: at most one entry per timed-mark key.
 
 export interface MarkTarget {
   readonly scope: Scope
@@ -45,10 +58,6 @@ export function tombstoneCoversCause(
   cause: LimitMarkCause | undefined,
 ): boolean {
   return storedCause(clear.cause) === undefined || clear.cause === cause
-}
-
-export function clearTombstoneId(clear: ClearTombstone): string {
-  return JSON.stringify([timedMarkKeyId(clear.key), storedCause(clear.cause)])
 }
 
 export interface CommittedOperation {
@@ -180,11 +189,83 @@ function operationId(op: CommittedOperation | CommandBase): string {
   return JSON.stringify([op.producerId, op.operationId])
 }
 
+function clearFencesEntry(
+  clear: ClearTombstone,
+  entry: StoredTimedMarkEntry,
+): boolean {
+  return (
+    observedBaseRevision(entry) < clear.revision &&
+    tombstoneCoversCause(clear, entry.cause) &&
+    !(entry.evidenceAt > clearEvidenceTime(clear))
+  )
+}
+
+export function clearDominates(a: ClearTombstone, b: ClearTombstone): boolean {
+  return (
+    a.revision >= b.revision &&
+    tombstoneCoversCause(a, b.cause) &&
+    clearEvidenceTime(a) >= clearEvidenceTime(b)
+  )
+}
+
+function undominatedClears(clears: ClearTombstone[]): ClearTombstone[] {
+  if (clears.length < 2) return clears
+  // A later fence may cover newer revisions but older evidence. Scan newest
+  // revision first, keeping both unless one covers everything the other does.
+  clears.sort(
+    (a, b) =>
+      b.revision - a.revision ||
+      Number(a.cause !== undefined) - Number(b.cause !== undefined) ||
+      (clearEvidenceTime(a) > clearEvidenceTime(b)
+        ? -1
+        : Number(clearEvidenceTime(a) < clearEvidenceTime(b))),
+  )
+  const evidence = new Map<LimitMarkCause | undefined, number>()
+  return clears.filter((clear) => {
+    const time = clearEvidenceTime(clear)
+    if (
+      time <=
+      Math.max(
+        evidence.get(undefined) ?? -Infinity,
+        evidence.get(clear.cause) ?? -Infinity,
+      )
+    ) {
+      return false
+    }
+    evidence.set(clear.cause, time)
+    return true
+  })
+}
+
+function normalizeStoredBase(
+  entry: StoredTimedMarkEntry,
+  fences: readonly ClearTombstone[],
+): StoredTimedMarkEntry {
+  const baseRevision = fences.reduce(
+    (base, clear) =>
+      tombstoneCoversCause(clear, entry.cause)
+        ? Math.max(base, clear.revision)
+        : base,
+    entry.baseRevision,
+  )
+  // Older readers prune by stored base alone. Raise it only for an entry
+  // whose evidence really is newer than the clear; keep the observed base so
+  // a restored fence can still be checked against the original observation.
+  return baseRevision === entry.baseRevision
+    ? entry
+    : {
+        ...entry,
+        baseRevision,
+        observedBaseRevision: observedBaseRevision(entry),
+      }
+}
+
 /** Apply tombstones before compacting them; the watermark then fences delayed commands. */
 export function pruneLimitsNamespace<T>(
   snapshot: LimitsNamespace<T>,
   now: number,
 ): LimitsNamespace<T> {
+  const { expiredLatestEvidence, ...base }: StoredLimitsNamespace<T> = snapshot
   const clears = new Map<string, ClearTombstone[]>()
   for (const clear of snapshot.tombstones) {
     const id = timedMarkKeyId(clear.key)
@@ -192,22 +273,57 @@ export function pruneLimitsNamespace<T>(
     if (list) list.push(clear)
     else clears.set(id, [clear])
   }
+  for (const [id, fences] of clears) clears.set(id, undominatedClears(fences))
+  const expired = new Map<string, ExpiredLatestEvidence>()
+  for (const record of expiredLatestEvidence ?? []) {
+    const id = timedMarkKeyId(record.key)
+    if (
+      clears.get(id)?.some((clear) => clearFencesEntry(clear, record.entry))
+    ) {
+      continue
+    }
+    if (
+      latestEvidenceWinner(expired.get(id)?.entry, record.entry) ===
+      record.entry
+    ) {
+      expired.set(id, record)
+    }
+  }
   const marks = snapshot.marks.flatMap((mark) => {
-    const fences = clears.get(timedMarkKeyId(mark.key))
-    const entries = mergeTimedMarkEntries(
-      mark.mergeLaw,
-      fences
-        ? mark.entries.filter(
-            (entry) =>
-              !fences.some(
-                (clear) =>
-                  tombstoneCoversCause(clear, entry.cause) &&
-                  entry.baseRevision < clear.revision,
-              ),
-          )
-        : mark.entries,
-      now,
-    )
+    const id = timedMarkKeyId(mark.key)
+    const fences = clears.get(id)
+    const candidates = fences
+      ? mark.entries.filter(
+          (entry) => !fences.some((clear) => clearFencesEntry(clear, entry)),
+        )
+      : mark.entries
+    let entries: readonly TimedMarkEntry[]
+    if (mark.mergeLaw === 'latest-evidence') {
+      const previous = expired.get(id)?.entry
+      const winner = candidates.reduce<TimedMarkEntry | undefined>(
+        latestEvidenceWinner,
+        previous,
+      )
+      if (!winner || winner === previous) return []
+      if (!(now < winner.until)) {
+        // Expiry ends the hold, not the evidence order. A delayed loser must
+        // not create a hold just because the winner no longer has one.
+        if (
+          now >= winner.until &&
+          Number.isFinite(winner.until) &&
+          Number.isFinite(winner.evidenceAt)
+        ) {
+          expired.set(id, { key: mark.key, entry: winner })
+        }
+        return []
+      }
+      expired.delete(id)
+      entries = [winner]
+    } else {
+      entries = mergeTimedMarkEntries(mark.mergeLaw, candidates, now)
+    }
+    if (fences?.length)
+      entries = entries.map((entry) => normalizeStoredBase(entry, fences))
     return entries.length ? [{ ...mark, entries }] : []
   })
   let lowWatermark = snapshot.lowWatermark
@@ -221,16 +337,18 @@ export function pruneLimitsNamespace<T>(
     }
     return ordered.slice(count)
   }
-  const tombstones = compact(snapshot.tombstones)
+  const tombstones = compact([...clears.values()].flat())
   const operationIds = compact(snapshot.operationIds)
-  return {
-    ...snapshot,
+  const pruned: StoredLimitsNamespace<T> = {
+    ...base,
     revision: Math.max(snapshot.revision, lowWatermark),
     marks,
     tombstones,
     operationIds,
     lowWatermark,
+    ...(expired.size ? { expiredLatestEvidence: [...expired.values()] } : {}),
   }
+  return pruned
 }
 
 /** Pure transaction body; load namespace state and identity bindings under one lock. */
@@ -287,19 +405,27 @@ export function applyLimitsCommands<T>(
     }
     const account = authoritative.account
     const revision = snapshot.revision + 1
+    const stored: StoredLimitsNamespace<T> = snapshot
     let marks = [...snapshot.marks]
-    let tombstones = [...snapshot.tombstones]
+    const tombstones = [...snapshot.tombstones]
     let access = [...snapshot.access]
     if (command.type === 'mark') {
       const key = { account, scope: command.scope, window: command.window }
       const id = timedMarkKeyId(key)
       const previous = marks.find((m) => timedMarkKeyId(m.key) === id)
+      const entry: TimedMarkEntry = {
+        until: command.until,
+        evidenceAt: command.evidenceAt,
+        baseRevision: command.baseRevision,
+        committedRevision: revision,
+        ...(storedCause(command.cause) === undefined
+          ? {}
+          : { cause: command.cause }),
+      }
       if (
         tombstones.some(
           (clear) =>
-            command.baseRevision < clear.revision &&
-            tombstoneCoversCause(clear, command.cause) &&
-            timedMarkKeyId(clear.key) === id,
+            timedMarkKeyId(clear.key) === id && clearFencesEntry(clear, entry),
         )
       ) {
         reject('cleared')
@@ -309,69 +435,70 @@ export function applyLimitsCommands<T>(
         reject('merge-law-conflict')
         continue
       }
-      const entries = mergeTimedMarkEntries(
-        command.mergeLaw,
-        [
-          ...(previous?.entries ?? []),
-          {
-            until: command.until,
-            evidenceAt: command.evidenceAt,
-            baseRevision: command.baseRevision,
-            committedRevision: revision,
-            ...(command.cause === 'rate-limit' ||
-            command.cause === 'payment-balance'
-              ? { cause: command.cause }
-              : {}),
-          },
-        ],
-        context.now,
-      )
       marks = marks.filter((m) => timedMarkKeyId(m.key) !== id)
-      if (entries.length)
-        marks.push({ key, mergeLaw: command.mergeLaw, entries })
+      marks.push({
+        key,
+        mergeLaw: command.mergeLaw,
+        entries: [...(previous?.entries ?? []), entry],
+      })
     } else if (command.type === 'clear') {
       const cause = storedCause(command.cause)
+      const evidenceAt = command.evidenceAt
+      const marksById = new Map(
+        marks.map((mark) => [timedMarkKeyId(mark.key), mark]),
+      )
+      const expiredById = new Map(
+        stored.expiredLatestEvidence?.map((record) => [
+          timedMarkKeyId(record.key),
+          record.entry,
+        ]),
+      )
+      let skippedNewerEvidence = false
       const keys = command.keys
         .map((key) => ({ ...key, account }))
-        .filter(
-          (key) =>
-            command.cause === undefined ||
-            !marks.some(
-              (mark) =>
-                timedMarkKeyId(mark.key) === timedMarkKeyId(key) &&
-                mark.entries.some((entry) => entry.cause !== command.cause),
-            ),
-        )
+        .filter((key) => {
+          const id = timedMarkKeyId(key)
+          const entries = marksById.get(id)?.entries ?? []
+          if (
+            command.cause !== undefined &&
+            entries.some((entry) => entry.cause !== command.cause)
+          )
+            return false
+          const expired = expiredById.get(id)
+          // The same observation can be stale for one window and fresh for
+          // another. Only remove marks and publish fences for the fresh keys.
+          if (
+            evidenceAt !== undefined &&
+            (entries.some((entry) => entry.evidenceAt > evidenceAt) ||
+              (expired &&
+                (command.cause === undefined ||
+                  expired.cause === command.cause) &&
+                expired.evidenceAt > evidenceAt))
+          ) {
+            skippedNewerEvidence = true
+            return false
+          }
+          return true
+        })
       const ids = new Set(keys.map(timedMarkKeyId))
-      const evidenceAt = command.evidenceAt
-      if (
-        evidenceAt !== undefined &&
-        marks.some(
-          (m) =>
-            ids.has(timedMarkKeyId(m.key)) &&
-            m.entries.some((e) => e.evidenceAt > evidenceAt),
-        )
-      ) {
+      if (ids.size === 0 && skippedNewerEvidence) {
         reject('newer-evidence')
         continue
       }
       marks = marks.filter((m) => !ids.has(timedMarkKeyId(m.key)))
-      // Keep earlier fences for other causes, including an earlier all-cause clear.
-      // Replacing them would either lose a fence or extend it to unrelated evidence.
-      tombstones = tombstones.filter(
-        (t) =>
-          !ids.has(timedMarkKeyId(t.key)) ||
-          (cause !== undefined && t.cause !== cause),
-      )
       // A clear enumerates covered keys, not all scopes on the account.
       for (const key of new Map(
         keys.map((k) => [timedMarkKeyId(k), k]),
       ).values()) {
-        tombstones.push({
+        const fence: StoredClearTombstone = {
           key,
           revision,
           ...(cause === undefined ? {} : { cause }),
-        })
+          ...(evidenceAt !== undefined && Number.isFinite(evidenceAt)
+            ? { evidenceAt }
+            : {}),
+        }
+        tombstones.push(fence)
       }
     } else {
       const incoming: NamespaceAccess<T> = {
@@ -389,17 +516,15 @@ export function applyLimitsCommands<T>(
       operationId: command.operationId,
       revision,
     }
-    snapshot = pruneLimitsNamespace(
-      {
-        ...snapshot,
-        revision,
-        marks,
-        tombstones,
-        access,
-        operationIds: [...snapshot.operationIds, op],
-      },
-      context.now,
-    )
+    const pending: StoredLimitsNamespace<T> = {
+      ...stored,
+      revision,
+      marks,
+      tombstones,
+      access,
+      operationIds: [...snapshot.operationIds, op],
+    }
+    snapshot = pruneLimitsNamespace(pending, context.now)
     outcomes.push({ ...op, status: 'committed' })
   }
   return { snapshot, outcomes }
