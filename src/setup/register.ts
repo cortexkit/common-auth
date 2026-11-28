@@ -368,6 +368,13 @@ export async function registerOpenCode(
     typeof beforeWrite === 'function'
       ? new SetupProcessGuard(beforeWrite)
       : beforeWrite
+  await publishOpenCodeRegistration(writes, guard)
+}
+
+export async function publishOpenCodeRegistration(
+  writes: readonly PlannedWrite[],
+  guard?: Pick<SetupProcessGuard, 'check' | 'step'>,
+): Promise<void> {
   for (const write of writes) {
     if (!write.changed) continue
     await writeHostConfigAtomic(write.path, write.content, {

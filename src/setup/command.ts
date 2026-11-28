@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { select } from '../auth-menu/select.js'
 import {
   isInteractive,
@@ -28,9 +29,10 @@ import { SetupProcessGuard } from './process-guard.js'
 import { selectSetupHosts } from './prompts.js'
 import {
   planOpenCodeRegistration,
-  registerOpenCode,
+  publishOpenCodeRegistration,
   registerPi,
 } from './register.js'
+import { acquireSetupLock } from './setup-lock.js'
 import type {
   OpenCodeGeneration,
   SetupCallbackContext,
@@ -384,29 +386,49 @@ export async function runSetup(
           await guard.step(() => plugin.signInLocal(host, context))
         }
         if (options.enrollOnly) continue
-        if (plugin.beforeRegister) {
-          // Registration callbacks may write provider-specific files.
-          await guard.check({ reuse: true })
-          await guard.step(() => plugin.beforeRegister?.(host, mode, context))
-        }
-        if (host === 'opencode') {
-          // Sign-in and callbacks can take minutes. Re-read and validate the configs
-          // now so the edit includes changes saved while setup was waiting.
-          await registerOpenCode(
-            planOpenCodeRegistration(plugin, generation, io),
-            guard,
-          )
-        } else {
-          // Pi's CLI writes its plugin registration.
-          await guard.check({ reuse: true })
-          await guard.step(() =>
-            registerPi(plugin, detection.pi.executable as string, io),
-          )
-        }
-        if (plugin.migrate) {
-          // Migration is a plugin callback and may write host credentials.
-          await guard.check({ reuse: true })
-          await guard.step(() => plugin.migrate?.(host, context))
+        // A browser or vault approval can take minutes. Only lock the host
+        // profile for registration and migration, after sign-in has finished.
+        const lock = await acquireSetupLock(detection[host].directory, {
+          now: io.now,
+          // An editor could start while setup is waiting for the other writer.
+          wait: (ms) => guard.step(() => (io.wait ?? delay)(ms)),
+        })
+        try {
+          const registrationGuard = {
+            async check() {
+              await guard.check({ reuse: true })
+              // A process check can take time; verify the lease after it,
+              // immediately before the callback or config publication.
+              await lock.assertOwned()
+            },
+            step: guard.step.bind(guard),
+          }
+          if (plugin.beforeRegister) {
+            // Registration callbacks may write provider-specific files.
+            await registrationGuard.check()
+            await guard.step(() => plugin.beforeRegister?.(host, mode, context))
+          }
+          if (host === 'opencode') {
+            // Plan under the lease so the edit includes changes registered by
+            // another setup while this one was signing in or waiting for it.
+            await publishOpenCodeRegistration(
+              planOpenCodeRegistration(plugin, generation, io),
+              registrationGuard,
+            )
+          } else {
+            // Pi's CLI writes its plugin registration.
+            await registrationGuard.check()
+            await guard.step(() =>
+              registerPi(plugin, detection.pi.executable as string, io),
+            )
+          }
+          if (plugin.migrate) {
+            // Migration is a plugin callback and may write host credentials.
+            await registrationGuard.check()
+            await guard.step(() => plugin.migrate?.(host, context))
+          }
+        } finally {
+          await lock.release()
         }
       }
     } catch (error) {

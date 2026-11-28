@@ -210,16 +210,21 @@ describe('setup local registration', () => {
   })
 
   test('normal and dry runs report the existing entry and warn about npm duplicates', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'common-auth-setup-local-'))
+    roots.push(root)
+    const configDir = join(root, 'opencode')
+    const configFile = join(configDir, 'opencode.jsonc')
     for (const dryRun of [false, true]) {
       for (const duplicate of [false, true]) {
         const io = fakeIO()
+        io.env = { ...io.env, OPENCODE_CONFIG_DIR: configDir }
         io.files.set('/bin/opencode', '')
         io.files.set('/build/auth/package.json', JSON.stringify({ name: pkg }))
         const text = JSON.stringify({
           plugin: [{ package: '/build/auth', options: { flag: true } }],
           plugins: duplicate ? [`${pkg}@0.1`] : ['keep@1'],
         })
-        io.files.set('/home/test/.config/opencode/opencode.jsonc', text)
+        io.files.set(configFile, text)
         const term = terminal()
         await runSetup(
           plugin(),
@@ -232,9 +237,7 @@ describe('setup local registration', () => {
           ],
           { ...io, terminal: term },
         )
-        expect(io.files.get('/home/test/.config/opencode/opencode.jsonc')).toBe(
-          text,
-        )
+        expect(io.files.get(configFile)).toBe(text)
         const output = term.lines.join('')
         expect(output).toContain(
           'already registered from {"package":"/build/auth","options":{"flag":true}}',

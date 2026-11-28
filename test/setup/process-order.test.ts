@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdtemp, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import * as enrollmentClient from '@cortexkit/claustrum-client'
@@ -8,6 +8,7 @@ import {
   hostEnrollmentPaths,
 } from '../../src/claustrum/enrollment.js'
 import type { ClaustrumEnrollmentConnection } from '../../src/claustrum/index.js'
+import { acquireRefreshFileLock } from '../../src/fs/refresh-file-lock.js'
 import { runSetup } from '../../src/setup/command.js'
 import * as configWrite from '../../src/setup/config-write.js'
 import { ProcessFenceViolationError } from '../../src/setup/process-fence.js'
@@ -176,6 +177,111 @@ describe('setup ordered process checks', () => {
       'callback:migrate:opencode',
     ])
     assertGuarded(events)
+  })
+
+  test('setup runs for the same profile do not overlap migration callbacks', async () => {
+    const events: string[] = []
+    const { p, io, root } = await fixture([])
+    const link = join(root, 'profile-link')
+    await mkdir(io.env.OPENCODE_CONFIG_DIR)
+    await symlink(io.env.OPENCODE_CONFIG_DIR, link, 'junction')
+    const firstEntered = Promise.withResolvers<void>()
+    const secondEntered = Promise.withResolvers<void>()
+    const secondWaiting = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    p.migrate = async () => {
+      events.push('start')
+      if (events.length === 1) firstEntered.resolve()
+      else secondEntered.resolve()
+      await release.promise
+      events.push('end')
+    }
+
+    const args = ['--yes', '--login', '--opencode=2']
+    const first = runSetup(p, args, io)
+    await Promise.race([firstEntered.promise, first])
+    expect(events).toEqual(['start'])
+
+    let now = 0
+    const second = runSetup(p, args, {
+      ...io,
+      terminal: terminal(),
+      // A second command can reach the same profile via a directory link.
+      env: { ...io.env, OPENCODE_CONFIG_DIR: link },
+      fs: { ...io.fs, isDirectory: (file) => file === link },
+      now: () => now,
+      async wait(ms) {
+        secondWaiting.resolve()
+        await first
+        now += ms
+      },
+    })
+    try {
+      // Release the first run only after the second either waits for it or
+      // incorrectly enters migration while the first callback is still running.
+      await Promise.race([secondEntered.promise, secondWaiting.promise, second])
+    } finally {
+      release.resolve()
+      await Promise.all([first, second])
+    }
+    expect(events).toEqual(['start', 'end', 'start', 'end'])
+  })
+
+  test('a held profile lock refuses setup after five seconds without writing host files', async () => {
+    const events: string[] = []
+    const { p, io } = await fixture(events)
+    const held = await acquireRefreshFileLock({
+      path: io.env.OPENCODE_CONFIG_DIR,
+      name: 'setup',
+      ttlMs: 30_000,
+      renew: true,
+    })
+    if (!held) throw new Error('Could not lock the test profile.')
+
+    let now = 0
+    recordWrites(events)
+    try {
+      await expect(
+        runSetup(p, ['--yes', '--login', '--opencode=2'], {
+          ...io,
+          now: () => now,
+          async wait(ms) {
+            now += ms
+          },
+        }),
+      ).rejects.toThrow(
+        'Another setup is already running for this profile. Run setup again when it finishes.',
+      )
+      expect(now).toBe(5000)
+      // Sign-in can complete while another setup owns the lease, but no
+      // registration hook, publication, or migration can start.
+      expect(events).toEqual([
+        'check',
+        'callback:beforeSignIn:opencode',
+        'check',
+        'callback:signInLocal:opencode',
+        'browser',
+      ])
+    } finally {
+      await held.release()
+    }
+  })
+
+  test('a failed migration releases the profile lock for the next setup', async () => {
+    const { p, io } = await fixture([])
+    const args = ['--yes', '--login', '--opencode=2']
+    let migrations = 0
+    const failure = new Error('Migration failed.')
+    p.migrate = async () => {
+      if (++migrations === 1) throw failure
+    }
+    const failOnWait = async () => {
+      throw new Error('An exited setup must not hold the profile lock.')
+    }
+
+    await expect(runSetup(p, args, io)).rejects.toBe(failure)
+    await runSetup(p, args, { ...io, terminal: terminal(), wait: failOnWait })
+    expect(migrations).toBe(2)
   })
 
   test('vault pending then approved keeps the per-tick and token-write checks', async () => {
