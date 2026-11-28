@@ -205,18 +205,59 @@ test('C: a watched standalone poll installs a reorder written to the roster file
   await s.startWatching()
   const before = s.consumer.snapshot()!
   expect(before.rows.map((row) => row.accountIdentity)).toEqual(['A', 'B'])
-  const reversed = before.rows.map((row) => row.routeId).reverse()
-  await reorderVaultRoster(s.rosterPath, reversed)
+  const initialOrder = before.rows.map((row) => row.routeId)
+  await reorderVaultRoster(s.rosterPath, initialOrder.toReversed())
   const onDisk = await readVaultRoster(s.rosterPath)
   expect(onDisk?.view).toBe(before.view)
   expect(onDisk?.rows.map((row) => row.accountIdentity)).toEqual(['B', 'A'])
 
   await s.pollOnce()
 
-  expect(s.listCount()).toBe(1)
   expect(s.consumer.snapshot()?.rows.map((row) => row.accountIdentity)).toEqual(
     ['B', 'A'],
   )
+
+  await reorderVaultRoster(s.rosterPath, initialOrder)
+  await s.pollOnce()
+
+  expect(s.consumer.snapshot()?.rows.map((row) => row.accountIdentity)).toEqual(
+    ['A', 'B'],
+  )
+  expect(s.listCount()).toBe(1)
+})
+
+test('unchanged watched polls skip full roster reads and clones after the first tick', async () => {
+  const s = await standalone()
+  await s.startWatching()
+  const reads = spyOn(privateFiles, 'readPrivateText')
+  const clones = spyOn(globalThis, 'structuredClone')
+  try {
+    const counts = []
+    for (let tick = 0; tick < 3; tick++) {
+      reads.mockClear()
+      clones.mockClear()
+      await s.pollOnce()
+      counts.push({
+        reads: reads.mock.calls.filter(([path]) => path === s.rosterPath)
+          .length,
+        clones: clones.mock.calls.filter(
+          ([value]) =>
+            value &&
+            typeof value === 'object' &&
+            'rows' in value &&
+            'declined' in value,
+        ).length,
+      })
+    }
+    expect(s.listCount()).toBe(1)
+    expect(counts[0]?.reads).toBeLessThanOrEqual(1)
+    expect(counts[0]?.clones).toBeLessThanOrEqual(1)
+    const unchanged = { reads: process.platform === 'win32' ? 1 : 0, clones: 0 }
+    expect(counts.slice(1)).toEqual([unchanged, unchanged])
+  } finally {
+    clones.mockRestore()
+    reads.mockRestore()
+  }
 })
 
 test('D: a usage flush does not report an account replaced during its enrollment read', async () => {

@@ -538,6 +538,7 @@ export function decodedVaultRoster(roster: VaultRosterFile): VaultRosterFile {
 const rosterReadCache = new FileReadCache<VaultRosterFile | undefined>({
   followSymlinks: true,
 })
+const rosterSnapshotTokens = new WeakMap<VaultRosterFile, symbol>()
 
 export async function readVaultRoster(
   path: string,
@@ -545,6 +546,23 @@ export async function readVaultRoster(
   const roster = await readVaultRosterSnapshot(path)
   // Callers edit rows and nested limits data; none may own the cached objects.
   return windowsPrivateFiles ? roster : structuredClone(roster)
+}
+
+/** Pollers only need a full copy when the file cache returns a new snapshot. */
+export async function readChangedVaultRoster(
+  path: string,
+  previous?: symbol,
+): Promise<{ roster: VaultRosterFile; token?: symbol } | undefined> {
+  const roster = await readVaultRosterSnapshot(path)
+  if (!roster) return undefined
+  // Windows never shares the decoded object: each read checks private files.
+  if (windowsPrivateFiles) return { roster }
+  let token = rosterSnapshotTokens.get(roster)
+  if (!token) {
+    token = Symbol()
+    rosterSnapshotTokens.set(roster, token)
+  }
+  if (token !== previous) return { roster: structuredClone(roster), token }
 }
 
 /** Copy only the requested row so background lookups cannot mutate the cache. */

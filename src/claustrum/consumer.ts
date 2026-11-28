@@ -42,6 +42,7 @@ import {
   type ProjectionOptions,
   type QuotaReceipt,
   type ReorderVaultRosterResult,
+  readChangedVaultRoster,
   readVaultRoster,
   readVaultRosterRow,
   recordVaultAccountQuota,
@@ -276,6 +277,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   readonly #insulaSkips = new Map<string, InsulaQuotaMiss>()
   /** When this instance last completed a discovery, by `now`. */
   #discoveredAt?: number
+  #watchedRosterToken?: symbol
   readonly #releaseQuotaWriter: () => Promise<void>
   /** Set only on a member built by `ClaustrumDiscoveryHub.member`. */
   #hub?: HubMemberPort
@@ -542,8 +544,13 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         }),
       })
       // A flush can remove an observation from the overlay after discovery
-      // has read the old file. Re-read rather than install those old bytes.
-      while (roster && revision !== vaultQuotaFlushRevision(path)) {
+      // has read the old file. Bound the retries so successive flushes cannot
+      // hold discovery open; apply any still-pending updates to the last read.
+      for (
+        let retry = 0;
+        retry < 3 && roster && revision !== vaultQuotaFlushRevision(path);
+        retry++
+      ) {
         this.#assertOpen()
         revision = vaultQuotaFlushRevision(path)
         roster = await readVaultRoster(path)
@@ -551,6 +558,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       this.#assertOpen()
       const changed = roster?.view !== this.#roster?.view
       this.#roster = pendingVaultQuota(path, roster)
+      // Discovery may have installed a different file than the last watched
+      // tick saw. The first tick after discovery takes a new cache token.
+      this.#watchedRosterToken = undefined
       custody.retain(roster?.rows ?? [])
       // Each discovery replaces the previous value, including with unknown. A
       // refresh that served a peer's roster discovered nothing and leaves it;
@@ -638,23 +648,24 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     if (!memory || this.#refreshing) return
     const path = this.#options.rosterPath
     const revision = vaultQuotaFlushRevision(path)
-    const file = await readVaultRoster(path)
+    const changed = await readChangedVaultRoster(path, this.#watchedRosterToken)
     this.#assertOpen()
     // Reorders and quota writes do not move the vault view, so the watch
     // cannot announce them. Leave a different view to discovery, and let
     // the next tick retry if a refresh or flush overtook this read.
     if (
-      !file ||
-      file.view !== memory.view ||
+      !changed ||
       this.#roster !== memory ||
       this.#refreshing ||
       revision !== vaultQuotaFlushRevision(path)
     )
       return
-    const next = pendingVaultQuota(path, file)
-    if (JSON.stringify(next) === JSON.stringify(memory)) return
-    this.#roster = next
-    this.#custody?.retain(file.rows)
+    const { roster, token } = changed
+    if (roster.view === memory.view) {
+      this.#roster = pendingVaultQuota(path, roster)
+      this.#custody?.retain(roster.rows)
+    }
+    this.#watchedRosterToken = token
   }
 
   /**
