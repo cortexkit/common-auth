@@ -543,7 +543,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           now: (this.#options.now ?? Date.now)(),
         }),
       })
-      // A flush can remove an observation from the overlay after discovery
+      // A flush can remove a pending quota update from memory after discovery
       // has read the old file. Bound the retries so successive flushes cannot
       // hold discovery open; apply any still-pending updates to the last read.
       for (

@@ -1596,8 +1596,12 @@ Check the resulting snapshot before treating a particular key as clear.
 **With older writers.** The protection against a delayed older mark restarting
 an expired `latest-evidence` hold requires an updated process to prune the
 expired winner and retain its evidence until the revision watermark covers it.
-During rollback recovery, 0.60.2 can drop a legacy clear for a mark whose stored
-base revision was raised for compatibility. Clears published by 0.60.2 are
+A mark that wins on newer evidence over a dated clear is stored with its base
+revision raised to that clear's revision, so a 0.60.2 reader, which prunes by
+stored base, keeps it. If the file is later rolled back or forked and a 0.60.2
+process runs the lost-history recovery, that recovery keeps one clear per key
+and can drop an older undated clear the raised mark never saw, so the mark can
+hold until it expires. Clears published by 0.60.2 are
 undated on disk and all-or-nothing. These mixed-version limits go away once all
 writers are updated.
 
