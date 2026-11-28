@@ -9,9 +9,11 @@ import { isQuotaObservation, type QuotaObservation } from '../quota/index.js'
 import { type QuotaField, quotaFields } from '../quota/pending.js'
 import {
   applyVaultQuota,
+  applyVaultRowQuota,
   mutateVaultRoster,
   type QuotaReceipt,
   type VaultRosterFile,
+  type VaultRosterRow,
 } from './roster.js'
 
 export type VaultQuotaPublication = {
@@ -138,15 +140,40 @@ export function pendingVaultQuota(
   path: string,
   roster: VaultRosterFile | undefined,
 ): VaultRosterFile | undefined {
+  return overlayPendingVaultQuota(
+    path,
+    roster,
+    (current, publication) => applyVaultQuota(current, publication).roster,
+  )
+}
+
+/** A receipt can bind an account before the writer commits the reading. */
+export function pendingVaultQuotaRow(
+  path: string,
+  row: VaultRosterRow | undefined,
+): VaultRosterRow | undefined {
+  if (!row) return undefined
+  return overlayPendingVaultQuota(
+    path,
+    row,
+    (current, publication) =>
+      applyVaultRowQuota(current, publication) ?? current,
+  )
+}
+
+function overlayPendingVaultQuota<T>(
+  path: string,
+  value: T,
+  apply: (current: T, publication: VaultQuotaPublication) => T,
+): T {
   const writer = writers.get(resolve(path))
   if (writer) {
     for (const field of orderedFields(writer.pending)) {
-      if (field.priorReading)
-        roster = applyVaultQuota(roster, field.priorReading).roster
-      roster = applyVaultQuota(roster, field.publication).roster
+      if (field.priorReading) value = apply(value, field.priorReading)
+      value = apply(value, field.publication)
     }
   }
-  return roster
+  return value
 }
 
 /**

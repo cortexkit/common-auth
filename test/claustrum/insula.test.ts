@@ -1,4 +1,4 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -11,14 +11,19 @@ import {
   drainVaultQuota,
   type InsulaQuotaMiss,
   type InsulaUsageEntry,
+  readVaultRoster,
   recordVaultQuota,
 } from '../../src/claustrum/index.ts'
 import { insulaUsageTransport } from '../../src/claustrum/insula.ts'
+import { retainVaultQuotaWriter } from '../../src/claustrum/quota-writer.js'
+import { writeJsonAtomic } from '../../src/fs/atomic-write.js'
+import * as privateFiles from '../../src/fs/private-files.js'
 import {
   mergeQuotaObservation,
   type QuotaObservation,
 } from '../../src/quota/index.ts'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
+import { manualQuotaTimer } from '../quota/commit-timer.js'
 import { cleanupDirs, family, tempDir, writeToken } from './helpers.ts'
 import { type MockDaemon, startMockDaemon } from './mock-daemon.ts'
 
@@ -467,36 +472,59 @@ test('background insula wrapper polls only stale absent credential and unreachab
   expect(polls).toBe(0)
 })
 
-test('route lookup hits a receipt-bound roster account without authorizing on the background path', async () => {
+test('background route lookups see a pending receipt-bound account without authorizing', async () => {
   const s = await scenario()
   s.daemon.credentials['oauth:test:work']!.wire = { account_id: undefined }
+  const path = join(s.dir, 'bound-roster.json')
+  // Keep the receipt pending until both lookups have used the overlay.
+  const release = retainVaultQuotaWriter(
+    path,
+    () => {},
+    manualQuotaTimer().clock,
+  )
   const consumer = s.create('bound')
-  await consumer.refresh()
-  const row = consumer
-    .snapshot()!
-    .rows.find((row) => row.credentialId === 'oauth:test:work')!
-  expect(row.accountIdentity).toBeUndefined()
-  const receipt = await consumer.authorize(row.routeId)
-  expect(
-    await consumer.recordQuota(
-      row.routeId,
-      { checkedAt: NOW, readings: [] },
-      receipt,
-    ),
-  ).toBe(true)
-  expect(
-    consumer.snapshot()!.rows.find((value) => value.routeId === row.routeId)
-      ?.accountIdentity,
-  ).toBe('account-work')
-  await consumer.refreshInsulaQuota()
-  const gets = s.daemon.gets.length
-  const usageGets = s.daemon.usageGets
-  expect(await consumer.cachedInsulaQuotaForRoute(row.routeId)).toEqual({
-    checkedAt: NOW - 1_000,
-    readings: [{ label: 'session', usedPercent: 80 }],
-  })
-  expect(s.daemon.gets).toHaveLength(gets)
-  expect(s.daemon.usageGets).toBe(usageGets)
+  try {
+    await consumer.refresh()
+    await consumer.refreshInsulaQuota()
+    const row = consumer
+      .snapshot()!
+      .rows.find((row) => row.credentialId === 'oauth:test:work')!
+    expect(row.accountIdentity).toBeUndefined()
+    const receipt = await consumer.authorize(row.routeId)
+    expect(
+      await consumer.recordQuota(
+        row.routeId,
+        { checkedAt: NOW, readings: [] },
+        receipt,
+      ),
+    ).toBe(true)
+    expect(
+      consumer.snapshot()!.rows.find((value) => value.routeId === row.routeId)
+        ?.accountIdentity,
+    ).toBe('account-work')
+    expect(
+      (await readVaultRoster(path))?.rows.find(
+        (value) => value.routeId === row.routeId,
+      )?.accountIdentity,
+    ).toBeUndefined()
+    const gets = s.daemon.gets.length
+    const usageGets = s.daemon.usageGets
+    const reading = {
+      checkedAt: NOW - 1_000,
+      readings: [{ label: 'session', usedPercent: 80 }],
+    }
+    expect(await consumer.cachedInsulaQuotaForRoute(row.routeId)).toEqual(
+      reading,
+    )
+    expect(await consumer.lookupInsulaQuotaForRoute(row.routeId)).toEqual({
+      reading,
+    })
+    expect(s.daemon.gets).toHaveLength(gets)
+    expect(s.daemon.usageGets).toBe(usageGets)
+  } finally {
+    await consumer.dispose()
+    await release()
+  }
 })
 
 test('route lookup misses an unbound roster account without authorizing', async () => {
@@ -512,6 +540,50 @@ test('route lookup misses an unbound roster account without authorizing', async 
   expect(await consumer.cachedInsulaQuotaForRoute(row.routeId)).toBeUndefined()
   expect(s.daemon.gets).toHaveLength(gets)
   expect(s.daemon.usageGets).toBe(1)
+})
+
+test('background route lookups avoid full roster clones and observe a file replacement', async () => {
+  const { consumer, dir, routeId } = await scenario()
+  await consumer.refreshInsulaQuota()
+  const path = join(dir, 'first-roster.json')
+  const roster = await readVaultRoster(path)
+  if (!roster) throw new Error('missing roster')
+  const reads = spyOn(privateFiles, 'readPrivateText')
+  const clones = spyOn(globalThis, 'structuredClone')
+  try {
+    const reading = {
+      checkedAt: NOW - 1_000,
+      readings: [{ label: 'session', usedPercent: 80 }],
+    }
+    expect(await consumer.cachedInsulaQuotaForRoute(routeId)).toEqual(reading)
+    expect(await consumer.lookupInsulaQuotaForRoute(routeId)).toEqual({
+      reading,
+    })
+    const fullRosterClones = clones.mock.calls.filter(
+      ([value]) =>
+        value &&
+        typeof value === 'object' &&
+        'rows' in value &&
+        'declined' in value,
+    )
+    expect(fullRosterClones).toHaveLength(0)
+    const rosterReads = () =>
+      reads.mock.calls.filter(([file]) => file === path).length
+    const unchangedReads = process.platform === 'win32' ? 2 : 0
+    expect(rosterReads()).toBe(unchangedReads)
+
+    await writeJsonAtomic(path, {
+      ...roster,
+      rows: roster.rows.filter((row) => row.routeId !== routeId),
+    })
+    expect(await consumer.lookupInsulaQuotaForRoute(routeId)).toEqual({
+      miss: 'unreachable',
+    })
+    expect(rosterReads()).toBe(unchangedReads + 1)
+  } finally {
+    clones.mockRestore()
+    reads.mockRestore()
+  }
 })
 
 test('route lookup misses after a peer commits a known account replacement', async () => {

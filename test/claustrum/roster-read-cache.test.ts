@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url'
 import {
   mutateVaultRoster,
   readVaultRoster,
+  readVaultRosterRow,
   type VaultRosterFile,
+  type VaultRosterRow,
 } from '../../src/claustrum/roster.js'
 import { writeJsonAtomic } from '../../src/fs/atomic-write.js'
 import * as privateFiles from '../../src/fs/private-files.js'
@@ -24,9 +26,9 @@ const roster: VaultRosterFile = {
   limits: { future: { values: [1, 2] } },
 }
 
-async function fixture() {
+async function fixture(initial = roster) {
   const path = join(await tempDir('roster-read-cache-'), 'host-roster.json')
-  await writeJsonAtomic(path, roster)
+  await writeJsonAtomic(path, initial)
   return path
 }
 
@@ -55,6 +57,28 @@ test('roster reads isolate nested data from caller mutations', async () => {
     ;(value.limits as { future: { values: number[] } }).future.values.push(3)
   }
   expect(await readVaultRoster(path)).toEqual(roster)
+})
+
+test('roster row reads isolate nested data from caller mutations', async () => {
+  const row: VaultRosterRow = {
+    routeId: 'route',
+    credentialId: 'credential',
+    credentialType: 'oauth',
+    accountIdentity: 'account',
+    aliases: ['alias'],
+    state: 'active',
+    label: 'Account',
+    enabled: true,
+    addedAt: 1,
+  }
+  const path = await fixture({ ...roster, rows: [row] })
+  const value = await readVaultRosterRow(path, row.routeId)
+  if (!value) throw new Error('missing roster row')
+  expect(value).toEqual(row)
+  value.enabled = false
+  value.aliases?.push('another-alias')
+  expect(await readVaultRosterRow(path, row.routeId)).toEqual(row)
+  expect(await readVaultRosterRow(path, 'missing')).toBeUndefined()
 })
 
 test('roster reads observe rewrites, deletion, absence and recreation', async () => {

@@ -27,7 +27,11 @@ import {
   type InsulaQuotaOptions,
   type InsulaQuotaResult,
 } from './insula.js'
-import { pendingVaultQuota, retainVaultQuotaWriter } from './quota-writer.js'
+import {
+  pendingVaultQuota,
+  pendingVaultQuotaRow,
+  retainVaultQuotaWriter,
+} from './quota-writer.js'
 import {
   type AccountMapper,
   acceptVaultRoute,
@@ -38,6 +42,7 @@ import {
   type QuotaReceipt,
   type ReorderVaultRosterResult,
   readVaultRoster,
+  readVaultRosterRow,
   recordVaultAccountQuota,
   recordVaultQuota,
   refreshVaultRoster,
@@ -709,12 +714,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     try {
       if (!hasVaultHost())
         await readClaustrumEnrollmentToken(this.#options.tokenPath)
-      const roster = pendingVaultQuota(
-        this.#options.rosterPath,
-        await readVaultRoster(this.#options.rosterPath),
+      return this.#normalizeInsulaQuota(
+        await this.#lookupRosterAccount(routeId),
       )
-      const row = roster?.rows.find((entry) => entry.routeId === routeId)
-      return this.#normalizeInsulaQuota(row?.accountIdentity)
     } catch {
       return undefined
     }
@@ -730,13 +732,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     try {
       if (!hasVaultHost())
         await readClaustrumEnrollmentToken(this.#options.tokenPath)
-      const roster = pendingVaultQuota(
-        this.#options.rosterPath,
-        await readVaultRoster(this.#options.rosterPath),
-      )
-      const account = roster?.rows.find(
-        (row) => row.routeId === routeId,
-      )?.accountIdentity
+      const account = await this.#lookupRosterAccount(routeId)
       if (!account || !this.#insula) return { miss: 'unreachable' }
       const result = this.#insula.source.lookup(
         options.provider,
@@ -753,6 +749,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     } catch {
       return { miss: 'unreachable' }
     }
+  }
+
+  async #lookupRosterAccount(routeId: string): Promise<string | undefined> {
+    const path = this.#options.rosterPath
+    const row = await readVaultRosterRow(path, routeId)
+    return pendingVaultQuotaRow(path, row)?.accountIdentity
   }
 
   /** Skip the fallback poll while insula is cold or its upstream fetch failed. */

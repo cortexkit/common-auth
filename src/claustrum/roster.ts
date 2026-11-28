@@ -540,13 +540,29 @@ const rosterReadCache = new FileReadCache<VaultRosterFile | undefined>({
 export async function readVaultRoster(
   path: string,
 ): Promise<VaultRosterFile | undefined> {
+  const roster = await readVaultRosterSnapshot(path)
+  // Callers edit rows and nested limits data; none may own the cached objects.
+  return windowsPrivateFiles ? roster : structuredClone(roster)
+}
+
+/** Copy only the requested row so background lookups cannot mutate the cache. */
+export async function readVaultRosterRow(
+  path: string,
+  routeId: string,
+): Promise<VaultRosterRow | undefined> {
+  const roster = await readVaultRosterSnapshot(path)
+  const row = roster?.rows.find((entry) => entry.routeId === routeId)
+  return row && structuredClone(row)
+}
+
+function readVaultRosterSnapshot(
+  path: string,
+): Promise<VaultRosterFile | undefined> {
   // Windows permission, owner and ancestry checks must still run on every read.
   if (windowsPrivateFiles) return readFreshVaultRoster(path)
-  const roster = await rosterReadCache.read([path], ([resolvedPath = path]) =>
+  return rosterReadCache.read([path], ([resolvedPath = path]) =>
     readFreshVaultRoster(resolvedPath),
   )
-  // Callers edit rows and nested limits data; none may own the cached objects.
-  return structuredClone(roster)
 }
 
 async function readFreshVaultRoster(
@@ -917,16 +933,29 @@ export function applyVaultQuota(
   input: VaultQuotaPublication,
 ): { roster: VaultRosterFile | undefined; kept: boolean } {
   const row = current?.rows.find((entry) => entry.routeId === input.routeId)
-  const fence = !row
-    ? 'refuse'
-    : input.receipt
-      ? receiptFence(row, input.receipt)
-      : row.accountIdentity !== undefined &&
-          row.accountIdentity === input.accountIdentity
-        ? 'hold'
-        : 'refuse'
-  if (!current || !row || fence === 'refuse')
-    return { roster: current, kept: false }
+  const nextRow = row && applyVaultRowQuota(row, input)
+  if (!current || !nextRow) return { roster: current, kept: false }
+  return {
+    roster: {
+      ...current,
+      rows: current.rows.map((entry) => (entry === row ? nextRow : entry)),
+    },
+    kept: true,
+  }
+}
+
+export function applyVaultRowQuota(
+  row: VaultRosterRow,
+  input: VaultQuotaPublication,
+): VaultRosterRow | undefined {
+  if (row.routeId !== input.routeId) return undefined
+  const fence = input.receipt
+    ? receiptFence(row, input.receipt)
+    : row.accountIdentity !== undefined &&
+        row.accountIdentity === input.accountIdentity
+      ? 'hold'
+      : 'refuse'
+  if (fence === 'refuse') return undefined
   const quota = mergeQuotaObservation(row.quota, input.observation)
   // Binding remembers which account this credential proved, without claiming
   // that the vault's discovery has named that account yet.
@@ -934,15 +963,7 @@ export function applyVaultQuota(
     fence === 'bind'
       ? { accountIdentity: input.accountIdentity, unclaimed: true as const }
       : {}
-  return {
-    roster: {
-      ...current,
-      rows: current.rows.map((entry) =>
-        entry === row ? { ...entry, ...bound, quota } : entry,
-      ),
-    },
-    kept: true,
-  }
+  return { ...row, ...bound, quota }
 }
 
 const pendingDiscoveries = new Map<
