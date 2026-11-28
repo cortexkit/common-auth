@@ -573,6 +573,67 @@ describe('namespace publication and reload', () => {
 })
 
 describe('namespace tombstones and bounded history', () => {
+  test('a longer max-until mark with older evidence cannot hide a newer mark from a dated clear', () => {
+    const initial = empty()
+    const base = commit(initial, access(initial, 'access', true, now))
+    const newer = mark(base, 'newer', now + 100_000, 'max-until', now - 10)
+    const older = mark(base, 'older', now + 200_000, 'max-until', now - 20)
+    const withMarks = reload(commit(commit(base, newer), older))
+    const result = applyLimitsCommands(
+      withMarks,
+      [{ ...clear(withMarks, 'dated-clear'), evidenceAt: now - 15 }],
+      context,
+    )
+    expect({
+      reason: result.outcomes[0]?.reason,
+      deadlines: result.snapshot.marks.flatMap(({ entries }) =>
+        entries.map(({ until }) => until),
+      ),
+    }).toEqual({
+      reason: 'newer-evidence',
+      deadlines: [now + 100_000, now + 200_000],
+    })
+  })
+
+  test('the watermark bounds expired evidence after 3000 keys and unrelated commits', () => {
+    const initial = empty()
+    const keyCount = 3000
+    const firstRetainedRevision = keyCount - LIMITS_HISTORY_BOUND + 1
+    const snapshot: Snapshot = {
+      ...initial,
+      revision: keyCount,
+      lowWatermark: firstRetainedRevision,
+      marks: Array.from({ length: keyCount }, (_, i) => ({
+        key: { ...target, account, window: `window-${i}` },
+        mergeLaw: 'latest-evidence',
+        entries: [entry(now + 1, i, i + 1)],
+      })),
+      operationIds: Array.from({ length: LIMITS_HISTORY_BOUND }, (_, i) => ({
+        producerId: 'p1',
+        operationId: `mark-${i}`,
+        revision: firstRetainedRevision + i,
+      })),
+    }
+    const expired = reload(snapshot, now + 1)
+    const unrelated = 256
+    const commands = Array.from({ length: unrelated }, (_, i) =>
+      access(expired, `unrelated-access-${i}`, false, now + 1),
+    )
+    const result = applyLimitsCommands(expired, commands, {
+      ...context,
+      now: now + 1,
+    })
+    const stored: StoredLimitsNamespace<Access> = result.snapshot
+    expect(stored.marks).toEqual([])
+    expect(stored.lowWatermark).toBe(firstRetainedRevision + unrelated)
+    expect(stored.expiredLatestEvidence).toHaveLength(
+      keyCount - stored.lowWatermark,
+    )
+    expect(stored.expiredLatestEvidence?.[0]?.entry.committedRevision).toBe(
+      stored.lowWatermark + 1,
+    )
+  })
+
   test('successive clears keep both newer-evidence and newer-revision fences', () => {
     const initial = empty()
     const first = commit(initial, {

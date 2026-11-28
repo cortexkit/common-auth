@@ -1589,6 +1589,18 @@ Dispose flushes/unsubscribes; failed flushes retain pending commands and their
 per-account dispatch barriers for the replacement owner to hydrate before
 dispatch.
 
+A dated clear checks each listed scope/window independently. A `committed`
+outcome means the operation was recorded, not that every listed key was cleared.
+Check the resulting snapshot before treating a particular key as clear.
+
+**With older writers.** The protection against a delayed older mark restarting
+an expired `latest-evidence` hold requires an updated process to prune the
+expired winner and retain its evidence until the revision watermark covers it.
+During rollback recovery, 0.60.2 can drop a legacy clear for a mark whose stored
+base revision was raised for compatibility. Clears published by 0.60.2 are
+undated on disk and all-or-nothing. These mixed-version limits go away once all
+writers are updated.
+
 Build path-based namespaces with `canonicalLimitsPath(path)`, for example
 `JSON.stringify(['my-plugin', provider, canonicalLimitsPath(path)])`. It resolves
 the nearest existing ancestor folder with `fs.realpathSync.native` and appends

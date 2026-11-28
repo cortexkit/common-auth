@@ -20,7 +20,7 @@ import type { Scope } from './scope.js'
 import type { AccountKey } from './signal.js'
 
 export const LIMITS_HISTORY_BOUND = 1024
-// Expired winner history below is separate: at most one entry per timed-mark key.
+// Expired winner history keeps one entry per timed-mark key above the watermark.
 
 export interface MarkTarget {
   readonly scope: Scope
@@ -339,6 +339,12 @@ export function pruneLimitsNamespace<T>(
   }
   const tombstones = compact([...clears.values()].flat())
   const operationIds = compact(snapshot.operationIds)
+  // A delayed older mark took its base before its own evidence, so its base
+  // predates the winner's commit. Once the watermark reaches that commit, the
+  // older mark is rejected as below-watermark without the winner's evidence.
+  const retainedExpired = [...expired.values()].filter(
+    ({ entry }) => entry.committedRevision > lowWatermark,
+  )
   const pruned: StoredLimitsNamespace<T> = {
     ...base,
     revision: Math.max(snapshot.revision, lowWatermark),
@@ -346,7 +352,9 @@ export function pruneLimitsNamespace<T>(
     tombstones,
     operationIds,
     lowWatermark,
-    ...(expired.size ? { expiredLatestEvidence: [...expired.values()] } : {}),
+    ...(retainedExpired.length
+      ? { expiredLatestEvidence: retainedExpired }
+      : {}),
   }
   return pruned
 }

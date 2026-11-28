@@ -36,6 +36,8 @@ export function mergeTimedMarkEntries(
     return winner && now < winner.until ? [winner] : []
   }
 
+  // A dated fence can reject an older contribution while allowing a newer
+  // one, so a longer deadline alone cannot make the newer evidence redundant.
   return candidates
     .filter(
       (e, i) =>
@@ -44,8 +46,10 @@ export function mergeTimedMarkEntries(
           (other, j) =>
             j !== i &&
             other.until >= e.until &&
+            other.evidenceAt >= e.evidenceAt &&
             observedBaseRevision(other) >= observedBaseRevision(e) &&
             (other.until > e.until ||
+              other.evidenceAt > e.evidenceAt ||
               observedBaseRevision(other) > observedBaseRevision(e) ||
               other.committedRevision > e.committedRevision ||
               (other.committedRevision === e.committedRevision && j < i)),
