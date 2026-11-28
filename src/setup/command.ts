@@ -389,8 +389,14 @@ export async function runSetup(
           await guard.check({ reuse: true })
           await guard.step(() => plugin.beforeRegister?.(host, mode, context))
         }
-        if (host === 'opencode') await registerOpenCode(writes, guard)
-        else {
+        if (host === 'opencode') {
+          // Sign-in and callbacks can take minutes. Re-read and validate the configs
+          // now so the edit includes changes saved while setup was waiting.
+          await registerOpenCode(
+            planOpenCodeRegistration(plugin, generation, io),
+            guard,
+          )
+        } else {
           // Pi's CLI writes its plugin registration.
           await guard.check({ reuse: true })
           await guard.step(() =>

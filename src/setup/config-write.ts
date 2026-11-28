@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, rename, stat, unlink } from 'node:fs/promises'
+import * as fs from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { canonicalFilePath } from '../fs/canonical-file-path.js'
 
 interface ConfigWriteOptions {
   beforeRename?: () => Promise<void>
@@ -19,23 +20,32 @@ export async function writeHostConfigAtomic(
   options: ConfigWriteOptions = {},
 ): Promise<void> {
   const windows = (options.platform ?? process.platform) === 'win32'
-  const parent = dirname(file)
-  await mkdir(parent, { recursive: true })
+  let target: string
+  try {
+    await fs.mkdir(dirname(file), { recursive: true })
+    // Rename would replace a symlink itself. Stage beside its target so the rename stays atomic.
+    target = await canonicalFilePath(file, fs)
+  } catch (cause) {
+    throw new Error(
+      `Unable to resolve host config ${file}. Check access to its folder and make sure any symlinks point to an existing file without forming a loop, then rerun setup.`,
+      { cause },
+    )
+  }
   let mode: number | undefined
   if (!windows) {
     try {
-      mode = (await stat(file)).mode & 0o7777
+      mode = (await fs.stat(target)).mode & 0o7777
     } catch (error) {
       if ((error as { code?: string }).code !== 'ENOENT') throw error
     }
   }
   const stage = join(
-    parent,
-    `.${basename(file)}.${(options.stageName ?? randomUUID)()}.tmp`,
+    dirname(target),
+    `.${basename(target)}.${(options.stageName ?? randomUUID)()}.tmp`,
   )
   let created = false
   try {
-    const handle = await open(stage, 'wx', mode ?? 0o666)
+    const handle = await fs.open(stage, 'wx', mode ?? 0o666)
     created = true
     try {
       await handle.writeFile(content, 'utf8')
@@ -50,7 +60,7 @@ export async function writeHostConfigAtomic(
     for (let attempt = 0; ; attempt++) {
       await options.beforeRename?.()
       try {
-        await (options.rename ?? rename)(stage, file)
+        await (options.rename ?? fs.rename)(stage, target)
         created = false
         return
       } catch (error) {
@@ -72,6 +82,6 @@ export async function writeHostConfigAtomic(
     }
   } finally {
     // Never remove a colliding stage that this call did not create.
-    if (created) await unlink(stage).catch(() => {})
+    if (created) await fs.unlink(stage).catch(() => {})
   }
 }

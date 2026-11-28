@@ -5,9 +5,10 @@ import {
   applyEdits,
   createScanner,
   findNodeAtLocation,
+  getNodeValue,
   modify,
+  type Node,
   type ParseError,
-  parse,
   parseTree,
 } from 'jsonc-parser'
 
@@ -17,7 +18,12 @@ import { writeHostConfigAtomic } from './config-write.js'
 import { defaultSetupFileSystem } from './detect.js'
 import { setupPaths } from './paths.js'
 import { SetupProcessGuard } from './process-guard.js'
-import type { OpenCodeGeneration, SetupIO, SetupPlugin } from './types.js'
+import type {
+  OpenCodeGeneration,
+  SetupFileSystem,
+  SetupIO,
+  SetupPlugin,
+} from './types.js'
 
 export interface PlannedWrite {
   path: string
@@ -33,7 +39,10 @@ function specifierOf(value: unknown): string | null {
       ? value
       : Array.isArray(value)
         ? value[0]
-        : value && typeof value === 'object' && 'package' in value
+        : value &&
+            typeof value === 'object' &&
+            'package' in value &&
+            Object.hasOwn(value, 'package')
           ? value.package
           : null
   return typeof entry === 'string' ? entry : null
@@ -97,19 +106,31 @@ function localPackageOf(
   }
 }
 
-function pluginConfig(text: string, key: 'plugin' | 'plugins') {
+function pluginConfig(text: string, key: 'plugin' | 'plugins', file?: string) {
   const errors: ParseError[] = []
-  const value = parse(text, errors, { allowTrailingComma: true })
-  if (
-    errors.length ||
-    !value ||
-    typeof value !== 'object' ||
-    Array.isArray(value)
-  )
-    throw new Error('Invalid OpenCode config; refusing to overwrite it.')
+  const tree = parseTree(text, errors, { allowTrailingComma: true })
+  const location = file ? ` ${file}` : ''
+  if (errors.length || tree?.type !== 'object')
+    throw new Error(
+      `Invalid OpenCode config${location}. Fix the file so it contains a valid config object, then rerun setup.`,
+    )
+  const value: Partial<Record<'plugin' | 'plugins', unknown>> = {}
+  // The parser resolves duplicate keys to the last value, but a tree edit could hit the first.
+  for (const property of tree.children ?? []) {
+    const [nameNode, listNode] = property.children ?? []
+    const name: unknown = nameNode?.value
+    if (!listNode || (name !== 'plugin' && name !== 'plugins')) continue
+    if (Object.hasOwn(value, name))
+      throw new Error(
+        `OpenCode config${location} has duplicate "${name}" keys. Combine their entries into one "${name}" list, then rerun setup.`,
+      )
+    value[name] = getNodeValue(listNode)
+  }
   if (value[key] !== undefined && !Array.isArray(value[key]))
-    throw new Error(`OpenCode ${key} must be an array.`)
-  return value
+    throw new Error(
+      `OpenCode ${key} must be an array in the config${location}. Fix the list, then rerun setup.`,
+    )
+  return { tree, value }
 }
 
 function removeArrayEntry(text: string, key: string, index: number): string {
@@ -142,14 +163,43 @@ function removeArrayEntry(text: string, key: string, index: number): string {
   return applyEdits(text, edits)
 }
 
-/** Edit only array entries so unrelated JSONC text, including comments, survives. */
-export function updatePluginConfig(
+function packageNode(entry: Node): Node {
+  if (entry.type === 'string') return entry
+  const specifier =
+    entry.type === 'array'
+      ? entry.children?.[0]
+      : entry.children?.findLast(
+          ({ children }) => children?.[0]?.value === 'package',
+        )?.children?.[1]
+  if (specifier?.type !== 'string')
+    throw new Error('Invalid plugin array edit.')
+  return specifier
+}
+
+function replaceSpecifier(
+  text: string,
+  node: Node,
+  entry: string,
+  start = 0,
+  end = text.length,
+): string {
+  const specifier = packageNode(node)
+  // Changing only the package string leaves the options' spelling and comments intact.
+  if (specifier.value === entry) return text.slice(start, end)
+  return (
+    text.slice(start, specifier.offset) +
+    JSON.stringify(entry) +
+    text.slice(specifier.offset + specifier.length, end)
+  )
+}
+
+function editPluginConfig(
   text: string,
   key: 'plugin' | 'plugins',
   pkg: string,
   version: string,
+  { tree, value }: ReturnType<typeof pluginConfig>,
 ): string {
-  const value = pluginConfig(text, key)
   const options = {
     formattingOptions: {
       insertSpaces: !/^\t+/m.test(text),
@@ -159,49 +209,93 @@ export function updatePluginConfig(
   }
   let output = text
   const array: unknown = value[key]
-  const entries: unknown[] = Array.isArray(array) ? [...array] : []
+  const entries: unknown[] = Array.isArray(array) ? array : []
   const matches = entries.flatMap((entry, index) =>
     packageOf(entry) === pkg ? [index] : [],
   )
+  const other = key === 'plugin' ? 'plugins' : 'plugin'
+  const otherEntries: unknown[] = Array.isArray(value[other])
+    ? value[other]
+    : []
+  const otherMatches = otherEntries.flatMap((entry, index) =>
+    packageOf(entry) === pkg ? [index] : [],
+  )
   const entry = `${pkg}@${version}`
-  if (!matches.length) {
+  const first = matches[0]
+  if (first === undefined) {
     output = applyEdits(
-      output,
+      text,
       modify(
-        output,
+        text,
         array === undefined ? [key] : [key, entries.length],
         array === undefined ? [entry] : entry,
         options,
       ),
     )
-  } else {
-    const first = matches[0] as number
-    const previous = entries[first]
-    // Preserve options in OpenCode's [package, options] and { package, options } entries.
-    const replacement = Array.isArray(previous)
-      ? [entry, ...previous.slice(1)]
-      : previous && typeof previous === 'object'
-        ? { ...previous, package: entry }
-        : entry
-    if (JSON.stringify(previous) !== JSON.stringify(replacement))
-      output = applyEdits(
-        output,
-        modify(output, [key, first], replacement, options),
+    const migrate = otherMatches[0]
+    if (migrate !== undefined) {
+      const source = findNodeAtLocation(tree, [other, migrate])
+      const updatedTree = parseTree(output)
+      const destination =
+        updatedTree && findNodeAtLocation(updatedTree, [key, entries.length])
+      if (!source || !destination) throw new Error('Invalid plugin array edit.')
+      // Let the JSONC editor place the new string, then swap in the original entry so it can't reformat the options.
+      const moved = replaceSpecifier(
+        text,
+        source,
+        entry,
+        source.offset,
+        source.offset + source.length,
       )
+      output = applyEdits(output, [
+        {
+          offset: destination.offset,
+          length: destination.length,
+          content: moved,
+        },
+      ])
+    }
+  } else {
+    const source = findNodeAtLocation(tree, [key, first])
+    if (!source) throw new Error('Invalid plugin array edit.')
+    output = replaceSpecifier(text, source, entry)
     for (const index of matches.slice(1).reverse())
       output = removeArrayEntry(output, key, index)
   }
-  const other = key === 'plugin' ? 'plugins' : 'plugin'
-  if (Array.isArray(value[other])) {
-    const otherEntries: unknown[] = value[other]
-    for (let index = otherEntries.length - 1; index >= 0; index--) {
-      if (packageOf(otherEntries[index]) === pkg)
-        output = removeArrayEntry(output, other, index)
-    }
-  }
+  for (const index of otherMatches.reverse())
+    output = removeArrayEntry(output, other, index)
   return output
 }
 
+/** Edit only array entries so unrelated JSONC text, including comments, survives. */
+export function updatePluginConfig(
+  text: string,
+  key: 'plugin' | 'plugins',
+  pkg: string,
+  version: string,
+): string {
+  return editPluginConfig(text, key, pkg, version, pluginConfig(text, key))
+}
+
+function readConfig(
+  fs: SetupFileSystem,
+  file: string,
+  key: 'plugin' | 'plugins',
+) {
+  if (!fs.exists(file)) return undefined
+  let before: string
+  try {
+    before = fs.readText(file)
+  } catch (cause) {
+    throw new Error(
+      `Unable to read OpenCode config ${file}. Make sure the file is readable, then rerun setup.`,
+      { cause },
+    )
+  }
+  return { file, before, config: pluginConfig(before, key, file) }
+}
+
+/** A plan reflects the files when read; if you do other work first, plan again just before writing. */
 export function planOpenCodeRegistration(
   plugin: SetupPlugin,
   generation: OpenCodeGeneration,
@@ -214,17 +308,30 @@ export function planOpenCodeRegistration(
   return names.map((name) => {
     const jsonc = path.join(opencode, `${name}.jsonc`)
     const json = path.join(opencode, `${name}.json`)
-    const file = fs.exists(jsonc) ? jsonc : fs.exists(json) ? json : jsonc
-    const exists = fs.exists(file)
-    const before = exists
-      ? fs.readText(file)
-      : `${JSON.stringify({ $schema: `https://opencode.ai/${name === 'tui' ? 'tui' : 'config'}.json` }, null, 2)}\n`
-    const config = pluginConfig(before, key)
+    const withComments = readConfig(fs, jsonc, key)
+    let existing = withComments
+    if (name === 'opencode' && key === 'plugin') {
+      const plain = readConfig(fs, json, key)
+      // OpenCode 1 replaces the JSON list with the JSONC list, rather than merging them.
+      if (plain?.config.value.plugin !== undefined) {
+        if (withComments?.config.value.plugin !== undefined)
+          throw new Error(
+            `OpenCode configs ${json} and ${jsonc} both contain a "plugin" list. Combine the entries into one file and remove the list from the other, then rerun setup.`,
+          )
+        existing = plain
+      } else existing ??= plain
+    } else existing ??= readConfig(fs, json, key)
+    const file = existing?.file ?? jsonc
+    const before =
+      existing?.before ??
+      `${JSON.stringify({ $schema: `https://opencode.ai/${name === 'tui' ? 'tui' : 'config'}.json` }, null, 2)}\n`
+    const config = existing?.config ?? pluginConfig(before, key, file)
     const existingLocalEntries: string[] = []
     const existingNpmEntries: string[] = []
-    for (const field of ['plugin', 'plugins']) {
-      if (!Array.isArray(config[field])) continue
-      for (const entry of config[field]) {
+    for (const field of ['plugin', 'plugins'] as const) {
+      const list = config.value[field]
+      if (!Array.isArray(list)) continue
+      for (const entry of list) {
         const spec = specifierOf(entry)
         if (spec === null) continue
         if (localPackageOf(spec, file, io) === plugin.packages.opencode)
@@ -242,13 +349,14 @@ export function planOpenCodeRegistration(
         existingLocalEntries,
         existingNpmEntries,
       }
-    const content = updatePluginConfig(
+    const content = editPluginConfig(
       before,
       key,
       plugin.packages.opencode,
       plugin.version,
+      config,
     )
-    return { path: file, content, changed: !exists || content !== before }
+    return { path: file, content, changed: !existing || content !== before }
   })
 }
 

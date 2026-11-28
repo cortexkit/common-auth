@@ -55,7 +55,11 @@ describe('setup local registration', () => {
       expect(write?.changed).toBe(true)
       expect(parse(write!.content)).toEqual({
         plugin: [],
-        plugins: [`${pkg}@1.2.3`],
+        plugins: [
+          typeof entry === 'string'
+            ? `${pkg}@1.2.3`
+            : { package: `${pkg}@1.2.3` },
+        ],
       })
     }
   })
