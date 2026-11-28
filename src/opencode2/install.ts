@@ -58,6 +58,7 @@ interface FallbackGuard {
   readonly request: RequestToken
   readonly route: NonNullable<RequestToken['outputRoute']>
   readonly sameAccountRetry: boolean
+  wsAttemptId: string
   httpAttemptId?: string
 }
 
@@ -121,6 +122,8 @@ interface PendingRetry {
   readonly sessionID: string
   readonly order: number
   readonly accountId: string
+  /** A host-approved transport retry that needs no new adapter choice. */
+  readonly reuseFallbackAccount?: true
   /** A targeted hold must be re-checked rather than dispatched from next. */
   readonly wake?: ChooseAccountInput['wake']
   /** A retry that reuses its route without committing an adapter choice. */
@@ -324,7 +327,7 @@ async function installAuth<Q, A>(
   // carries no link to it, so keep the output account by session and kind.
   // An ambiguous send failure can leave the next request pinned or refused.
   // A terminal may belong to an earlier run, so only a user interrupt clears
-  // the guard without an attributable reply or explicit session cleanup.
+  // the guard without an attributable reply, local refusal or session cleanup.
   const fallbackGuards = new Map<string, FallbackGuard>()
   let warnedFallbackLimit = false
   // A shared clock orders retries and terminal observations without retaining session state.
@@ -384,7 +387,10 @@ async function installAuth<Q, A>(
   let attemptOrder = 0
   let disposed = false
   /** Only active hook calls are held; forgetting never leaves a session tombstone. */
-  const inFlight = new Map<string, Set<object>>()
+  const inFlight = new Map<
+    string,
+    { tokens: Set<object>; interruptGeneration: number }
+  >()
 
   const warn = (message: string, data?: unknown) => {
     try {
@@ -633,6 +639,20 @@ async function installAuth<Q, A>(
       throw noAccount(scope)
   }
 
+  const onFallbackRefusal = (key: string, fallback: FallbackGuard) => {
+    const { wsAttemptId, httpAttemptId } = fallback
+    return () => {
+      // A local refusal ends this handoff but must not clear a newer one or
+      // unpin a retry that still carries this logical request's output route.
+      if (
+        fallbackGuards.get(key) === fallback &&
+        fallback.wsAttemptId === wsAttemptId &&
+        fallback.httpAttemptId === httpAttemptId
+      )
+        fallbackGuards.delete(key)
+    }
+  }
+
   const guardFallback = (rec: AttemptRecord<A>) => {
     const route = rec.request.outputRoute
     if (!route) return
@@ -640,6 +660,7 @@ async function installAuth<Q, A>(
     const fallback = fallbackGuards.get(rec.key)
     if (fallback) {
       if (fallback.request !== rec.request) throw noAccount(rec.scope)
+      fallback.wsAttemptId = rec.id
       delete fallback.httpAttemptId
     } else {
       fallbackGuards.set(rec.key, {
@@ -647,18 +668,19 @@ async function installAuth<Q, A>(
         request: rec.request,
         route,
         sameAccountRetry: rec.sameAccountRetry === true,
+        wsAttemptId: rec.id,
       })
     }
   }
 
   const revokeSelections = (sessionID: string) => {
-    inFlight.get(sessionID)?.clear()
+    inFlight.get(sessionID)?.tokens.clear()
     inFlight.delete(sessionID)
   }
 
   /**
    * Owns selection through its transport handoff, not just the adapter calls.
-   * Deleting a session's set revokes its old calls without poisoning reuse of
+   * Deleting a session's tokens revokes its old calls without poisoning reuse of
    * that id. Each await must recheck before calling the adapter or publishing.
    */
   const withSelection = async <T>(
@@ -673,20 +695,23 @@ async function installAuth<Q, A>(
     if (disposed) throw revoked()
     let selections = inFlight.get(scope.sessionID)
     if (!selections) {
-      selections = new Set()
+      selections = { tokens: new Set(), interruptGeneration: 0 }
       inFlight.set(scope.sessionID, selections)
     }
     const token = {}
-    selections.add(token)
+    selections.tokens.add(token)
     const assertActive = () => {
-      if (!selections.has(token)) throw revoked()
+      if (!selections.tokens.has(token)) throw revoked()
     }
     try {
       return await run(assertActive)
     } finally {
-      selections.delete(token)
+      selections.tokens.delete(token)
       // An old call may settle after a new call has reused the session id.
-      if (selections.size === 0 && inFlight.get(scope.sessionID) === selections)
+      if (
+        selections.tokens.size === 0 &&
+        inFlight.get(scope.sessionID) === selections
+      )
         inFlight.delete(scope.sessionID)
     }
   }
@@ -733,7 +758,7 @@ async function installAuth<Q, A>(
     transport?: Transport,
   ): Promise<AttemptRecord<A>> => {
     const key = keyOf(scope.sessionID, scope.kind)
-    const { input, accountId, sameAccountRetry, request, fallback } =
+    const { input, accountId, sameAccountRetry, request, handoff } =
       await afterChoiceWork(scope.sessionID, async () => {
         assertActive()
         const retried = pendingRetries.get(key)
@@ -742,6 +767,10 @@ async function installAuth<Q, A>(
           checkFallbackRoute(scope, fallback)
           if (retried && retried.request !== fallback.request)
             throw noAccount(scope)
+        }
+        const handoff = fallback && {
+          fallback,
+          refuse: onFallbackRefusal(key, fallback),
         }
         if (transport === 'ws' && retried?.request.outputRoute)
           requireFallbackRoom(key, scope)
@@ -827,14 +856,15 @@ async function installAuth<Q, A>(
             await inChoiceOrder(scope.sessionID, () => releaseChoice(committed))
           throw noAccount(scope)
         }
-        // A physical fallback is not a new retry decision. A later retry that
-        // needs to choose again cannot use the unresolved guard to skip that check.
+        // An HTTP fallback or its approved pre-response transport retry
+        // needs no new choice; a quota hold must not skip its recheck.
         let choice: ChooseAccountResult = sameRoute
           ? sameAccount.accountId
           : committed?.accountId
         if (choice === undefined) {
           if (!fallback) choice = await adapter.chooseAccount(input)
-          else if (!retried) choice = fallback.route.accountId
+          else if (!retried || retried.reuseFallbackAccount)
+            choice = fallback.route.accountId
         }
         let accountId = typeof choice === 'string' ? choice : undefined
         if (
@@ -851,7 +881,8 @@ async function installAuth<Q, A>(
             await inChoiceOrder(scope.sessionID, () =>
               releaseChoice(committed ?? { accountId: denied, input }),
             )
-          if (outputRoute) throw noAccount(scope)
+          if (outputRoute && !fallback) throw noAccount(scope)
+          handoff?.refuse()
           accountId = undefined
           assertActive()
         }
@@ -860,27 +891,34 @@ async function installAuth<Q, A>(
           accountId,
           sameAccountRetry: sameRoute || fallback?.sameAccountRetry === true,
           request,
-          fallback,
+          handoff,
         }
       })
     assertActive()
+    let preparedAccountId = accountId
     let headers: HeaderEdits = {}
     let data: A | undefined
     if (accountId !== undefined) {
-      let result: Awaited<ReturnType<typeof adapter.accountHeaders>>
+      let result: Awaited<ReturnType<typeof adapter.accountHeaders>> | undefined
       try {
         result = await adapter.accountHeaders({ ...scope, accountId })
       } catch (error) {
-        if (fallback) throw noAccount(scope)
-        throw error
+        if (!handoff) throw error
+        assertActive()
+        handoff.refuse()
+        // Keep the refusal with its request token so a retry cannot fall through
+        // to a fresh account selection just because no credentials were sent.
+        preparedAccountId = undefined
       }
       assertActive()
-      if (fallback) checkFallbackRoute(scope, fallback)
-      if (isHeadersResult(result)) {
-        headers = result.headers
-        data = result.attempt
-      } else {
-        headers = result
+      if (handoff) checkFallbackRoute(scope, handoff.fallback)
+      if (result !== undefined) {
+        if (isHeadersResult(result)) {
+          headers = result.headers
+          data = result.attempt
+        } else {
+          headers = result
+        }
       }
     }
     const id = `attempt-${++seq}`
@@ -890,14 +928,14 @@ async function installAuth<Q, A>(
       key,
       scope,
       request,
-      accountId,
+      accountId: preparedAccountId,
       headers,
       attempt:
-        accountId === undefined
+        preparedAccountId === undefined
           ? undefined
           : {
               ...scope,
-              accountId,
+              accountId: preparedAccountId,
               attemptId: id,
               transport,
               data,
@@ -986,6 +1024,18 @@ async function installAuth<Q, A>(
       finish(rec, { reason: 'failed', message: describe(error) })
       throw error
     }
+  }
+
+  const preparing = (rec: AttemptRecord<A>, run: () => Promise<void>) => {
+    const fallback = fallbackGuards.get(rec.key)
+    const refuse =
+      fallback?.request === rec.request
+        ? onFallbackRefusal(rec.key, fallback)
+        : undefined
+    return failing(rec, run).catch((error) => {
+      refuse?.()
+      throw error
+    })
   }
 
   /** The attempt a frame of this session and kind belongs to, if any. */
@@ -1169,7 +1219,7 @@ async function installAuth<Q, A>(
           const account = accountOf(rec)
           const attempt = rec.attempt
           if (!account || !attempt) throw noAccount(rec.scope)
-          await failing(rec, async () => {
+          await preparing(rec, async () => {
             let request = draft.request
             if (adapter.rewriteRequest) {
               if (mark !== undefined) {
@@ -1324,6 +1374,8 @@ async function installAuth<Q, A>(
           if (!owned) return
         }
         return withSelection(scopeOf(draft), async (assertActive) => {
+          const selections = inFlight.get(draft.sessionID)
+          const generation = selections?.interruptGeneration
           let mark: string | undefined
           for (const name of Object.keys(draft.headers)) {
             if (name.toLowerCase() !== ATTEMPT_HEADER) continue
@@ -1348,7 +1400,7 @@ async function installAuth<Q, A>(
           const account = accountOf(rec)
           const attempt = rec.attempt
           if (!account || !attempt) throw noAccount(rec.scope)
-          await failing(rec, async () => {
+          await preparing(rec, async () => {
             if (!ownership?.refuseMisplaced)
               applyHeaderEdits(draft.headers, rec.headers)
             const url = adapter.rewriteHandshakeURL?.({
@@ -1360,7 +1412,10 @@ async function installAuth<Q, A>(
             if (ownership?.refuseMisplaced)
               applyHeaderEdits(draft.headers, rec.headers)
             guard(rec.scope, Object.entries(draft.headers))
-            guardFallback(rec)
+            assertActive()
+            // Credential preparation can finish after the user stops the run.
+            if (generation === selections?.interruptGeneration)
+              guardFallback(rec)
             if (ownership) ownedSockets.add(rec.key)
           })
         })
@@ -1849,6 +1904,11 @@ async function installAuth<Q, A>(
                   sessionID: rec.scope.sessionID,
                   order: ++retryOrder,
                   accountId: rec.accountId,
+                  ...(reason === 'host-decides' &&
+                  draft.error.type === 'provider.transport' &&
+                  fallbackGuards.get(rec.key)?.httpAttemptId === rec.id
+                    ? { reuseFallbackAccount: true }
+                    : {}),
                   ...(rerouteFrom === undefined ? {} : { rerouteFrom }),
                   ...(next === undefined ? {} : { next }),
                   ...(wake === undefined ? {} : { wake }),
@@ -1919,7 +1979,11 @@ async function installAuth<Q, A>(
     // A late interrupt could let a newer reply change accounts, but only if the
     // installer falls far enough behind for the next run to start, show output,
     // be cut off and queue its continuation before the interrupt is observed.
-    if (userInterrupted) clearFallbackGuards(sessionID)
+    if (userInterrupted) {
+      const selections = inFlight.get(sessionID)
+      if (selections) selections.interruptGeneration++
+      clearFallbackGuards(sessionID)
+    }
     void inChoiceOrder(sessionID, async () => {
       for (const [key, pending] of pendingRetries) {
         if (

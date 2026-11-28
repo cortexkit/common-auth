@@ -615,7 +615,11 @@ describe('pending retries across execution and transport boundaries', () => {
       })
       await expect(t.http(headers)).rejects.toThrow(t.noAccount())
       expect(t.choices).toHaveLength(1)
-      expect((await t.http(headers)).request.headers.get('x-account')).toBe('A')
+      // OpenCode 2.4.2 ends the run when http.request throws, so it never resends
+      // that exchange. A synthetic retry hook must still refuse the same request.
+      expect((await t.retry(2)).decision).toEqual({ retry: false })
+      expect(t.retries.at(-1)?.reason).toBe('no-account')
+      expect(t.choices).toHaveLength(1)
     } finally {
       await t.auth.dispose()
     }
