@@ -261,6 +261,17 @@ export function insulaUsageTransport(
 
 const MINUTE = 60_000
 const MAX_AGE = 4 * MINUTE
+const MAX_FUTURE_MS = 30_000
+
+function readingTime(entry: InsulaUsageEntry, now: number): number | undefined {
+  if (typeof entry.fetchedAt !== 'string') return undefined
+  const fetchedAt = Date.parse(entry.fetchedAt)
+  // Insula runs on the same machine. A time far ahead is bad data, and storing
+  // it could make the quota merge discard subsequent valid observations.
+  if (Number.isFinite(fetchedAt) && fetchedAt <= now + MAX_FUTURE_MS)
+    return fetchedAt
+}
+
 // consumer-contract.md:331 refetches a slot after 60 s. Two such intervals
 // bound our willingness to wait, not a claim that insula completed its sweep.
 const COLD_WAIT = 2 * MINUTE
@@ -579,11 +590,8 @@ export class InsulaQuotaSource {
         !record(entry.usage)
       )
         continue
-      const fetchedAt =
-        typeof entry.fetchedAt === 'string'
-          ? Date.parse(entry.fetchedAt)
-          : Number.NaN
-      if (!Number.isFinite(fetchedAt) || now - fetchedAt >= MAX_AGE) continue
+      const fetchedAt = readingTime(entry, now)
+      if (fetchedAt === undefined || now - fetchedAt >= MAX_AGE) continue
       return {
         entry,
         context: {
@@ -624,11 +632,8 @@ export class InsulaQuotaSource {
       return { miss: 'credential' }
     if (errorClass !== undefined) return { miss: 'unreachable' }
     if (entry) {
-      const fetchedAt =
-        typeof entry.fetchedAt === 'string'
-          ? Date.parse(entry.fetchedAt)
-          : Number.NaN
-      if (!record(entry.usage) || !Number.isFinite(fetchedAt))
+      const fetchedAt = readingTime(entry, now)
+      if (!record(entry.usage) || fetchedAt === undefined)
         return { miss: 'unreachable' }
       const reading = {
         entry,

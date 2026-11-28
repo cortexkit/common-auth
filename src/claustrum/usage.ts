@@ -36,7 +36,10 @@ function plain(value: unknown): value is Record<string, unknown> {
 
 /** One queue per custody connection, shared by every hub member on it. */
 export class ScopedUsageReporter {
-  readonly #queue = new Map<string, Record<string, unknown>>()
+  readonly #queue = new Map<
+    string,
+    { binding: object; reading: Record<string, unknown> }
+  >()
   readonly #latest = new Map<string, number>()
   readonly #errors = new Set<string>()
   #timer?: ReturnType<typeof setTimeout>
@@ -48,7 +51,7 @@ export class ScopedUsageReporter {
   constructor(
     private readonly options: {
       client: ScopedUsageSource
-      owns: (credentialId: string) => boolean
+      binding: (credentialId: string) => object | undefined
       token: () => Promise<string>
       logger: ClaustrumLogger
       setTimeout: typeof setTimeout
@@ -67,7 +70,8 @@ export class ScopedUsageReporter {
   report(credentialId: string, reading: ClaustrumUsageReading): void {
     if (this.#closing || !this.options.client.reportUsageScoped) return
     try {
-      if (!this.options.owns(credentialId)) {
+      const binding = this.options.binding(credentialId)
+      if (!binding) {
         this.#dropped++
         return
       }
@@ -93,7 +97,7 @@ export class ScopedUsageReporter {
       }
       if (this.#queue.has(credentialId)) this.#dropped++
       this.#latest.set(credentialId, copy.observedAtMs)
-      this.#queue.set(credentialId, copy)
+      this.#queue.set(credentialId, { binding, reading: copy })
       if (!this.#timer && !this.#running) {
         this.#timer = this.options.setTimeout(() => {
           this.#timer = undefined
@@ -120,11 +124,13 @@ export class ScopedUsageReporter {
       while (!this.#stopped && this.#queue.size) {
         const entry = this.#queue.entries().next().value
         if (!entry) break
-        const [credentialId, reading] = entry
+        const [credentialId, { binding, reading }] = entry
         this.#queue.delete(credentialId)
         try {
           const enrollmentToken = await this.options.token()
-          if (this.#stopped || !this.options.owns(credentialId)) {
+          // The credential id can be served for a different account while
+          // enrollment is being read. Only the queued binding may report.
+          if (this.#stopped || this.options.binding(credentialId) !== binding) {
             if (!this.#stopped) this.#dropped++
             continue
           }

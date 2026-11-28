@@ -36,6 +36,7 @@ interface Writer {
   clock: QuotaCommitTimer
   timer?: ReturnType<QuotaCommitTimer['schedule']>
   committedAt?: number
+  flushRevision: number
   failures: number
   draining: boolean
   order: number
@@ -57,6 +58,7 @@ function writerFor(path: string, clock = quotaCommitTimer): Writer {
       wake: new Set(),
       abort: new AbortController(),
       clock,
+      flushRevision: 0,
       failures: 0,
       draining: false,
       order: 0,
@@ -185,6 +187,11 @@ export function hasPendingVaultQuota(path: string): boolean {
   return !!writers.get(resolve(path))?.pending.size
 }
 
+/** Changes when a flushed batch is removed from the pending quota updates. */
+export function vaultQuotaFlushRevision(path: string): number {
+  return writers.get(resolve(path))?.flushRevision ?? 0
+}
+
 function schedule(writer: Writer, delay: number): void {
   if (
     writer.running ||
@@ -236,6 +243,7 @@ function flush(writer: Writer): Promise<void> {
         { signal: writer.abort.signal },
       )
       if (committed) writer.committedAt = writer.clock.now()
+      writer.flushRevision++
       for (const [account, fields] of batch) {
         const pending = writer.pending.get(account)
         for (const [key, field] of fields) {

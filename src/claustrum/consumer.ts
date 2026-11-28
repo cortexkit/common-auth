@@ -31,6 +31,7 @@ import {
   pendingVaultQuota,
   pendingVaultQuotaRow,
   retainVaultQuotaWriter,
+  vaultQuotaFlushRevision,
 } from './quota-writer.js'
 import {
   type AccountMapper,
@@ -497,6 +498,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   refresh(): Promise<VaultRosterFile | undefined> {
     this.#assertOpen()
     if (this.#hub) return this.#track(this.#hubRefresh(this.#hub))
+    return this.#refreshStandalone()
+  }
+
+  #refreshStandalone(
+    noticedView?: string,
+  ): Promise<VaultRosterFile | undefined> {
     if (this.#refreshing) return this.#refreshing
     this.#refreshing = (async () => {
       if (!(await this.#active())) {
@@ -516,9 +523,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       // Capture the inventory so its grant fields can be kept beside the roster;
       // the roster file itself never stores them.
       let discovered: Awaited<ReturnType<typeof custody.discover>> | undefined
-      const roster = await refreshVaultRoster({
-        path: this.#options.rosterPath,
+      const path = this.#options.rosterPath
+      let revision = vaultQuotaFlushRevision(path)
+      let roster = await refreshVaultRoster({
+        path,
         custody,
+        noticedView,
         onInventory: (inventory) => {
           discovered = inventory
         },
@@ -531,14 +541,21 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           now: (this.#options.now ?? Date.now)(),
         }),
       })
+      // A flush can remove an observation from the overlay after discovery
+      // has read the old file. Re-read rather than install those old bytes.
+      while (roster && revision !== vaultQuotaFlushRevision(path)) {
+        this.#assertOpen()
+        revision = vaultQuotaFlushRevision(path)
+        roster = await readVaultRoster(path)
+      }
       this.#assertOpen()
       const changed = roster?.view !== this.#roster?.view
-      this.#roster = pendingVaultQuota(this.#options.rosterPath, roster)
+      this.#roster = pendingVaultQuota(path, roster)
       custody.retain(roster?.rows ?? [])
       // Each discovery replaces the previous value, including with unknown. A
       // refresh that served a peer's roster discovered nothing and leaves it;
       // grantReach() hides it once the roster's view no longer matches.
-      if (discovered && roster?.view !== undefined)
+      if (discovered && roster?.view === discovered.view)
         this.#grantReach = discovered.grantReach
           ? { view: roster.view, reach: discovered.grantReach }
           : undefined
@@ -568,10 +585,10 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
    * vault watch is accepted, and whenever it is unavailable, every tick lists
    * the vault exactly as before watches existed. While it is open a tick
    * lists only when five minutes have passed since the last discovery, since
-   * the watch keeps no history; it still checks `isCustodyActive`, so a switch
-   * to local mode closes the connection as quickly as before. Insula is
-   * polled on the tick only while its own watch is not open. A host not in
-   * vault mode makes no request.
+   * the watch keeps no history. Other ticks reload same-view file changes
+   * and still check `isCustodyActive`, so a switch to local mode closes the
+   * connection as quickly as before. Insula is polled on the tick only while
+   * its own watch is not open. A host not in vault mode makes no request.
    */
   start(): void {
     if (this.#started) return
@@ -585,6 +602,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     const tick = async () => {
       try {
         if (await this.#listDue()) await this.refresh()
+        else await this.#reloadWatchedRoster()
         await this.refreshInsulaQuota()
         this.#openWatch()
       } catch (error) {
@@ -615,6 +633,30 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     return !(await this.#active())
   }
 
+  async #reloadWatchedRoster(): Promise<void> {
+    const memory = this.#roster
+    if (!memory || this.#refreshing) return
+    const path = this.#options.rosterPath
+    const revision = vaultQuotaFlushRevision(path)
+    const file = await readVaultRoster(path)
+    this.#assertOpen()
+    // Reorders and quota writes do not move the vault view, so the watch
+    // cannot announce them. Leave a different view to discovery, and let
+    // the next tick retry if a refresh or flush overtook this read.
+    if (
+      !file ||
+      file.view !== memory.view ||
+      this.#roster !== memory ||
+      this.#refreshing ||
+      revision !== vaultQuotaFlushRevision(path)
+    )
+      return
+    const next = pendingVaultQuota(path, file)
+    if (JSON.stringify(next) === JSON.stringify(memory)) return
+    this.#roster = next
+    this.#custody?.retain(file.rows)
+  }
+
   /**
    * Open the vault and insula watches once a vault connection exists. Only
    * reached in vault mode: a host in local mode never connects.
@@ -630,12 +672,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       // re-applies it to kept receipts exactly as a poll does. A refresh
       // already in flight may have listed before the change was announced,
       // so wait for it and list again.
-      onView: () =>
+      onView: (view) =>
         this.#track(
           (async () => {
             while (this.#refreshing) await this.#refreshing.catch(() => {})
             if (this.#shutdown.signal.aborted) return
-            await this.refresh()
+            await this.#refreshStandalone(view)
           })(),
         ),
       // Custody has dropped kept receipts, as a poll meeting the same
