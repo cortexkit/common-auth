@@ -158,6 +158,49 @@ describe('hint and failure-ladder marker', () => {
     }
   })
 
+  test('failure history expires an inactive account while other accounts fail', () => {
+    const removed = { ...account, accountId: 'X' }
+    const b = { ...account, accountId: 'B' }
+    const c = { ...account, accountId: 'C' }
+    const lastFailureAt = 1001
+    let failures = failure(new Map(), 1000, removed)
+    failures = failure(failures, lastFailureAt, removed)
+    expect([...failures.values()]).toEqual([{ count: 2, lastFailureAt }])
+
+    failures = failure(failures, lastFailureAt + 1_800_000, b)
+    failures = failure(failures, lastFailureAt + 3_600_001, c)
+    expect(
+      [...failures.values()].find(
+        (streak) => streak.lastFailureAt === lastFailureAt,
+      ),
+    ).toBeUndefined()
+  })
+
+  test('timed success prunes other accounts but keeps streaks at the TTL boundary', () => {
+    const b = { ...account, accountId: 'B' }
+    const c = { ...account, accountId: 'C' }
+    let failures = failure(new Map(), 0, b)
+    failures = failure(failures, 1, c)
+    failures = failure(failures, 2)
+    const afterSuccess = reduceFailureHistory(
+      failures,
+      { type: 'success', account, at: 1001 },
+      1000,
+    )
+    expect([...afterSuccess.values()]).toEqual([{ count: 1, lastFailureAt: 1 }])
+    expect(failures.size).toBe(3)
+  })
+
+  test('quota marker reads only live streaks and leaves its input history unchanged', () => {
+    const failures = failure(failure(new Map(), 0), 1)
+    const until = (now: number, failureTtlMs?: number) =>
+      markFromSignal(signal(), ladder, { now, failures, failureTtlMs })?.until
+    expect(until(3_600_002)).toBe(3_660_002)
+    expect(until(1001, 1000)).toBe(301_001)
+    expect(until(1002, 1000)).toBe(61_002)
+    expect([...failures.values()]).toEqual([{ count: 2, lastFailureAt: 1 }])
+  })
+
   test('AG-MARK-4 rate marks stay at thirty seconds regardless of count', () => {
     let failures: FailureHistory = new Map()
     for (let index = 0; index < 6; index++) {

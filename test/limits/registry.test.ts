@@ -83,6 +83,7 @@ function fixture() {
     b = binding('B')
   let snapshot = createLimitsNamespace(namespace, 'generation-1')
   const bindings = [a, b]
+  const warnings: string[] = []
   const listeners = new Set<() => void>()
   const state = {
     reads: 0,
@@ -155,6 +156,9 @@ function fixture() {
         listeners.delete(callback)
       }
     },
+    warnPublicationFailure() {
+      warnings.push('mark publication failed')
+    },
   }
   async function acquire(
     extra: Partial<Parameters<typeof acquireLimitsRegistry>[0]> = {},
@@ -172,7 +176,7 @@ function fixture() {
     owner: LimitsRegistry,
     id = `op-${++sequence}`,
     who = a,
-  ): LimitsCommand {
+  ): Extract<LimitsCommand, { type: 'mark' }> {
     return {
       ...owner.observe(who),
       producerId: 'producer',
@@ -213,6 +217,7 @@ function fixture() {
     b,
     bindings,
     state,
+    warnings,
     adapter,
     acquire,
     mark,
@@ -416,6 +421,124 @@ async function acquireOtherProcess(f: ReturnType<typeof fixture>) {
     Reflect.set(globalThis, LIMITS_REGISTRY_KEY, processRegistry)
   }
 }
+
+test('a steady stream of marks does not prevent bounded publication', async () => {
+  const f = fixture()
+  const others = Array.from({ length: 11 }, (_, index): IdentityBinding => {
+    const id = `other-${index}`
+    return {
+      ...f.b,
+      account: { ...f.b.account, accountId: id },
+      identity: id,
+    }
+  })
+  f.bindings.push(...others)
+  const writer = await f.acquire()
+  const reader = await acquireOtherProcess(f)
+  const hasA = (snapshot: LimitsPersistenceSnapshot['snapshot']) =>
+    snapshot.marks.some((mark) => mark.key.account.accountId === 'A')
+
+  writer.enqueue(f.mark(writer))
+  expect(hasA(writer.snapshot)).toBe(true)
+  let publishedAt2s = false
+  let readAt5s = false
+  for (const [index, binding] of others.entries()) {
+    const nextAt = (index + 1) * 900
+    if (nextAt === 2700) {
+      await f.clock.advance(2000 - f.clock.now())
+      publishedAt2s = hasA(f.durable())
+    }
+    if (nextAt === 5400) {
+      await f.clock.advance(5000 - f.clock.now())
+      await reader.reload()
+      readAt5s = hasA(reader.snapshot)
+    }
+    await f.clock.advance(nextAt - f.clock.now())
+    writer.enqueue(f.mark(writer, undefined, binding))
+  }
+  await f.clock.advance(10_000 - f.clock.now())
+  await f.clock.advance(1000)
+  expect(hasA(f.durable())).toBe(true)
+  expect({ publishedAt2s, readAt5s }).toEqual({
+    publishedAt2s: true,
+    readAt5s: true,
+  })
+})
+
+test('last-owner disposal publishes a mark queued during a commit', async () => {
+  const f = fixture()
+  const owner = await f.acquire()
+  const gate = hold()
+  f.state.gate = gate
+  owner.enqueue(f.mark(owner))
+  await f.clock.advance(1000)
+  expect(f.state.writes).toBe(1)
+  expect(f.durable().marks).toHaveLength(0)
+
+  owner.enqueue(f.mark(owner, undefined, f.b))
+  const disposed = owner.dispose()
+  await drain()
+  gate.resolve()
+  await disposed
+
+  const accounts = f.durable().marks.map(({ key }) => key.account.accountId)
+  expect(accounts).toContain('A')
+  expect(accounts).toContain('B')
+})
+
+test('disposal times out a hung write and its late completion cannot settle the replacement journal', async () => {
+  const f = fixture()
+  const owner = await f.acquire()
+  const gate = hold()
+  f.state.gate = gate
+  owner.enqueue(f.mark(owner))
+  await f.clock.advance(1000)
+  expect(f.state.writes).toBe(1)
+  owner.enqueue(f.mark(owner, undefined, f.b))
+
+  await owner.dispose()
+  expect(f.state.writes).toBe(1)
+  expect(f.state.unsubscriptions).toBe(1)
+  const replacement = await f.acquire()
+  expect(replacement.pendingCommands).toBe(2)
+
+  gate.resolve()
+  await drain()
+  expect(replacement.pendingCommands).toBe(2)
+  await replacement.flush()
+  expect(f.durable().marks.map(({ key }) => key.account.accountId)).toEqual([
+    'A',
+    'B',
+  ])
+})
+
+test('publication retries back off, warn once and stop retrying each mark at its expiry', async () => {
+  const f = fixture()
+  const owner = await f.acquire()
+  f.state.failWrite = true
+  owner.enqueue({ ...f.mark(owner), until: 3500 })
+  await f.clock.advance(1000)
+  expect(f.state.writes).toBe(1)
+  expect(owner.pendingCommands).toBe(1)
+  await f.clock.advance(500)
+  owner.enqueue(f.mark(owner, undefined, f.b))
+  await f.clock.advance(500)
+  expect(f.state.writes).toBe(2)
+  await f.clock.advance(1499)
+  expect(owner.pendingCommands).toBe(2)
+  await f.clock.advance(1)
+  expect(owner.pendingCommands).toBe(1)
+  expect(f.state.writes).toBe(2)
+  expect(f.warnings).toEqual(['mark publication failed'])
+  f.state.failWrite = false
+  await f.clock.advance(499)
+  expect(f.durable().marks).toHaveLength(0)
+  await f.clock.advance(1)
+  expect(owner.pendingCommands).toBe(0)
+  expect(f.durable().marks.map(({ key }) => key.account.accountId)).toEqual([
+    'B',
+  ])
+})
 
 test('active reader excludes A within 1000 ms plus latency, stops after 5 s idle, and reloads on resume', async () => {
   const f = fixture(),

@@ -69,13 +69,20 @@ export interface FailureStreak {
 /** Owned by the process, not a persisted registry snapshot. */
 export type FailureHistory = ReadonlyMap<string, FailureStreak>
 
+const FAILURE_TTL_MS = 3_600_000
+
 export type FailureEvent =
   | {
       readonly type: 'failure'
       readonly account: AccountKey
       readonly at: number
     }
-  | { readonly type: 'success'; readonly account: AccountKey }
+  | {
+      readonly type: 'success'
+      readonly account: AccountKey
+      /** Supply the event time to expire other accounts; without it only this account is reset. */
+      readonly at?: number
+    }
 
 function accountKey(account: AccountKey): string {
   return JSON.stringify([
@@ -85,22 +92,32 @@ function accountKey(account: AccountKey): string {
   ])
 }
 
+function currentFailures(
+  history: FailureHistory,
+  now: number | undefined,
+  ttlMs: number,
+): Map<string, FailureStreak> {
+  const current = new Map<string, FailureStreak>()
+  // Inactive accounts may never have another event of their own to expire them.
+  for (const [key, streak] of history) {
+    if (now === undefined || !(now - streak.lastFailureAt > ttlMs))
+      current.set(key, streak)
+  }
+  return current
+}
+
 /** Feed committed marker events, not repeated reducer evaluations, into history. */
 export function reduceFailureHistory(
   history: FailureHistory,
   event: FailureEvent,
-  ttlMs = 3600000,
+  ttlMs = FAILURE_TTL_MS,
 ): FailureHistory {
-  const next = new Map(history)
+  const next = currentFailures(history, event.at, ttlMs)
   const key = accountKey(event.account)
   if (event.type === 'success') {
     next.delete(key)
   } else {
-    const previous = history.get(key)
-    const count =
-      !previous || event.at - previous.lastFailureAt > ttlMs
-        ? 1
-        : previous.count + 1
+    const count = (next.get(key)?.count ?? 0) + 1
     next.set(key, { count, lastFailureAt: event.at })
   }
   return next
@@ -110,6 +127,8 @@ export interface MarkerHistory {
   readonly now: number
   /** Includes the current failure event; success removes only that account's streak. */
   readonly failures?: FailureHistory
+  /** Match a custom TTL passed to reduceFailureHistory; the default is one hour. */
+  readonly failureTtlMs?: number
   /** Uniform sample in [0, 1] for the capacity fallback duration; omitted means midpoint. */
   readonly random?: number
 }
@@ -128,7 +147,14 @@ function ladderMs(
     : undefined
   if (reasonDuration !== undefined) return reasonDuration
   if (signal.kind === 'quota-exhausted') {
-    const count = history.failures?.get(accountKey(signal.account))?.count ?? 1
+    const failures =
+      history.failures &&
+      currentFailures(
+        history.failures,
+        history.now,
+        history.failureTtlMs ?? FAILURE_TTL_MS,
+      )
+    const count = failures?.get(accountKey(signal.account))?.count ?? 1
     const index = Math.min(axes.quotaSteps.length - 1, Math.max(0, count - 1))
     const step = axes.quotaSteps[index]
     if (step !== undefined) return step

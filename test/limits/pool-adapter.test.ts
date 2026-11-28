@@ -1,5 +1,6 @@
 import { beforeEach, expect } from 'bun:test'
 import { randomUUID } from 'node:crypto'
+import { writeFile } from 'node:fs/promises'
 import {
   acquireLimitsRegistry,
   createPoolLimitsAdapter,
@@ -266,6 +267,81 @@ it('settles a pending control command as rejected when the pool turns not-ready'
     expect.objectContaining({ status: 'rejected', reason: 'pool-not-ready' }),
   ])
   expect(registry.degradedAgreement).toBe(true)
+})
+
+it('keeps an unexpired mark across a temporary config parse error', async () => {
+  const store = s.open()
+  await store.add({ id: 'a', credential: oauth('r-a'), identity: 'acct-a' })
+  const original = await s.config()
+  let now = Date.now()
+  const warnings: string[] = []
+  const adapter = await createPoolLimitsAdapter({
+    namespace,
+    store,
+    now: () => now,
+    logger: { warn: (message) => warnings.push(message) },
+  })
+  const published = deferred()
+  const timers = new Map<symbol, { at: number; callback: () => void }>()
+  const registry = await acquireLimitsRegistry({
+    adapter,
+    clock: {
+      now: () => now,
+      setTimeout(callback, delay) {
+        const id = Symbol('timer')
+        timers.set(id, { at: now + delay, callback })
+        return id
+      },
+      clearTimeout(timer) {
+        timers.delete(timer as symbol)
+      },
+    },
+    isAccessRestrictive: () => false,
+    onEvent: ({ type }) => {
+      if (type === 'mark') published.resolve()
+    },
+  })
+  hooks.lifetime.finish(() => registry.dispose())
+  const until = now + 120_000
+  const command = mark(await adapter.read())
+  if (command.type !== 'mark') throw new Error('expected mark')
+  registry.enqueue({ ...command, until, evidenceAt: now })
+  expect(registry.snapshot.marks).toHaveLength(1)
+
+  await writeFile(s.configPath, '{ not json')
+  try {
+    expect(await store.load()).toMatchObject({
+      status: 'error',
+      file: 'config',
+    })
+    await expect(
+      createPoolLimitsAdapter({ namespace, store }),
+    ).rejects.toMatchObject({
+      code: 'pool-not-ready',
+    })
+    now += 1000
+    await registry.flush()
+  } finally {
+    await s.writeConfig(original)
+  }
+  await registry.reload()
+  const a = registry.snapshot.marks.find(
+    ({ key }) => key.account.accountId === 'a',
+  )
+  expect(a?.entries[0]?.until).toBe(until)
+  expect((await adapter.read()).snapshot.marks).toHaveLength(0)
+  expect(warnings).toEqual(['limits mark publication failed'])
+
+  now += 1000
+  for (const [id, { at, callback }] of [...timers]) {
+    if (at > now || !timers.delete(id)) continue
+    callback()
+  }
+  await observed(hooks.lifetime, published.promise)
+  const saved = (await adapter.read()).snapshot.marks.find(
+    ({ key }) => key.account.accountId === 'a',
+  )
+  expect(saved?.entries[0]?.until).toBe(until)
 })
 
 it('publishes a debounced mark recorded inside the real onPersisted hook', async () => {

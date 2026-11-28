@@ -14,7 +14,8 @@ function retryAfter(value: string | null, now: number): number | undefined {
     return Number.isFinite(ms) ? ms : undefined
   }
   if (!httpDate.test(text)) return undefined
-  const date = Date.parse(text)
+  // HTTP dates are UTC even in asctime form, which has no written zone.
+  const date = Date.parse(text.endsWith(' GMT') ? text : `${text} GMT`)
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined
 }
 

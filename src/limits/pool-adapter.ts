@@ -27,7 +27,7 @@ export interface PoolLimitsAdapterOptions {
   readonly namespace: string
   readonly store: PoolStore
   readonly now?: () => number
-  /** Receives redacted replacement warnings and background envelope-loss repair failures. */
+  /** Receives replacement, repair and timed-mark publication warnings. */
   readonly logger?: LimitsRecoveryLogger
 }
 
@@ -137,6 +137,8 @@ export async function createPoolLimitsAdapter(
     namespace,
     read,
     subscribe: repair.subscribe,
+    warnPublicationFailure: () =>
+      options.logger?.warn('limits mark publication failed'),
     async commit(commands, previous) {
       guard.assertWritable()
       let committed: LimitsPersistenceCommit | undefined
@@ -184,9 +186,11 @@ export async function createPoolLimitsAdapter(
       } catch (error) {
         // Store operations wrap mutator failures; preserve the typed terminal refusal.
         guard.assertWritable()
+        // An unreadable file may be restored before a mark expires. Only an
+        // actual pending migration is a definitive not-ready refusal here.
         if (
           error instanceof PoolOperationError &&
-          (error.kind === 'pending-migration' || error.kind === 'load-error')
+          error.kind === 'pending-migration'
         )
           throw new LimitsPersistenceRefusal('pool-not-ready')
         throw error

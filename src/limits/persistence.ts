@@ -36,6 +36,8 @@ export interface PersistenceAdapter {
     previous?: LimitsNamespace,
   ): Promise<LimitsPersistenceCommit>
   subscribe?(onChange: () => void): () => void
+  /** Report the start of a timed-mark publication failure without store contents. */
+  warnPublicationFailure?(): void
 }
 
 /** A definitive refusal settles commands; an ordinary I/O error leaves them queued. */

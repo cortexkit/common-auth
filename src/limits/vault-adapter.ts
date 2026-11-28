@@ -26,7 +26,7 @@ export interface VaultLimitsAdapterOptions {
   readonly namespace: string
   readonly path: string
   readonly now?: () => number
-  /** Receives redacted replacement warnings and background envelope-loss repair failures. */
+  /** Receives replacement, repair and timed-mark publication warnings. */
   readonly logger?: LimitsRecoveryLogger
 }
 
@@ -89,6 +89,8 @@ export async function createVaultLimitsAdapter(
     namespace,
     read,
     subscribe: repair.subscribe,
+    warnPublicationFailure: () =>
+      options.logger?.warn('limits mark publication failed'),
     commit: async (commands, previous) => {
       guard.assertWritable()
       let replacement: ReturnType<EnvelopeGuard['decode']>['replacement']

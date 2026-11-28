@@ -28,6 +28,11 @@ export const LIMITS_REGISTRY_KEY = Symbol.for(
 const PREFIX = '@cortexkit/common-auth/limits-registry/schema-v'
 const RELOAD_MS = 1000
 const IDLE_MS = 5000
+const PUBLISH_DEBOUNCE_MS = 1_000
+// Continuous traffic must not keep other processes from seeing pending marks.
+const MAX_PUBLISH_DELAY_MS = 2_000
+const MAX_PUBLISH_RETRY_DELAY_MS = 30_000
+const SHUTDOWN_DRAIN_MS = 2_000
 // Run timers and I/O in the module's async context rather than inheriting a
 // caller's lock-holding callback context, which can prohibit store re-entry.
 const detached = new AsyncResource('common-auth-limits')
@@ -113,6 +118,7 @@ export function clearLimitsAfterProbe(
 
 interface Pending {
   readonly command: LimitsCommand
+  readonly enqueuedAt: number
   readonly event?: 'success'
   readonly recoveryRetries?: number
 }
@@ -176,6 +182,9 @@ class Runtime {
   dirty = true
   live = false
   publicationTimer: unknown
+  retryAt?: number
+  retryDelay?: number
+  warnedPublicationFailure = false
   reloadTimer: unknown
   unsubscribe?: () => void
   reading?: Promise<void>
@@ -284,26 +293,98 @@ class Runtime {
     this.armReload()
   }
 
-  cancelTimers(): void {
+  cancelPublicationTimer(): void {
     if (this.publicationTimer !== undefined)
       this.clock.clearTimeout(this.publicationTimer)
-    if (this.reloadTimer !== undefined)
-      this.clock.clearTimeout(this.reloadTimer)
-    this.publicationTimer = this.reloadTimer = undefined
+    this.publicationTimer = undefined
   }
 
-  schedulePublish(delay: number): void {
-    if (!this.live) return
-    if (this.publicationTimer !== undefined)
-      this.clock.clearTimeout(this.publicationTimer)
+  cancelTimers(): void {
+    this.cancelPublicationTimer()
+    if (this.reloadTimer !== undefined)
+      this.clock.clearTimeout(this.reloadTimer)
+    this.reloadTimer = undefined
+  }
+
+  schedulePublish(): void {
+    if (!this.live || this.writing) return
+    this.cancelPublicationTimer()
+    const now = this.clock.now()
+    const expiry = this.dropExpiredRetries(now)
+    if (!this.journal.size) return
+    let firstMarkAt = Infinity
+    let lastMarkAt = -Infinity
+    let hasControl = false
+    for (const { command, enqueuedAt } of this.journal.values()) {
+      if (command.type !== 'mark') hasControl = true
+      else {
+        firstMarkAt = Math.min(firstMarkAt, enqueuedAt)
+        lastMarkAt = Math.max(lastMarkAt, enqueuedAt)
+      }
+    }
+    // A control includes earlier evidence without waiting for the mark debounce.
+    const at =
+      this.retryAt ??
+      (hasControl
+        ? now
+        : Math.min(
+            lastMarkAt + PUBLISH_DEBOUNCE_MS,
+            firstMarkAt + MAX_PUBLISH_DELAY_MS,
+          ))
     detached.runInAsyncScope(() => {
-      this.publicationTimer = this.clock.setTimeout(() => {
-        this.publicationTimer = undefined
-        detached.runInAsyncScope(() => {
-          void this.flush()
-        })
-      }, delay)
+      this.publicationTimer = this.clock.setTimeout(
+        () => {
+          this.publicationTimer = undefined
+          detached.runInAsyncScope(() => {
+            if (this.retryAt !== undefined && this.clock.now() < this.retryAt)
+              this.schedulePublish()
+            else void this.flush()
+          })
+        },
+        Math.max(0, Math.min(at, expiry) - now),
+      )
     })
+  }
+
+  dropExpiredRetries(now: number): number {
+    let expiry = Infinity
+    // An expired failed mark cannot justify another write. Fresh commands
+    // still take the normal path, including an explicit zero-duration mark.
+    for (const id of this.failed) {
+      const command = this.journal.get(id)?.command
+      if (command?.type !== 'mark') continue
+      if (command.until <= now) {
+        this.failed.delete(id)
+        this.journal.delete(id)
+      } else if (Number.isFinite(command.until)) {
+        expiry = Math.min(expiry, command.until)
+      }
+    }
+    if (!this.failed.size) this.retryAt = this.retryDelay = undefined
+    return expiry
+  }
+
+  retryPublication(batch: readonly Pending[]): void {
+    let markFailed = false
+    for (const { command } of batch) {
+      const id = opId(command)
+      if (!this.journal.has(id)) continue
+      this.failed.add(id)
+      if (command.type === 'mark') markFailed = true
+    }
+    // Keep retry traffic bounded even if new marks arrive during an outage.
+    this.retryDelay = Math.min(
+      this.retryDelay === undefined ? PUBLISH_DEBOUNCE_MS : this.retryDelay * 2,
+      MAX_PUBLISH_RETRY_DELAY_MS,
+    )
+    this.retryAt = this.clock.now() + this.retryDelay
+    if (!markFailed || this.warnedPublicationFailure) return
+    this.warnedPublicationFailure = true
+    try {
+      this.adapter.warnPublicationFailure?.()
+    } catch {
+      // A broken diagnostic sink must not stop retries.
+    }
   }
 
   armReload(): void {
@@ -344,7 +425,7 @@ class Runtime {
         void this.reload()
       })
     })
-    if (this.journal.size) this.schedulePublish(0)
+    this.schedulePublish()
   }
 
   reload(): Promise<void> {
@@ -352,11 +433,14 @@ class Runtime {
     if (this.reading) return this.reading
     const started = this.clock.now()
     this.lastReadAttempt = started
-    this.reading = detached
+    const generation = this.generation
+    const reading = detached
       .runInAsyncScope(async () => {
         try {
           this.dirty = false
-          const clean = this.reconcile(await this.adapter.read(this.snapshot))
+          const view = await this.adapter.read(this.snapshot)
+          if (generation !== this.generation) return
+          const clean = this.reconcile(view)
           if (clean) {
             this.lastReloadAt = started
             if (
@@ -369,15 +453,18 @@ class Runtime {
             }
           }
         } catch (error) {
+          if (generation !== this.generation) return
           this.dirty = true
           this.fail(error)
         }
       })
       .finally(() => {
+        if (this.reading !== reading) return
         this.reading = undefined
         this.armReload()
       })
-    return this.reading
+    this.reading = reading
+    return reading
   }
 
   provisional(): LimitsNamespace {
@@ -419,20 +506,23 @@ class Runtime {
       this.snapshot.operationIds.some((op) => opId(op) === id)
     )
       return
-    this.journal.set(id, { command: structuredClone(command), event })
+    this.journal.set(id, {
+      command: structuredClone(command),
+      enqueuedAt: this.clock.now(),
+      event,
+    })
     this.touch()
-    // A control must include all earlier evidence, even if the mark debounce has not fired.
-    const hasControl = [...this.journal.values()].some(
-      (p) => p.command.type !== 'mark',
-    )
-    this.schedulePublish(hasControl ? 0 : RELOAD_MS)
+    this.schedulePublish()
   }
 
   flush(): Promise<void> {
     if (this.abandoned) return this.writing ?? Promise.resolve()
     if (this.writing) return this.writing
+    this.cancelPublicationTimer()
+    this.dropExpiredRetries(this.clock.now())
     if (!this.journal.size) return Promise.resolve()
-    this.writing = detached
+    const generation = this.generation
+    const writing = detached
       .runInAsyncScope(async () => {
         let batch = [...this.journal.values()]
         while (batch.length && !this.abandoned) {
@@ -441,7 +531,7 @@ class Runtime {
               batch.map((p) => p.command),
               this.snapshot,
             )
-            if (this.abandoned) return
+            if (generation !== this.generation) return
             this.reconcile(result)
             if (!result.authoritative)
               throw new Error('limits-unverifiable-commit')
@@ -452,12 +542,14 @@ class Runtime {
               if (!outcome) throw new Error('limits-missing-acknowledgement')
               this.settle(pending, outcome)
             }
+            this.retryAt = this.retryDelay = undefined
+            this.warnedPublicationFailure = false
           } catch (error) {
+            if (generation !== this.generation) return
             if (limitsEnvelopeAbandonReason(error)) {
               this.fail(error)
               return
             }
-            if (this.abandoned) return
             if (
               error instanceof LimitsPersistenceRefusal &&
               error.code === 'pool-not-ready'
@@ -469,10 +561,8 @@ class Runtime {
                   reason: 'pool-not-ready',
                 })
             } else {
-              for (const pending of batch)
-                if (this.journal.has(opId(pending.command)))
-                  this.failed.add(opId(pending.command))
               this.fail(error)
+              this.retryPublication(batch)
               break
             }
           }
@@ -486,11 +576,13 @@ class Runtime {
         }
       })
       .finally(() => {
+        if (this.writing !== writing) return
         this.writing = undefined
-        if (this.journal.size && this.live) this.schedulePublish(RELOAD_MS)
-        if (this.degradedAgreement && this.live) this.armReload()
+        this.schedulePublish()
+        if (this.degradedAgreement) this.armReload()
       })
-    return this.writing
+    this.writing = writing
+    return writing
   }
 
   settle(pending: Pending, outcome: LimitsPersistenceOutcome): void {
@@ -580,13 +672,38 @@ class Runtime {
 
   async stop(): Promise<void> {
     this.live = false
-    this.generation++
     this.cancelTimers()
-    await this.flush()
-    await this.reading
     this.unsubscribe?.()
     this.unsubscribe = undefined
-    this.cancelTimers()
+    const generation = this.generation
+    const writing = this.writing
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        (async () => {
+          await writing
+          if (generation !== this.generation) return
+          // Marks queued behind an in-flight write still need one final batch.
+          if (
+            !writing ||
+            [...this.journal.keys()].some((id) => !this.failed.has(id))
+          )
+            await this.flush()
+          if (generation === this.generation) await this.reading
+        })(),
+        new Promise<void>((resolve) => {
+          // Use a real deadline even if the publication clock is paused.
+          timer = setTimeout(() => {
+            // Do not let a late read or write settle commands on a new owner.
+            this.generation++
+            this.reading = this.writing = undefined
+            resolve()
+          }, SHUTDOWN_DRAIN_MS)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 }
 
@@ -622,9 +739,9 @@ export async function acquireLimitsRegistry(
     state.cancelTimers()
     throw error
   }
-  let disposed = false
+  let disposal: Promise<void> | undefined
   const active = () => {
-    if (disposed) throw new Error('limits-registry-disposed')
+    if (disposal) throw new Error('limits-registry-disposed')
   }
   return {
     get abandoned() {
@@ -671,8 +788,7 @@ export async function acquireLimitsRegistry(
       return state.reload()
     },
     dispose() {
-      if (disposed) return state.handoff
-      disposed = true
+      if (disposal) return disposal
       state.owners--
       if (!state.owners) {
         state.handoff = state.handoff
@@ -681,7 +797,8 @@ export async function acquireLimitsRegistry(
       } else {
         state.listeners.delete(listener)
       }
-      return state.handoff
+      disposal = state.handoff
+      return disposal
     },
   }
 }
