@@ -5,7 +5,7 @@ One TypeScript package, published as `@cortexkit/common-auth`. This file is a ma
 ## Layout
 
 ```text
-src/<subpath>/   one folder per export in package.json; index.ts is the export's public surface
+src/<subpath>/   export entry points: usually index.ts; quota-sidebar uses index.tsx
 test/<subpath>/  tests for that folder; test/setup-env.ts is the test preload
 test/windows/    scripts the Windows CI jobs run against real owner-only files and a vault fixture
 test/tooling/    tests of the scripts in scripts/
@@ -49,5 +49,5 @@ research/        spike reports behind the OpenCode 2 design
 ## Conventions
 
 - Files are kebab-case; Biome formats and lints; `tsc` typechecks.
-- Changes to stored files are additive: older readers must still read them, and unknown keys are kept on write.
+- Keep changes to stored formats additive so older versions can still read them. For `PoolStore.updateSettings`, edit the supplied draft or return the entire next settings object; omitted ordinary keys are removed. Change `commonAuthLimits` separately with `updateLimitsNamespace`.
 - New behaviour a plugin hasn't adopted stays off unless the plugin opts in.

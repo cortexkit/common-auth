@@ -84,8 +84,10 @@ expiry. That cache is considered lost: the rule stops with
 **`deadline-missed`**, rather than replaying into a potentially cold cache. For implicit caches, supply the plugin's own estimated
 lifetime.
 
-`hours` checks both the due time and the actual send time in its explicit zone;
-a due time outside the window stops with `outside-hours`, rather than waiting
+The rule checks any count or cost cap first, then whether a warm can start
+before the expiry safety margin, and only then the hours window. `hours` checks
+the due time and, when due, the time of the send decision in its explicit zone.
+A due time outside the window stops with `outside-hours`, rather than waiting
 for the next opening. `hours` and `always` allow 24 warms after a real request,
 then stop with `count-cap`. The count is the number already completed: 23 allows
 the 24th, 24 refuses the 25th. Real requests reset the count, costs and timestamps
@@ -123,14 +125,22 @@ model step or real-request activity.
 ## Using CacheKeepManager
 
 Supply `adapter.plan(sessionKey)` to opt in per session, mapping a fresh
-`sessionCachePolicy(sessionKey)` to `{ mode, hours?, costs? }`. The manager never
-reads the routing accessor itself. `undefined` keeps legacy behaviour for a
-target that never had a plan; a previously planned target stops with
-`session-ended`. Plans bypass the legacy clock window and schedule their own
-one-shot due times. Only `auto` without costs retains legacy idle/profile warm
-bounds; all targets retain lifetime, target-count, byte and LRU bounds. Wire
-`onWarmed(sessionKey, { at })` to report a successful warm touch with the applied
-lifetime, and `onWarmStopped(sessionKey, { at, reason })` to report retirement.
+`sessionCachePolicy(sessionKey)` to `{ mode, hours?, costs? }`. For priced `auto`,
+return `costs: { nextWarm, rewrite }`. The manager never reads the routing
+accessor itself. At `track()`, return the lifetime actually applied to the
+captured request as `ttlMs` from `adapter.profile`; otherwise the manager's
+default `ttlMs` applies. A fresh plan does not change a captured target's lifetime.
+An `undefined` plan keeps legacy behaviour for a target that never had a plan;
+a previously planned target stops with `session-ended`. Plans bypass the legacy
+clock window and schedule their own one-shot due times. Only `auto` without costs
+retains legacy idle/profile warm bounds; all targets retain lifetime,
+target-count, byte and LRU bounds.
+
+Wire `onWarmed(sessionKey, { at })` to report a successful warm touch with the
+applied lifetime and `source: 'warm'`. Use the callback's `at`: the manager
+samples its clock after draining the response body and calling `readUsage`, not
+when the provider starts answering. Use `onWarmStopped(sessionKey, { at, reason })`
+to report retirement.
 The manager calls these without awaiting them. It reports a warm only if the
 same target is still tracked after `readUsage`, and reports stops only for
 targets that have actually warmed. Besides the stop reasons `decideCacheKeep`
@@ -138,21 +148,28 @@ returns, it reports `session-ended` (the plan or the session went away),
 `evicted` (dropped to make room under the target or byte caps), `stopped` (the
 manager was stopped),
 `account-changed` (the session now routes to another account), `expired` (an
-unplanned target whose cache lapsed), `deadline-missed` (a planned target whose
-cache lapsed before its warm completed), and `idle`. Real requests reset count, costs and warm timestamps,
-but do not erase the fact that a target warmed earlier in its life.
+unplanned target whose cache lapsed), `deadline-missed` (the planned warm could
+not start before the safety margin or the target expired), and `idle`. A target
+can retire with `deadline-missed` without sending that warm. Real requests reset
+count, costs and warm timestamps, but do not erase the fact that a target warmed
+earlier in its life.
 
 ## Report after handing the reply to the host
 
-Do not await reports on the request path. Only after the reply has reached the
-host, call:
+Do not await reports on the request path. For a real response, report its touch
+only after the reply has reached the host:
 
 ```ts
 reportCacheTouch(sessionId, {
   at: providerAnsweredAt, // integer epoch milliseconds
   ttlMs: appliedTtlMs, // number, or 'implicit'
-  source: 'response', // or 'warm'
+  source: 'response',
 })
+```
+
+After a session that has warmed stops warming, report the stop:
+
+```ts
 reportCacheWarmStopped(sessionId, {
   at: stoppedAt, // integer epoch milliseconds
   reason: 'session-ended',
@@ -161,12 +178,12 @@ reportCacheWarmStopped(sessionId, {
 
 Touches become exactly `{ kind: 'cache_touch', at, ttl_ms, source }`, with the
 lifetime actually applied by the provider. Stops become exactly
-`{ kind: 'cache_warm_stopped', at, reason }`. Known stop reasons are `cost-cap` (only
-`auto`'s cost cap), `count-cap`, `deadline-missed` (a due warm could not complete
-before the cache expired, a timing failure), `outside-hours`, `session-ended`, and
-`unsupported`, the reasons the llm-runner contract defines (since llm-runner
-0.8.56 for `deadline-missed`); any other string is also accepted, for reasons
-it adds later. Report stops only after the session has
-actually warmed. Both helpers are synchronous fire-and-forget, absorb all bridge
-failures, and never retry. The bridge itself retains and resends the newest
-undelivered touch.
+`{ kind: 'cache_warm_stopped', at, reason }`. For both, `at` must be a non-negative
+safe integer in epoch milliseconds. A touch needs a finite non-negative `ttlMs`
+or `'implicit'`, and `source` must be `'response'` or `'warm'`. The helpers
+silently drop reports with invalid fields. `reportCacheWarmStopped` accepts any
+string reason. In billing reports, a reason is forwarded only when warming is
+off and `isCacheWarmStopReason` recognizes it: `cost-cap`, `count-cap`, `deadline-missed`,
+`outside-hours`, `session-ended`, and `unsupported`. Both helpers are synchronous
+fire-and-forget, absorb bridge failures, and never retry. The bridge itself
+retains and resends the newest undelivered touch.
