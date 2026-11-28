@@ -234,13 +234,15 @@ describe('installOpenCode2Auth revocation', () => {
     // Observe the real private map, not installation.size (which counts only
     // remembered attempts). The spy is restored before yielding to other tests.
     const originalSet = Map.prototype.set
-    let tracking: Map<string, Set<unknown>> | undefined
+    type Tracked = { tokens: Set<unknown>; interruptGeneration: number }
+    let tracking: Map<string, Tracked> | undefined
     const spy = spyOn(Map.prototype, 'set').mockImplementation(function (
-      this: Map<string, Set<unknown>>,
+      this: Map<string, Tracked>,
       key,
       value,
     ) {
-      if (key === 'ses_revoked' && value instanceof Set) tracking = this
+      if (key === 'ses_revoked' && (value as Tracked)?.tokens instanceof Set)
+        tracking = this
       return originalSet.call(this, key, value)
     })
     let outcome: Promise<unknown>
@@ -251,7 +253,7 @@ describe('installOpenCode2Auth revocation', () => {
     } finally {
       spy.mockRestore()
     }
-    const tokens = tracking?.get('ses_revoked')
+    const tokens = tracking?.get('ses_revoked')?.tokens
     const heldBeforeForget = tracking?.size
     const tokensBeforeForget = tokens?.size
     // Release before any assertion so even a missing tracker cannot strand work.
