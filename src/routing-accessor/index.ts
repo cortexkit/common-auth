@@ -15,6 +15,7 @@ import { routingHandle } from './handle.js'
 const REQUEST_ID_MAX_LENGTH = 128
 // Give the bridge time to abandon the ask without waiting forever on a broken bridge.
 const ASK_JOIN_GRACE_MS = 500
+const CAPACITY_RETRY_MS = 1_000
 
 export type {
   CacheTouchInput,
@@ -791,11 +792,17 @@ async function sleepForCapacity(
   } while (ms > 0)
 }
 
+export type RoutingCapacityWaitReason = 'capacity' | 'no_answer'
+
 /**
  * Retry the same routing question until capacity opens or routing gives a
- * different answer. There is no overall deadline: a capacity wait is never
- * terminal. Pass an AbortSignal when available; OpenCode 2's WebSocket
- * handshake has no AbortSignal.
+ * different answer. An initial missing answer returns undefined as usual.
+ * After a capacity refusal, retry a missing answer after one second: routing
+ * already reported a full cap, and silence does not show capacity has opened.
+ * A custom `sleep(ms, signal, { reason })` gets `capacity` after a capacity
+ * refusal and `no_answer` after a missing answer during the wait.
+ * There is no overall deadline. Pass an AbortSignal when available; OpenCode 2's
+ * WebSocket handshake has no AbortSignal.
  *
  * Each ask sends `waits_for_capacity: true`. Without that flag, the relay
  * maps a capacity refusal to `account_selection_final` so a caller that
@@ -808,7 +815,11 @@ export async function askRoutingUntilCapacity<
   options: {
     signal?: AbortSignal
     now?: () => number
-    sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void>
+    sleep?: (
+      ms: number,
+      signal: AbortSignal | undefined,
+      details: { reason: RoutingCapacityWaitReason },
+    ) => Promise<void>
   },
 ): Promise<RoutingSelection<Candidate> | RoutingRefusal | undefined> {
   const {
@@ -831,24 +842,34 @@ export async function askRoutingUntilCapacity<
             ? input.requestId
             : randomUUID(),
         }
+  let waitingForCapacity = false
   while (true) {
     signal?.throwIfAborted()
     const answer = await askRoutingOnce(request, true)
     signal?.throwIfAborted()
-    if (answer && 'refused' in answer) {
-      const { code, resetsAtMs } = answer.refused
-      if (code === 'concurrency_full' && resetsAtMs !== undefined) {
-        const remainingMs = resetsAtMs - now()
-        signal?.throwIfAborted()
-        try {
-          await sleep(remainingMs < 0 ? 1000 : remainingMs, signal)
-        } finally {
-          signal?.throwIfAborted()
-        }
-        continue
-      }
+    let waitMs = CAPACITY_RETRY_MS
+    let reason: RoutingCapacityWaitReason
+    if (
+      answer &&
+      'refused' in answer &&
+      answer.refused.code === 'concurrency_full' &&
+      answer.refused.resetsAtMs !== undefined
+    ) {
+      waitingForCapacity = true
+      const remainingMs = answer.refused.resetsAtMs - now()
+      waitMs = remainingMs < 0 ? CAPACITY_RETRY_MS : remainingMs
+      reason = 'capacity'
+    } else if (answer === undefined && waitingForCapacity) {
+      reason = 'no_answer'
+    } else {
+      return answer
     }
-    return answer
+    signal?.throwIfAborted()
+    try {
+      await sleep(waitMs, signal, { reason })
+    } finally {
+      signal?.throwIfAborted()
+    }
   }
 }
 

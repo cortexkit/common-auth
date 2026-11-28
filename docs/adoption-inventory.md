@@ -1725,15 +1725,15 @@ client yet.
 Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turnNotes`,
 `CACHE_WARM_STOP_REASONS`, `isCacheWarmStopReason`, `PLUGIN_WAIT_REASONS`. Type exports:
 `RoutingCandidate`, `AskRoutingInput`, `RoutingHold`, `RoutingSelection`, `RoutingRefusal`,
-`ReportRoutingInput`, `BillingUsage`, `BillingRequestKind`, `BillingOutcome`,
-`PluginWaitReason`.
+`RoutingCapacityWaitReason`, `ReportRoutingInput`, `BillingUsage`, `BillingRequestKind`,
+`BillingOutcome`, `PluginWaitReason`.
 
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
 | `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId? }`; deadline defaults to 1500 ms, above routing's normal tail so ordinary latency does not bypass routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection's `candidate` is the original eligible input object with its inferred type | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, exhausted }` to the base input | Sends `mode`, `request_id` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid continue fields return `undefined` without calling routing |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
-| `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }` | Waits and retries only on `concurrency_full`; returns any other answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
+| `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }` | Waits on `concurrency_full` and retries missing answers while waiting; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
 | `reportRouting(input)` | `{ sessionId, accountId, credentialId?, outcome: 'served', headers: Record<string, string> }` or `{ sessionId, accountId, credentialId?, outcome: 'exhausted', window: '5h' \| '7d', pool?: string, resetsAt? }` or `{ sessionId, accountId, credentialId, outcome: 'credential_refused', providerCode: string }` | `void`; fire-and-forget, never awaits routing | never throws; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
 | `reportRouting(input)` (transient backoff) | `{ sessionId, accountId, credentialId?, kind: 'transient_backoff', retryAtMs, providerCode? }` | `void`; sends `{ kind: 'transient_backoff', account_id, credential_id?, retry_at_ms, provider_code? }` through the session handle | never throws; an invalid field, even an optional field if supplied, drops the report |
 | `turnNotes(sessionId)` | session id | `readonly { afterToolUseId: string, text: string }[]` in the order returned by `turn_notes()`; fresh objects | never throws; if no routing handle is available or reading it fails, returns `[]`; invalid entries are dropped |
@@ -1943,11 +1943,11 @@ message text from routing. The runner, rather than the plugin, uses the refusal'
 `retryAfterSecs` / `resetsAtMs` timing advice to continue the turn. On a continue
 refusal, keep the run paused as described above.
 A missing handle, timeout, thrown or rejected call or unreadable answer
-still means the plugin keeps its own choice, even with refusals enabled. A
-routing outage must not stop requests. Existing callers keep the selection-only
-return type; explicitly typed opt-in inputs use `AskRoutingInput<Candidate, true>`
-(or `boolean` for a dynamic flag), while its second type parameter defaults to
-`false` for existing typed inputs.
+still means the plugin keeps its own choice, even with refusals enabled, unless
+`askRoutingUntilCapacity` is already waiting on a full cap. Existing callers keep
+the selection-only return type; explicitly typed opt-in inputs use
+`AskRoutingInput<Candidate, true>` (or `boolean` for a dynamic flag), while its
+second type parameter defaults to `false` for existing typed inputs.
 
 **Capacity waits.** `askRoutingUntilCapacity` opts into refusals and sends
 `waits_for_capacity: true` on every ask. Plain `askRouting` does not send that
@@ -1955,9 +1955,14 @@ flag, so the relay maps a capacity refusal to `account_selection_final` rather
 than letting a caller that cannot wait send past the cap. The helper pauses the
 same run until `resetsAtMs` (or waits one second if the reset is in the past),
 then re-asks with the same `requestId`. If a first ask has no valid id, the
-helper creates a UUID. There is no overall cap because the wait is not a
-failure. Pass an `AbortSignal` if the host provides one; OpenCode 2's WebSocket
-handshake does not. `options.signal` takes precedence over `input.signal`.
+helper creates a UUID. A missing answer after a capacity refusal prompts another
+ask after one second, because it does not show the cap has opened. An injected
+`sleep(ms, signal, { reason })` receives the `RoutingCapacityWaitReason` value
+`capacity` after a capacity refusal or `no_answer` after a missing answer during
+the wait.
+There is no overall cap because the wait is not a failure. Pass an `AbortSignal`
+if the host provides one; OpenCode 2's WebSocket handshake does not.
+`options.signal` takes precedence over `input.signal`.
 The helper passes the signal to every ask and waits for the current ask or
 sleep to finish before rejecting on cancellation. It does not start another ask
 after cancellation. The default wait uses a timer that does not keep the

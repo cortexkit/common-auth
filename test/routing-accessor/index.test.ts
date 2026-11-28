@@ -987,6 +987,9 @@ describe('askRouting', () => {
 })
 
 describe('askRoutingUntilCapacity', () => {
+  type CapacitySleep = NonNullable<
+    Parameters<typeof askRoutingUntilCapacity>[1]['sleep']
+  >
   const reset = 1_750_000_060_000
   const capacityRefusal = (resetsAtMs: number) => ({
     refused: {
@@ -1022,7 +1025,7 @@ describe('askRoutingUntilCapacity', () => {
       'waits_for_capacity',
     )
 
-    const sleep = mock(async (ms: number, _signal: AbortSignal | undefined) => {
+    const sleep = mock<CapacitySleep>(async (ms) => {
       now += ms
     })
     const result = await askRoutingUntilCapacity(input, {
@@ -1032,8 +1035,8 @@ describe('askRoutingUntilCapacity', () => {
     })
     expect(result).toEqual({ candidate })
     expect(sleep.mock.calls).toEqual([
-      [2000, signal],
-      [3000, signal],
+      [2000, signal, { reason: 'capacity' }],
+      [3000, signal, { reason: 'capacity' }],
     ])
     for (const [, options] of accountFor.mock.calls.slice(1)) {
       expect(options).toStrictEqual({ deadlineMs: 1500, signal })
@@ -1068,13 +1071,13 @@ describe('askRoutingUntilCapacity', () => {
         Promise.resolve(capacityRefusal(reset)),
       )
       install(() => ({ accountFor }))
-      const sleep = mock(
-        async (_ms: number, _signal: AbortSignal | undefined) => {},
-      )
+      const sleep = mock<CapacitySleep>(async () => {})
       expect(
         await askRoutingUntilCapacity(continueAsk, { now: () => now, sleep }),
       ).toEqual({ candidate })
-      expect(sleep.mock.calls).toEqual([[waitMs, undefined]])
+      expect(sleep.mock.calls).toEqual([
+        [waitMs, undefined, { reason: 'capacity' }],
+      ])
       expect(accountFor.mock.calls).toHaveLength(2)
       for (const [request] of accountFor.mock.calls) {
         expect(request).toMatchObject({
@@ -1086,6 +1089,59 @@ describe('askRoutingUntilCapacity', () => {
       }
     },
   )
+
+  test('retries a missing answer after a capacity refusal and returns the selection', async () => {
+    let now = reset - 2000
+    const { signal } = new AbortController()
+    const requestId = 'capacity-wait'
+    const accountFor = mock(
+      async (_request: Record<string, unknown>): Promise<unknown> => selection,
+    )
+    accountFor.mockImplementationOnce(async () => capacityRefusal(reset))
+    accountFor.mockImplementationOnce(async () => undefined)
+    install(() => ({ accountFor }))
+    const sleep = mock<CapacitySleep>(async (ms) => {
+      now += ms
+    })
+
+    expect(
+      await askRoutingUntilCapacity(
+        { ...input, requestId },
+        { now: () => now, signal, sleep },
+      ),
+    ).toEqual({ candidate })
+    expect(sleep.mock.calls).toEqual([
+      [2000, signal, { reason: 'capacity' }],
+      [1000, signal, { reason: 'no_answer' }],
+    ])
+    expect(
+      accountFor.mock.calls.map(([request]) => request.request_id),
+    ).toEqual([requestId, requestId, requestId])
+  })
+
+  test('throws the abort reason while waiting after a missing capacity answer', async () => {
+    const controller = new AbortController()
+    const reason = new Error('request cancelled')
+    const accountFor = mock(async (): Promise<unknown> => selection)
+    accountFor.mockImplementationOnce(async () => capacityRefusal(reset))
+    accountFor.mockImplementationOnce(async () => undefined)
+    install(() => ({ accountFor }))
+    const sleep = mock<CapacitySleep>(async () => controller.abort(reason))
+    sleep.mockImplementationOnce(async () => {})
+
+    await expect(
+      askRoutingUntilCapacity(input, {
+        now: () => reset - 2000,
+        signal: controller.signal,
+        sleep,
+      }),
+    ).rejects.toBe(reason)
+    expect(sleep.mock.calls).toEqual([
+      [2000, controller.signal, { reason: 'capacity' }],
+      [1000, controller.signal, { reason: 'no_answer' }],
+    ])
+    expect(accountFor).toHaveBeenCalledTimes(2)
+  })
 
   test('joins an in-flight capacity ask on abort and does not re-ask', async () => {
     const controller = new AbortController()
@@ -1133,7 +1189,9 @@ describe('askRoutingUntilCapacity', () => {
       sleep,
     })
     await entered.promise
-    expect(sleep).toHaveBeenCalledWith(2000, controller.signal)
+    expect(sleep).toHaveBeenCalledWith(2000, controller.signal, {
+      reason: 'capacity',
+    })
     const settled = mock((_result: unknown) => {})
     const rejected = pending.catch((error: unknown) => error)
     void rejected.then(settled)
@@ -1202,13 +1260,16 @@ describe('askRoutingUntilCapacity', () => {
       { refused: { code: 'account_limit_exhausted' } },
     ],
     [null, undefined],
+    [undefined, undefined],
   ] as const)(
     'returns a non-capacity answer without waiting: %p',
     async (answer, expected) => {
       const accountFor = mock(async () => answer)
       install(() => ({ accountFor }))
       const sleep = mock(async () => {})
-      expect(await askRoutingUntilCapacity(input, { sleep })).toEqual(expected)
+      expect(
+        await askRoutingUntilCapacity(input, { now: () => reset, sleep }),
+      ).toEqual(expected)
       expect(accountFor).toHaveBeenCalledTimes(1)
       expect(sleep).not.toHaveBeenCalled()
     },
