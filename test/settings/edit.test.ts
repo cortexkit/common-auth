@@ -169,6 +169,13 @@ describe('settings edit validation', () => {
 })
 
 describe('settings edit destinations and order', () => {
+  test('removing wait keeps the inline comment before retry_wait', () => {
+    const source = '{"wait":3, /* baseline for retries */ "retry_wait":5}'
+    const result = update(source, [{ setting: 'wait', remove: true }])
+    expect(value(result.text)).toEqual({ retry_wait: 5 })
+    expect(result.text).toMatch(/\/\* baseline for retries \*\/\s*"retry_wait"/)
+  })
+
   test.each([
     [
       'wait',

@@ -96,6 +96,32 @@ function projectFile(project: string): string {
 }
 
 describe('settings reads', () => {
+  test('retries an unchanged settings file after a transient EMFILE', async () => {
+    const saved = '{ "x": 2 }'
+    await put(file, saved)
+    let reads = 0
+    setSettingsFsForTest({
+      readFile: (async (...args: Parameters<typeof readFile>) => {
+        reads++
+        if (reads === 1)
+          throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' })
+        return readFile(...args)
+      }) as typeof readFile,
+    })
+    const handle = openSettings(definition, {
+      file,
+      log,
+      separateInstall: false,
+    })
+
+    expect(await handle.get('x', getOptions)).toBe(1)
+    expect(reads).toBe(1)
+    expect(handle.report()).toMatchObject([{ reason: 'unreadable' }])
+    const retried = await handle.get('x', getOptions)
+    expect(await readFile(file, 'utf8')).toBe(saved)
+    expect(retried).toBe(2)
+  })
+
   test('an unchanged user file costs one seam stat and no read or lstat', async () => {
     await put(file, '{ "x": 2 }')
     const fs = countedFs()

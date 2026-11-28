@@ -206,6 +206,17 @@ function removeMember(
       token !== SyntaxKind.BlockCommentTrivia
     )
       break
+    // A block comment between the separator and a key on its closing line
+    // introduces the next member, rather than describing the one being removed.
+    if (
+      token === SyntaxKind.BlockCommentTrivia &&
+      comma &&
+      scanner.getTokenOffset() >= comma.end &&
+      next &&
+      !/[\r\n]/.test(text.slice(scanner.getPosition(), next.offset))
+    ) {
+      break
+    }
     removeEnd = scanner.getPosition()
     // A multiline trailing comment belongs to the member, but comments starting
     // on subsequent lines do not.

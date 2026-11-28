@@ -213,7 +213,7 @@ describe('settings update platform contract', () => {
         outcome: 'updated',
       })
       expect(reads).toBeGreaterThanOrEqual(2)
-      // The update stats the file once to keep its mode.
+      // The writer uses stat for the original mode and the publication check.
       expect(stats).toBeGreaterThanOrEqual(1)
       expect(await settings.get('x', context)).toBe(2)
       expect(settings.report()).toEqual([])

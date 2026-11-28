@@ -9,6 +9,7 @@ interface SettingsWriteOptions {
   hasBom: boolean
   /** Absent for a missing target; otherwise the existing file's stat mode. */
   existingMode?: number
+  sourceStillCurrent?: () => Promise<boolean>
   lock: { assertOwned(): Promise<void> }
   logger?: { warn(message: string, details?: Record<string, unknown>): void }
   platform?: NodeJS.Platform
@@ -36,7 +37,7 @@ export function setSettingsWriteStepHookForTest(hook?: StepHook): void {
 /** Publish already validated edits while the caller holds the target's lock. */
 export async function writeSettings(
   options: SettingsWriteOptions,
-): Promise<{ outcome: 'updated' }> {
+): Promise<{ outcome: 'updated' | 'source-changed' }> {
   const { target, text, hasBom, existingMode, lock, logger } = options
   const platform = options.platform ?? process.platform
   const temp = `${target}.${randomUUID()}.tmp`
@@ -57,6 +58,9 @@ export async function writeSettings(
     await stepHook?.('staged', { target, temp })
     await lock.assertOwned()
     if (existingMode !== undefined) {
+      if (options.sourceStillCurrent && !(await options.sourceStillCurrent())) {
+        return { outcome: 'source-changed' }
+      }
       try {
         await SettingsFs.rename(temp, target)
       } catch (error) {

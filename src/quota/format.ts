@@ -530,7 +530,11 @@ export function formatQuota(
 ): string {
   const parts = quotaTextParts(quota, options)
   if (parts.length > 0) return parts.join(' · ')
-  return quota && quota.limits.length > 0
+  // A window without a number is still a reading record, not evidence that
+  // the provider has no limits. Only absence and retirement records say that.
+  return quota &&
+    quota.limits.length > 0 &&
+    quota.limits.every((limit) => limit.kind !== 'reading')
     ? NO_LIMITS_REPORTED
     : NO_QUOTA_READING
 }

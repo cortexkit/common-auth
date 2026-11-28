@@ -16,7 +16,10 @@ import { setSettingsWriteStepHookForTest } from '../../src/settings/write.js'
 
 const definition = defineSettings({
   plugin: 'example',
-  settings: { x: { value: integer(), default: 1, hosts: 'both' } },
+  settings: {
+    x: { value: integer(), default: 1, hosts: 'both' },
+    y: { value: integer(), default: 1, hosts: 'both' },
+  },
 })
 const log = { warn: () => {}, info: () => {} }
 const context = { host: 'pi' }
@@ -98,6 +101,76 @@ function publications() {
 }
 
 describe('settings update and move publication', () => {
+  test('an update replans from a direct editor save made after staging', async () => {
+    await fs.writeFile(file, '{"x":1,"y":1}\n')
+    const editorTemp = join(root, 'editor.jsonc')
+    const staged: unknown[] = []
+    setSettingsWriteStepHookForTest(async (_step, { target, temp }) => {
+      staged.push(parse(await fs.readFile(temp, 'utf8')))
+      if (staged.length !== 1) return
+      await fs.writeFile(editorTemp, '{"x":1,"y":3}\n')
+      await fs.rename(editorTemp, target)
+    })
+
+    expect(
+      await handle().update((current) => {
+        if (current.status !== 'ready')
+          throw new Error('expected an existing file')
+        return [{ setting: 'x', value: Number(current.document.y) + 1 }]
+      }, context),
+    ).toEqual({ outcome: 'updated' })
+    expect(staged).toEqual([
+      { x: 2, y: 1 },
+      { x: 4, y: 3 },
+    ])
+    expect(parse(await fs.readFile(file, 'utf8'))).toEqual({ x: 4, y: 3 })
+    expect((await fs.readdir(root)).sort()).toEqual([
+      'example.jsonc',
+      'legacy.json',
+    ])
+  })
+
+  test('a second external change during the redo refuses busy without replacing the new bytes', async () => {
+    await fs.writeFile(file, '{"x":1,"y":1}')
+    let saves = 0
+    setSettingsWriteStepHookForTest(async (_step, { target }) => {
+      await fs.writeFile(target, `{"x":1,"y":${++saves + 1}}`)
+    })
+    await expect(
+      handle().update([{ setting: 'x', value: 2 }], context),
+    ).rejects.toMatchObject({
+      code: 'settings-busy',
+    })
+    expect(saves).toBe(2)
+    expect(await fs.readFile(file, 'utf8')).toBe('{"x":1,"y":3}')
+  })
+
+  test('a malformed external save is never replaced and keeps its specific refusal', async () => {
+    await fs.writeFile(file, '{"x":1}')
+    setSettingsWriteStepHookForTest(async (_step, { target }) => {
+      await fs.writeFile(target, '{"x":')
+    })
+    await expect(
+      handle().update([{ setting: 'x', value: 2 }], context),
+    ).rejects.toMatchObject({
+      code: 'settings-unparseable',
+    })
+    expect(await fs.readFile(file, 'utf8')).toBe('{"x":')
+  })
+
+  test('an external deletion is not undone even with createMissing', async () => {
+    await fs.writeFile(file, '{"x":1}')
+    setSettingsWriteStepHookForTest(async (_step, { target }) =>
+      fs.unlink(target),
+    )
+    await expect(
+      handle(true).update([{ setting: 'x', value: 2 }], context),
+    ).rejects.toMatchObject({
+      code: 'settings-busy',
+    })
+    await expect(fs.lstat(file)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
   test('a staged createMissing update refuses settings-busy after a move publishes', async () => {
     const { link, rename } = publications()
     const staged = deferred()

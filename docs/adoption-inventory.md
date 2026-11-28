@@ -1088,7 +1088,7 @@ an existing override object. A setting holding a plain value stays top-level.
 
 Use `update(plan, options)` for whole-list settings or to restore protection values
 (such as killswitches and account floors saved in plugin memory) only when the
-file is missing: `SettingsUpdatePlan` computes edits once under
+file is missing: `SettingsUpdatePlan` computes edits under
 the write lock from `SettingsCurrent`, either `{ status: 'missing' }` (only with
 `createMissing: true`) or `{ status: 'ready', document }`, a deeply frozen plain
 copy of the parsed document (an empty file gives `{}`). The plan must be
@@ -1108,9 +1108,12 @@ serialize. It resolves folders with `realpath` and follows file symlinks with
 `readlink`, avoiding file `realpath` races during atomic replacement. Dangling
 links and symlink loops refuse as unavailable. `lockTimeoutMs` defaults to 2 s.
 It rereads and edits under that lock, then publishes a synced temporary file.
-Existing files are replaced by rename;
-new files are published by hard link so a file that appeared meanwhile is never
-overwritten. There is no unsafe fallback on filesystems without hard links.
+Before replacing an existing file by rename, the writer checks that the file
+hasn't changed. If an editor saved a newer document, the writer reads and plans
+once more under the same lock. If the file is deleted or changes again, the
+update refuses as busy. The check is best-effort for editors that don't use
+the lock. New files are published by hard link so a file that appeared meanwhile
+is never overwritten. There is no unsafe fallback on filesystems without hard links.
 
 With `createMissing: true`, a new folder is requested as 0700 and a new file as
 0644. Existing file permission bits are kept on Linux and macOS; Windows uses
@@ -1136,7 +1139,7 @@ and an optional cause. `SETTINGS_REFUSAL_CODES` is this frozen list;
 | `settings-unparseable` | The file is not parseable as an object, or has duplicate keys. Nothing is rewritten. |
 | `settings-newer-version` | The file has an integer `schema_version > 1`. Older code must not rewrite a newer file. |
 | `settings-invalid-value` | An undeclared setting, invalid field path or value, or an edit that leaves its value invalid. |
-| `settings-busy` | Lock contention or a changing lock record, a changed real-path target while locking, a file appearing before creation, or Windows refusing a rename as busy/denied. |
+| `settings-busy` | Lock contention or a changing lock record, a changed real-path target, a file appearing before creation, deletion of the input or another change during the redo, or Windows refusing a rename as busy/denied. |
 | `settings-unavailable` | A separate install, unavailable folder/file, a missing file when `createMissing` is false, an unsafe/unavailable lock folder, or new-file publication on a filesystem without hard links. Also used by path resolution when no absolute base is available. |
 
 Other I/O or lock errors can still propagate. Do not treat every thrown error as
@@ -1170,10 +1173,12 @@ source writers, such as config `save` then state `save`.
 or any `sources[].locks`, directly or through a store call: it would wait on
 itself. Read live account records without taking those locks.
 
-For each setting, the first mapped source's value is primary. If host overrides
-are allowed, differing values from the first `opencode` and `pi` entries become
-host overrides beside `default: primary`. With no such difference, the value is
-plain top-level. `differing` reports only differences the chosen plain/host values
+For each setting, the first non-isolated mapped source's value is primary;
+isolated values go only in their host blocks, including when there is no primary.
+If host overrides are allowed, differing values from the first `opencode` and
+`pi` entries also become host overrides. The primary goes in `default` when there
+are any host overrides, or stays plain top-level otherwise.
+`differing` reports only differences the chosen plain/host values
 cannot preserve, such as conflicting entries for one host or values without an
 allowed host override. Each entry is `{ setting, values: { source, host, value }[] }`
 and is logged at info. A difference fully preserved by host overrides is not in

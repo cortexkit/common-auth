@@ -7,6 +7,7 @@ import { lockPathFor } from '../../src/fs/with-lock.js'
 import { defineSettings } from '../../src/settings/define.js'
 import { boolean, integer, object } from '../../src/settings/descriptors.js'
 import { setSettingsFsForTest } from '../../src/settings/fs.js'
+import { openSettings } from '../../src/settings/handle.js'
 import {
   type MoveOptions,
   type MoveOutcome,
@@ -108,6 +109,106 @@ async function contents(): Promise<Record<string, unknown>> {
 }
 
 describe('settings move', () => {
+  test.each([undefined, 3, 7])(
+    'moves an isolated host value without sharing it (Pi value: %s)',
+    async (piValue) => {
+      const isolated = defineSettings({
+        plugin: 'example',
+        settings: {
+          wait: {
+            value: integer(),
+            default: 10,
+            hosts: 'both',
+            overrides: { host: true, isolatedHosts: ['opencode'] },
+          },
+        },
+      })
+      const legacy = await source('opencode')
+      await fs.writeFile(legacy.path, '{"wait":3}\n')
+      const sources = [legacy]
+      if (piValue !== undefined) {
+        const pi = await source('pi', 'pi-legacy.json')
+        await fs.writeFile(pi.path, JSON.stringify({ wait: piValue }))
+        sources.push(pi)
+      }
+      const moveOptions = options({
+        definition: isolated,
+        sources,
+        map: (entries) => ({
+          entries: entries.flatMap((entry, source) =>
+            entry.present
+              ? [
+                  {
+                    source,
+                    setting: 'wait',
+                    value: (entry.value as { wait: number }).wait,
+                  },
+                ]
+              : [],
+          ),
+          unmapped: [],
+        }),
+      })
+      expect(await moveSettingsOnce(moveOptions)).toEqual(result('moved'))
+      const handle = openSettings(isolated, {
+        file: target,
+        log: moveOptions.log,
+        separateInstall: false,
+      })
+      expect(await handle.get('wait', { host: 'opencode' })).toBe(3)
+      expect(await handle.get('wait', { host: 'pi' })).toBe(piValue ?? 10)
+      expect(await contents()).toEqual({
+        schema_version: 1,
+        wait:
+          piValue === undefined
+            ? { opencode: 3 }
+            : { default: piValue, opencode: 3 },
+      })
+    },
+  )
+
+  test('does not publish a completed move without a source created after staging', async () => {
+    const first = await source()
+    const lateFolder = join(root, 'pi-not-installed')
+    const latePath = join(lateFolder, 'legacy.json')
+    const second = {
+      host: 'pi',
+      path: latePath,
+      locks: [{ path: latePath, name: 'save' }],
+      read: parse,
+    }
+    let lateSaved = false
+    setSettingsMoveStepHookForTest(async (step) => {
+      if (step !== 'staged') return
+      await fs.mkdir(lateFolder)
+      await fs.writeFile(latePath, '{"plain":8}\n')
+      lateSaved = true
+    })
+
+    const moveOptions = options({
+      sources: [first, second],
+      map: (legacy) => ({
+        entries: legacy.flatMap((entry, index) =>
+          entry.present
+            ? Object.entries(entry.value as Record<string, unknown>).map(
+                ([setting, value]) => ({ source: index, setting, value }),
+              )
+            : [],
+        ),
+        unmapped: [],
+      }),
+    })
+    const moved = await moveSettingsOnce(moveOptions)
+    expect(lateSaved).toBe(true)
+    expect(moved).toEqual(result('busy'))
+    expect(await exists(target)).toBe(false)
+    expect(await exists(`${first.path}.MOVED_READPLEASE`)).toBe(false)
+
+    setSettingsMoveStepHookForTest()
+    expect(await moveSettingsOnce(moveOptions)).toEqual(result('moved'))
+    expect(await contents()).toEqual({ schema_version: 1, count: 4, plain: 8 })
+  })
+
   test('separate install performs no filesystem calls and creates nothing', async () => {
     const calls: string[] = []
     const fail = async () => {

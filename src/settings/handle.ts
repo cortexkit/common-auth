@@ -50,7 +50,8 @@ export interface SettingsHandle<
 type ReadOutcome =
   | { status: 'snapshot'; snapshot: SettingsSnapshot }
   | { status: 'missing' }
-  | { status: 'unparseable' | 'unreadable' }
+  | { status: 'unparseable' }
+  | { status: 'unreadable'; readFailed: boolean }
 
 interface FileState {
   status: ReadOutcome['status']
@@ -82,14 +83,20 @@ export function openSettings<
 ): SettingsHandle<S> {
   options = { createMissing: false, lockTimeoutMs: 2_000, ...options }
   const userPath = resolve(options.file)
-  const cacheOptions = {
-    followSymlinks: true,
-    // Read SettingsFs at call time so setSettingsFsForTest reaches open handles.
-    stat: (path: string) => SettingsFs.stat(path),
-    lstat: (path: string) => SettingsFs.lstat(path),
-  }
-  const userCache = new FileReadCache<ReadOutcome>(cacheOptions)
-  const projectCache = new FileReadCache<ReadOutcome>(cacheOptions)
+  const createCache = () =>
+    new FileReadCache<ReadOutcome>({
+      followSymlinks: true,
+      // Read SettingsFs at call time so setSettingsFsForTest reaches open handles.
+      stat: (path: string) => SettingsFs.stat(path),
+      lstat: (path: string) => SettingsFs.lstat(path),
+      // Stat can succeed while a read fails transiently. Cache absence only when
+      // the probe agrees, and retry I/O errors even if the file hasn't changed.
+      shouldCache: (outcome, [identity]) =>
+        !(outcome.status === 'unreadable' && outcome.readFailed) &&
+        (outcome.status === 'missing') === (identity === 'absent'),
+    })
+  const userCache = createCache()
+  const projectCache = createCache()
   let user: FileState | undefined
   const projects = new Map<string, FileState>()
   // A project's report and resolution use only the source selected by its read.
@@ -118,7 +125,7 @@ export function openSettings<
     let loaded = false
     const seen = (path: string, content: string | symbol): void => {
       if (!windows) {
-        // The cache calls this reader only when the file changed.
+        // The cache calls this reader on a miss, including retries after failures.
         loaded = true
         return
       }
@@ -135,7 +142,7 @@ export function openSettings<
             ? 'missing'
             : 'unreadable'
         seen(path as string, unreadFile[status])
-        return { status }
+        return status === 'missing' ? { status } : { status, readFailed: true }
       }
       seen(path as string, text)
       let parsed: SettingsParseResult
@@ -144,7 +151,7 @@ export function openSettings<
         try {
           value = reader(text)
         } catch {
-          return { status: 'unreadable' }
+          return { status: 'unreadable', readFailed: false }
         }
         if (!isJsonObject(value)) return { status: 'unparseable' }
         // Legacy readers return an object keyed by setting name, not JSONC text.

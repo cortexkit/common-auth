@@ -143,6 +143,28 @@ describe('shared quota wording', () => {
     expect(quotaTextParts(undefined, { now })).toEqual([])
   })
 
+  test.each(['full', 'compact', 'narrow'] as const)(
+    'a limit without a number is shown as no reading in the %s form',
+    (form) => {
+      expect(
+        formatQuota(
+          {
+            scope: 'all',
+            limits: [
+              {
+                scope: 'all',
+                label: 'primary',
+                kind: 'reading',
+                checkedAt: 1000,
+              },
+            ],
+          },
+          { now: 1000, form },
+        ),
+      ).toBe(NO_QUOTA_READING)
+    },
+  )
+
   test('a reading older than fifteen minutes is marked with its age in both forms', () => {
     const map = (checkedAt: number) =>
       quotaMap([reading('primary', 42, { windowMinutes: 300, checkedAt })])

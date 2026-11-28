@@ -207,23 +207,35 @@ function merge(
     options.definition.settings,
   )) {
     const entries = bySetting.get(setting)?.sort((a, b) => a.source - b.source)
-    const primary = entries?.[0]
-    if (!entries || !primary) continue
+    if (!entries?.length) continue
+    const isIsolated = (host: string) =>
+      declaration.overrides?.isolatedHosts?.includes(host) ?? false
+    // Isolated hosts ignore the shared value, and their preferences shouldn't
+    // become the shared value for other hosts either.
+    const primary = entries.find(({ host }) => !isIsolated(host))
     const hosts = new Map<string, unknown>()
     if (declaration.overrides?.host) {
       for (const host of ['opencode', 'pi']) {
         const first = entries.find((entry) => entry.host === host)
-        if (first && !isDeepStrictEqual(first.value, primary.value)) {
+        if (
+          first &&
+          (isIsolated(host) || !isDeepStrictEqual(first.value, primary?.value))
+        ) {
           hosts.set(host, first.value)
         }
       }
     }
-    Object.defineProperty(document, setting, {
-      value: hosts.size
-        ? { default: primary.value, ...Object.fromEntries(hosts) }
-        : primary.value,
-      enumerable: true,
-    })
+    if (primary || hosts.size) {
+      Object.defineProperty(document, setting, {
+        value: hosts.size
+          ? {
+              ...(primary && { default: primary.value }),
+              ...Object.fromEntries(hosts),
+            }
+          : primary?.value,
+        enumerable: true,
+      })
+    }
     const values = entries.map((entry) => ({
       source: entry.source,
       host: entry.host,
@@ -233,7 +245,11 @@ function merge(
       values.some(
         ({ host, value }) =>
           !isDeepStrictEqual(
-            hosts.has(host) ? hosts.get(host) : primary.value,
+            hosts.has(host)
+              ? hosts.get(host)
+              : isIsolated(host)
+                ? undefined
+                : primary?.value,
             value,
           ),
       )
@@ -296,6 +312,7 @@ async function publish(
   document: Record<string, unknown>,
   moveLock: { assertOwned(): Promise<void> },
   stack: LockStack,
+  skipped: ReadonlySet<string>,
   result: MoveResult,
 ): Promise<MoveResult> {
   const { target } = options
@@ -321,6 +338,9 @@ async function publish(
     await stepHook?.('before-publish', { target, temp })
     await moveLock.assertOwned()
     await stack.assertAll()
+    // Staging takes time. A skipped folder can gain a legacy source whose
+    // writer we never locked; leave the destination absent so the move can retry.
+    if (await skippedFolderAppeared(skipped)) return emptyResult('busy')
     try {
       await SettingsFs.link(temp, target)
     } catch (error) {
@@ -359,6 +379,15 @@ async function publish(
       await SettingsFs.unlink(temp).catch(() => {})
     }
   }
+}
+
+async function skippedFolderAppeared(
+  paths: ReadonlySet<string>,
+): Promise<boolean> {
+  for (const path of paths) {
+    if (await exists(path)) return true
+  }
+  return false
 }
 
 /** Move legacy settings without replacing an existing target or changing a source. */
@@ -432,11 +461,9 @@ export async function moveSettingsOnce(
                 })
               }
               const mapped = await options.map(legacy)
-              for (const path of skipped) {
-                if (await exists(path)) {
-                  settled = emptyResult('busy')
-                  return settled
-                }
+              if (await skippedFolderAppeared(skipped)) {
+                settled = emptyResult('busy')
+                return settled
               }
               const result = emptyResult('failed')
               const document = merge(options, legacy, mapped, result)
@@ -446,6 +473,7 @@ export async function moveSettingsOnce(
                 document,
                 moveLock,
                 stack,
+                skipped,
                 result,
               )
             }

@@ -270,9 +270,8 @@ describe('settings update', () => {
         outcome: 'updated',
       })
       expect(lock.mock.calls[0]?.[0]).toBe(canonical)
-      expect(lstat).toHaveBeenCalledTimes(2)
-      expect(lstat).toHaveBeenCalledWith(canonical)
-      expect(paths).toEqual([alias, alias])
+      expect(lstat.mock.calls).toEqual([[canonical], [canonical], [canonical]])
+      expect(paths).toEqual([alias, alias, alias])
       expect(resolutions).toBe(0)
       expect(await contents(canonical)).toEqual({ x: 2 })
     },
@@ -567,6 +566,8 @@ describe('settings update', () => {
       if (hops === 2) expect(await fs.readlink(next)).toBe('target.jsonc')
       const canonicalParent = await fs.realpath(parent)
       expect(paths).toEqual([
+        alias,
+        ...Array(hops).fill(canonicalParent),
         alias,
         ...Array(hops).fill(canonicalParent),
         alias,
