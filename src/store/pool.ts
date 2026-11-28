@@ -64,7 +64,7 @@ import {
   replaceRow,
   rotateRow,
 } from './rows.js'
-import type { PullReason, StoreRuntime } from './runtime.js'
+import type { StoreRuntime } from './runtime.js'
 import {
   POOL_SCHEMA_VERSION,
   type PoolCredential,
@@ -339,18 +339,18 @@ export interface PoolStore {
 
 /**
  * Process-wide memory per config file: ids whose per-row entry a library
- * write dropped (not reused in this process), and rows a load-time pull
- * already fired for.
+ * write dropped (not reused in this process), and the latest credential
+ * epoch a load-time pull fired for on each row.
  */
 const processMemory = new Map<
   string,
-  { removedIds: Set<string>; firedAtLoad: Set<string> }
+  { removedIds: Set<string>; firedAtLoad: Map<string, number> }
 >()
 
 function memoryFor(configPath: string) {
   let memory = processMemory.get(configPath)
   if (!memory) {
-    memory = { removedIds: new Set(), firedAtLoad: new Set() }
+    memory = { removedIds: new Set(), firedAtLoad: new Map() }
     processMemory.set(configPath, memory)
   }
   return memory
@@ -419,7 +419,7 @@ export function openPoolStore(options: OpenPoolStoreOptions): PoolStore {
       path: options.statePath,
     },
     rowLockOptions: options.rowLockOptions ?? {},
-    firePull: (id: string, reason: PullReason) => pulls.fire(id, reason),
+    firePull: (id, reason) => pulls.fire(id, reason),
   }
   const quotaWriter = options.coalesceQuota
     ? new PoolQuotaWriter(
@@ -456,7 +456,7 @@ export function openPoolStore(options: OpenPoolStoreOptions): PoolStore {
             row.type === 'oauth' &&
             row.needsFirstReading
           )
-            pulls.fire(row.id, 'load')
+            pulls.fireAtLoad(row.id, row.credentialEpoch ?? 1)
       }
       return toLoad(result)
     },

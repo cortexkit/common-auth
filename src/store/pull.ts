@@ -33,18 +33,26 @@ export class PullScheduler {
     private readonly onFailure:
       | ((rowId: string, error: PoolOperationError) => void | Promise<void>)
       | undefined,
-    /** Rows a load-time pull has fired for in this process. */
-    private readonly firedAtLoad: Set<string>,
+    /** The latest epoch a load-time pull has fired for on each row. */
+    private readonly firedAtLoad: Map<string, number>,
     private readonly logger: PoolLogger | undefined,
   ) {}
 
-  fire(id: string, reason: PullReason): void {
+  fireAtLoad(id: string, epoch: number): void {
     if (!this.hook) return
-    if (reason === 'load') {
-      if (this.firedAtLoad.has(id)) return
-      this.firedAtLoad.add(id)
-    }
-    const run = this.run(id, reason)
+    // Replacing a credential starts a new epoch that needs its own reading.
+    // An older load that finishes late must not overwrite the newer attempt.
+    if ((this.firedAtLoad.get(id) ?? 0) >= epoch) return
+    this.firedAtLoad.set(id, epoch)
+    this.enqueue(id, 'load', epoch)
+  }
+
+  fire(id: string, reason: Exclude<PullReason, 'load'>): void {
+    if (this.hook) this.enqueue(id, reason)
+  }
+
+  private enqueue(id: string, reason: PullReason, loadEpoch?: number): void {
+    const run = this.run(id, reason, loadEpoch)
     this.inflight.add(run)
     void run.finally(() => this.inflight.delete(run))
   }
@@ -54,11 +62,20 @@ export class PullScheduler {
     while (this.inflight.size > 0) await Promise.allSettled([...this.inflight])
   }
 
-  private async run(id: string, reason: PullReason): Promise<void> {
+  private async run(
+    id: string,
+    reason: PullReason,
+    loadEpoch?: number,
+  ): Promise<void> {
     const rt = this.rt()
     const { ctx } = rt
     const locks = new LockStack(ctx.lockDefaults, ctx.lockEnv)
     const progress: Progress = { writes: 0 }
+    let attemptedEpoch = loadEpoch
+    const forgetAttempt = () => {
+      if (this.firedAtLoad.get(id) === attemptedEpoch)
+        this.firedAtLoad.delete(id)
+    }
     try {
       const request = await withTransaction(
         ctx,
@@ -71,6 +88,13 @@ export class PullScheduler {
           if (tx.reservation(id) !== undefined) return undefined
           await tx.completeTorn()
           const row = tx.row(id)
+          // The credential can change while the pull waits for the store
+          // locks. Leave the new epoch to the pull scheduled for it.
+          if (
+            loadEpoch !== undefined &&
+            (row?.credentialEpoch ?? 1) !== loadEpoch
+          )
+            return undefined
           // A row that would pull but for its unbound credential refuses, so
           // the failure hook hears of it instead of the pull vanishing.
           if (
@@ -104,9 +128,10 @@ export class PullScheduler {
       )
       await locks.releaseAll()
       if (!request) {
-        this.firedAtLoad.delete(id)
+        forgetAttempt()
         return
       }
+      attemptedEpoch = request.credentialEpoch
       await ctx.hold?.('pull-before-request', id)
       let observation: unknown
       try {
@@ -138,7 +163,7 @@ export class PullScheduler {
       )
     } catch (error) {
       // Needs-first-reading stays set; a later load may fire again.
-      this.firedAtLoad.delete(id)
+      forgetAttempt()
       const failure = toFailure(error, 'pull', id, progress)
       if (this.onFailure) {
         try {

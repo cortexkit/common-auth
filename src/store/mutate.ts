@@ -381,6 +381,8 @@ export class Transaction {
       counted?: boolean
       durable?: boolean
       publicationDecision?: boolean
+      /** Runs synchronously at the rename, before any post-write hook. */
+      onCommitted?: () => void
     } = {},
   ): Promise<void> {
     const roster = this.roster()
@@ -427,6 +429,7 @@ export class Transaction {
         if (options.publicationDecision) this.markPublicationDecision()
         for (const id of dropped) this.ctx.removedIds.add(id)
         this.config = next
+        options.onCommitted?.()
       },
     )
     this.config = next
@@ -537,7 +540,9 @@ export async function initializePool(
     if (result.status === 'error')
       throw notReadyError(result, 'initialize', undefined)
     if (result.status === 'ready') return 'already-ready'
-    const next: Record<string, unknown> = {}
+    // Copy unknown members as data: assigning __proto__ on a plain object
+    // would change its prototype instead of preserving the member.
+    const next: Record<string, unknown> = Object.create(null)
     for (const [key, value] of Object.entries(result.config))
       if (!dropKeys.includes(key)) next[key] = value
     next.version = LEGACY_STORE_VERSION

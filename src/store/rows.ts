@@ -902,6 +902,31 @@ function replayStagedAdd(
   }))
 }
 
+function checkStrictIdentity(
+  rt: StoreRuntime,
+  operation: 'add' | 'replace',
+  id: string,
+  identity: string | undefined,
+): void {
+  // The stamp reader rejects an empty identity. Refuse it before even a
+  // torn-row repair can write, rather than stamping an unusable credential.
+  if (
+    rt.ctx.requireCredentialStamps &&
+    identity !== undefined &&
+    (typeof identity !== 'string' || identity.length === 0)
+  )
+    throw refusal(operation, id, 'invalid-input', 'identity must be non-empty')
+}
+
+function clearLegacyCorruption(tx: Transaction, id: string): boolean {
+  const raw = tx.rosterRow(id)
+  if (!raw || raw.type === 'api' || raw.corrupt !== true) return false
+  // Only remove the legacy flag after the new credential has been written:
+  // readers must never dispatch the old, flagged credential during the edit.
+  delete raw.corrupt
+  return true
+}
+
 export async function addRow(
   rt: StoreRuntime,
   input: AddInput,
@@ -918,6 +943,7 @@ export async function addRow(
     options.onFailure,
     async (locks, progress) => {
       checkInput('add', id, credential)
+      checkStrictIdentity(rt, 'add', id, identity)
       const mode = options.onExisting ?? 'rotate'
       if (input.stage !== undefined && mode === 'rotate')
         throw refusal(
@@ -1147,7 +1173,8 @@ export async function addRow(
             })
             await tx.completeTorn()
             const stored = await persistRotationIn(tx, id, prepared)
-            if (!existing.hasEntry) await tx.commitConfig()
+            if (clearLegacyCorruption(tx, id) || !existing.hasEntry)
+              await tx.commitConfig()
             return {
               id,
               outcome: 'completed',
@@ -1283,6 +1310,7 @@ export async function replaceRow(
     options.onFailure,
     async (locks, progress) => {
       checkInput('replace', id, credential)
+      checkStrictIdentity(rt, 'replace', id, input.identity)
       validateAttribution('replace', id, options.attribution)
       const expected = options.attribution?.expect
       if (
@@ -1380,6 +1408,7 @@ export async function replaceRow(
             binding,
             providerState,
           })
+          clearLegacyCorruption(tx, id)
           await tx.commitConfig()
           return { id, credential: stored, credentialEpoch }
         },

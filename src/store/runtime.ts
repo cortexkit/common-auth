@@ -16,7 +16,7 @@ import {
   rowLockKey,
 } from './schema.js'
 
-/** Where a pull was fired from; `load` fires at most once per process per row. */
+/** Where a pull was fired from; `load` deduplicates by row and credential epoch. */
 export type PullReason = 'load' | 'add' | 'replace' | 'admission'
 
 /** What every operation module shares. */
@@ -24,7 +24,7 @@ export interface StoreRuntime {
   ctx: StoreContext
   providerLock: PoolLockSpec
   rowLockOptions: Partial<PoolLockOptions>
-  firePull(id: string, reason: PullReason): void
+  firePull(id: string, reason: Exclude<PullReason, 'load'>): void
   publishQuota?: (
     id: string,
     attribution: Attribution,
