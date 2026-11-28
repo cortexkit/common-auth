@@ -42,7 +42,11 @@ export interface CacheKeepSendInput<M> {
   target: CacheKeepTargetView<M>
   /** The replay body `buildBody` returned. */
   body: string
-  /** Aborted on the warm timeout and when the manager stops. */
+  /**
+   * Aborted on timeout, shutdown, or when the tracked target is removed or replaced.
+   * Check the signal after each await (including credential lookup) and pass
+   * it to the network request so an outdated request is not replayed.
+   */
   signal: AbortSignal
 }
 
@@ -220,6 +224,7 @@ interface Target<M> {
   lastWarmedAt?: number
   backoffUntil?: number
   retryTimer?: ReturnType<typeof setInterval>
+  sendController?: AbortController
   failures: number
   warmCount: number
 }
@@ -869,12 +874,16 @@ export class CacheKeepManager<M = undefined> {
     ) {
       return
     }
+    if (!this.isCurrent(sessionKey, target)) return
     const nextWarmCost = target.plan?.costs?.nextWarm ?? 0
 
+    const sendController = new AbortController()
     const combined = combineAbortSignals([
       AbortSignal.timeout(this.warmTimeoutMs),
       this.abortController.signal,
+      sendController.signal,
     ])
+    target.sendController = sendController
     const signal = combined.signal
     let response: Response
     let text = ''
@@ -886,6 +895,7 @@ export class CacheKeepManager<M = undefined> {
       status = response.status
       // Drain the body to release the connection and let the adapter read usage.
       text = await response.text()
+      signal.throwIfAborted()
     } catch (error) {
       this.fail(
         sessionKey,
@@ -902,6 +912,7 @@ export class CacheKeepManager<M = undefined> {
       return
     } finally {
       combined.dispose()
+      target.sendController = undefined
     }
     if (!this.isCurrent(sessionKey, target)) return
 
@@ -1040,6 +1051,7 @@ export class CacheKeepManager<M = undefined> {
         this.lastDropReasons.delete(oldest.value)
       }
     }
+    target.sendController?.abort()
     if (reason !== null && target.hasWarmed && this.adapter.onWarmStopped) {
       this.report(() =>
         this.adapter.onWarmStopped?.(sessionKey, { at: this.now(), reason }),

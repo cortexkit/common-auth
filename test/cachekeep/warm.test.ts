@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, mock } from 'bun:test'
-import type { CacheKeepProfile } from '../../src/cachekeep/index.js'
+import type {
+  CacheKeepPlan,
+  CacheKeepProfile,
+} from '../../src/cachekeep/index.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { observed } from '../fixtures/observed.js'
 import {
@@ -902,6 +905,201 @@ describe('CacheKeepManager token resolution', () => {
       'cachekeep fired',
       expect.anything(),
     )
+  })
+})
+
+describe('CacheKeepManager in-flight warm cancellation', () => {
+  test('remove during send aborts the warm and ignores a late success', async () => {
+    const entered = Promise.withResolvers<AbortSignal>()
+    const finish = Promise.withResolvers<void>()
+    const onWarmed = mock(() => {})
+    const { mgr, log } = makeManager(
+      clock,
+      {},
+      {
+        onWarmed,
+        send: async ({ signal }) => {
+          entered.resolve(signal)
+          await finish.promise
+          return new Response('{}')
+        },
+      },
+    )
+    mgr.track({ sessionKey: 'sess-1', bodyText: body('old') })
+    clock.advance(DUE_MS)
+    const tick = mgr.tick()
+    try {
+      const signal = await observed(hooks.lifetime, entered.promise)
+      expect(signal.aborted).toBe(false)
+      mgr.remove('sess-1')
+      expect(signal.aborted).toBe(true)
+      finish.resolve()
+      await tick
+      expect(onWarmed).not.toHaveBeenCalled()
+      expect(log.debug).not.toHaveBeenCalledWith(
+        'cachekeep fired',
+        expect.anything(),
+      )
+    } finally {
+      finish.resolve()
+      await tick
+      mgr.stop()
+    }
+  })
+
+  test('replacement aborts the old send without backing off the new capture', async () => {
+    const entered = Promise.withResolvers<AbortSignal>()
+    const prepared = Promise.withResolvers<void>()
+    const onWarmed = mock(() => {})
+    const newBody = body('new')
+    const { mgr, send } = makeManager(
+      clock,
+      {},
+      {
+        onWarmed,
+        send: async ({ signal, target }) => {
+          if (target.bodyText !== newBody) {
+            entered.resolve(signal)
+            await prepared.promise
+            signal.throwIfAborted()
+          }
+          return new Response('{}')
+        },
+      },
+    )
+    mgr.track({ sessionKey: 'sess-1', bodyText: body('old') })
+    clock.advance(DUE_MS)
+    const tick = mgr.tick()
+    try {
+      const signal = await observed(hooks.lifetime, entered.promise)
+      mgr.track({ sessionKey: 'sess-1', bodyText: newBody })
+      expect(signal.aborted).toBe(true)
+      prepared.resolve()
+      await tick
+      expect(mgr.status().targets[0]).toMatchObject({
+        sessionKey: 'sess-1',
+        failures: 0,
+        warmCount: 0,
+      })
+      expect(mgr.status().targets[0]?.backoffUntil).toBeUndefined()
+      expect(onWarmed).not.toHaveBeenCalled()
+
+      clock.advance(DUE_MS)
+      await mgr.tick()
+      expect(send.mock.calls[1]?.[0].target.bodyText).toBe(newBody)
+      expect(send.mock.calls[1]?.[0].signal.aborted).toBe(false)
+      expect(onWarmed).toHaveBeenCalledTimes(1)
+    } finally {
+      prepared.resolve()
+      await tick
+      mgr.stop()
+    }
+  })
+
+  test('removing another session leaves an in-flight send current', async () => {
+    const entered = Promise.withResolvers<AbortSignal>()
+    const prepared = Promise.withResolvers<void>()
+    const { mgr } = makeManager(
+      clock,
+      {},
+      {
+        send: async ({ signal }) => {
+          entered.resolve(signal)
+          await prepared.promise
+          signal.throwIfAborted()
+          return new Response('{}')
+        },
+      },
+    )
+    mgr.track({ sessionKey: 'sending', bodyText: body('warm') })
+    mgr.track({ sessionKey: 'other', bodyText: body('other') })
+    clock.advance(DUE_MS)
+    const tick = mgr.tick()
+    try {
+      const signal = await observed(hooks.lifetime, entered.promise)
+      mgr.remove('other')
+      expect(signal.aborted).toBe(false)
+      prepared.resolve()
+      await tick
+      expect(mgr.status().targets[0]).toMatchObject({
+        sessionKey: 'sending',
+        warmCount: 1,
+      })
+    } finally {
+      prepared.resolve()
+      await tick
+      mgr.stop()
+    }
+  })
+
+  test.each(['evicted', 'unsupported'])(
+    'retiring a target during send (%s) aborts the warm',
+    async (reason) => {
+      const entered = Promise.withResolvers<AbortSignal>()
+      const prepared = Promise.withResolvers<void>()
+      let plan: CacheKeepPlan = { mode: 'auto' }
+      const { mgr } = makeManager(
+        clock,
+        { maxTargets: 1 },
+        {
+          plan: (key) => (key === 'sending' ? plan : undefined),
+          send: async ({ signal }) => {
+            entered.resolve(signal)
+            await prepared.promise
+            signal.throwIfAborted()
+            return new Response('{}')
+          },
+        },
+      )
+      mgr.track({ sessionKey: 'sending', bodyText: body('warm') })
+      clock.advance(TTL_MS - 20_000)
+      const tick = mgr.tick()
+      try {
+        const signal = await observed(hooks.lifetime, entered.promise)
+        if (reason === 'unsupported') plan = { mode: 'off' }
+        mgr.track({ sessionKey: 'other', bodyText: body('other') })
+        expect(mgr.warming('sending')).toEqual({
+          on: false,
+          stopReason: reason,
+        })
+        expect(signal.aborted).toBe(true)
+      } finally {
+        prepared.resolve()
+        await tick
+        mgr.stop()
+      }
+    },
+  )
+
+  test('a send that returns success after timing out does not warm the target', async () => {
+    const onWarmed = mock(() => {})
+    const { mgr } = makeManager(
+      clock,
+      { warmTimeoutMs: 10 },
+      {
+        onWarmed,
+        send: async ({ signal }) => {
+          if (!signal.aborted) {
+            await new Promise<void>((resolve) => {
+              signal.addEventListener('abort', () => resolve(), { once: true })
+            })
+          }
+          return new Response('{}')
+        },
+      },
+    )
+    mgr.track({ sessionKey: 'sess-1', bodyText: body('test') })
+    clock.advance(DUE_MS)
+    try {
+      await observed(hooks.lifetime, mgr.tick())
+      expect(mgr.status().targets[0]).toMatchObject({
+        failures: 1,
+        warmCount: 0,
+      })
+      expect(onWarmed).not.toHaveBeenCalled()
+    } finally {
+      mgr.stop()
+    }
   })
 })
 
