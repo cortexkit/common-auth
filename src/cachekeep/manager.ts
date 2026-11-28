@@ -1,3 +1,4 @@
+import { resolveRetryAfter } from '../limits/header-classifier.js'
 import type {
   SessionCacheHours,
   SessionKeepWarmMode,
@@ -224,6 +225,7 @@ interface Target<M> {
   lastWarmedAt?: number
   backoffUntil?: number
   retryTimer?: ReturnType<typeof setInterval>
+  warmPromise?: Promise<void>
   sendController?: AbortController
   failures: number
   warmCount: number
@@ -240,6 +242,9 @@ const DEFAULT_BACKOFF_MS = 10 * 60_000
 const TRANSIENT_RETRY_STEP_MS = 20_000
 const TRANSIENT_RETRY_MAX_MS = 60_000
 const EXPIRY_SAFETY_MS = 5_000
+const RETRY_TIMER_SLACK_MS = 1_000
+// Warms spend user quota, so don't let a fleet of due sessions fire at once.
+const MAX_IN_FLIGHT_WARMS = 4
 
 function positive(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -261,9 +266,11 @@ function positive(value: number | undefined, fallback: number): number {
  * the lifetime); the target-count and byte caps evict the least recently
  * touched target; a per-target warm cap retires short-lived sessions; and a
  * failed warm backs that target off without touching the others. Default
- * transient retries use 20/40/60-second delays, clipped to the last safe start
- * (expiry minus the warm timeout and 5 seconds). Only default-policy retries
- * observe that deadline: first attempts and explicit backoff policies retain
+ * transient retries use 20/40/60-second delays, shortened when necessary to
+ * leave room before the last safe start (expiry minus the warm timeout and 5
+ * seconds). A 429's Retry-After is a lower bound, not a delay we can shorten.
+ * Only default-policy retries observe that deadline: first attempts and
+ * explicit backoff policies retain
  * their existing lead-time scheduling, bounded by the cache lifetime.
  * Session plans use the shared decision rule and one-shot due timers instead;
  * only unpriced auto keeps the legacy idle and profile warm bounds. Lifetime,
@@ -294,6 +301,15 @@ export class CacheKeepManager<M = undefined> {
   private startedAt: number | null = null
   private totalBytes = 0
   private tickPromise: Promise<void> | null = null
+  private inFlightWarms = 0
+  private readonly queuedWarms = new Map<
+    Target<M>,
+    {
+      sessionKey: string
+      resolve: () => void
+      reject: (error: unknown) => void
+    }
+  >()
   private disposed = false
   private planWarningLogged = false
   private abortController = new AbortController()
@@ -354,6 +370,8 @@ export class CacheKeepManager<M = undefined> {
 
     const bodyBytes = Buffer.byteLength(bodyText, 'utf8')
     if (bodyBytes > this.maxBytes) {
+      // The new request supersedes the old replay even if it cannot be stored.
+      this.drop(sessionKey, 'evicted')
       this.log?.debug('cachekeep track skipped (body exceeds maxBytes)', {
         sessionKey,
         bodyBytes,
@@ -447,7 +465,7 @@ export class CacheKeepManager<M = undefined> {
     if (this.timer) return
     this.startedAt = this.now()
     this.timer = this.setIntervalImpl(() => {
-      void this.tick().catch((error) => {
+      void this.runTick().catch((error) => {
         this.log?.warn('cachekeep tick failed', classifyFailure(error, 'send'))
       })
     }, this.tickIntervalMs)
@@ -532,8 +550,7 @@ export class CacheKeepManager<M = undefined> {
 
   /**
    * Prune, then warm every target within `leadMs` of expiry that is not
-   * backing off. Overlapping calls share the tick already running, so a slow
-   * warm never stacks a second send for the same target.
+   * backing off. Overlapping calls share the tick already running.
    */
   tick(): Promise<void> {
     if (this.tickPromise) return this.tickPromise
@@ -546,40 +563,102 @@ export class CacheKeepManager<M = undefined> {
 
   private async runTick(): Promise<void> {
     this.pruneStale()
-    // Outside the window nothing fires, but captured targets stay until
-    // their cache lifetime ends, so one still alive when the window reopens
-    // is warmed again.
-    const window = this.getWindow?.()
-    const outsideWindow =
-      window && !isWithinCacheKeepWindow(window, new Date(this.now()))
+    const warms: Promise<void>[] = []
     for (const [sessionKey, target] of [...this.targets]) {
-      if (this.disposed) return
-      if (this.targets.get(sessionKey) !== target) continue
-      if (!this.refreshPlan(sessionKey, target)) continue
-      const now = this.now()
-      if (target.plan) {
-        const decision = this.planDecision(sessionKey, target)
-        if (decision.action !== 'warm') continue
-        if (target.backoffUntil !== undefined && now < target.backoffUntil) {
-          this.schedulePlan(sessionKey, target, target.backoffUntil)
-          continue
-        }
-      } else {
-        if (outsideWindow) continue
-        if (target.cacheExpiresAt > now + this.leadMs) continue
-      }
+      const warm = this.dispatchWarm(sessionKey, target)
+      if (warm) warms.push(warm)
+    }
+    await Promise.all(warms)
+  }
+
+  private outsideWindow(now: number): boolean {
+    const window = this.getWindow?.()
+    return (
+      window !== undefined && !isWithinCacheKeepWindow(window, new Date(now))
+    )
+  }
+
+  private isDue(sessionKey: string, target: Target<M>): boolean {
+    if (!this.isCurrent(sessionKey, target)) return false
+    if (this.retireIfExpired(sessionKey, target)) return false
+    if (!this.refreshPlan(sessionKey, target)) return false
+    const now = this.now()
+    if (target.plan) {
+      if (this.planDecision(sessionKey, target).action !== 'warm') return false
       if (target.backoffUntil !== undefined && now < target.backoffUntil) {
-        continue
+        this.schedulePlan(sessionKey, target, target.backoffUntil)
+        return false
       }
-      if (!this.canRetry(target)) continue
-      await this.warm(sessionKey, target)
+    } else {
+      if (
+        this.retireIfIdle(sessionKey, target, this.getSustain?.() === true, now)
+      ) {
+        return false
+      }
+      // Keep a live capture outside the window so it can warm if it reopens.
+      if (
+        this.outsideWindow(now) ||
+        target.cacheExpiresAt > now + this.leadMs
+      ) {
+        return false
+      }
+    }
+    return (
+      (target.backoffUntil === undefined || now >= target.backoffUntil) &&
+      this.canRetry(target)
+    )
+  }
+
+  private dispatchWarm(
+    sessionKey: string,
+    target: Target<M>,
+  ): Promise<void> | undefined {
+    if (!this.isCurrent(sessionKey, target)) return
+    // Ticks and one-shot timers share work only for the same capture. A slow
+    // send must not hold up another session whose cache is about to expire.
+    if (target.warmPromise) return target.warmPromise
+    if (!this.isDue(sessionKey, target) || !this.isCurrent(sessionKey, target))
+      return
+    const { promise, resolve, reject } = Promise.withResolvers<void>()
+    target.warmPromise = promise
+    if (this.inFlightWarms < MAX_IN_FLIGHT_WARMS) {
+      void this.runWarm(sessionKey, target).then(resolve, reject)
+    } else {
+      this.queuedWarms.set(target, { sessionKey, resolve, reject })
+    }
+    return promise
+  }
+
+  private async runWarm(
+    sessionKey: string,
+    target: Target<M>,
+    queued = false,
+  ): Promise<void> {
+    this.inFlightWarms++
+    try {
+      // A queued target can expire or become ineligible before a slot frees up.
+      await (!queued || this.isDue(sessionKey, target)
+        ? this.warm(sessionKey, target)
+        : undefined)
+    } finally {
+      target.warmPromise = undefined
+      this.inFlightWarms--
+      const next = this.queuedWarms.entries().next()
+      if (!next.done) {
+        const [nextTarget, nextWarm] = next.value
+        this.queuedWarms.delete(nextTarget)
+        void this.runWarm(nextWarm.sessionKey, nextTarget, true).then(
+          nextWarm.resolve,
+          nextWarm.reject,
+        )
+      }
     }
   }
 
   /**
    * Retires `target` when its last confirmed cache lifetime has ended; true
-   * when it did. Called before every send, since earlier warms in the same
-   * tick, the adapter's account lookup and body build all take time.
+   * when it did. Check again before sending, since waiting for a slot,
+   * looking up an account and building a replay body can all take time.
    */
   private retireIfExpired(sessionKey: string, target: Target<M>): boolean {
     if (this.now() < target.cacheExpiresAt) return false
@@ -703,23 +782,25 @@ export class CacheKeepManager<M = undefined> {
     target: Target<M>,
     until: number,
   ): void {
+    // A backoff can outlast the retry window; don't arm an unusable plan wake.
+    if (
+      until >= target.cacheExpiresAt ||
+      (target.failures > 0 &&
+        this.backoff === undefined &&
+        until > this.lastRetryStart(target))
+    ) {
+      this.clearPlanTimer(target)
+      return
+    }
     if (target.planTimer !== undefined && target.planDueAt === until) return
     this.clearPlanTimer(target)
     target.planDueAt = until
     // Clear the injected interval before dispatch to make it a one-shot, just
-    // like retries. Waiting for an in-flight tick prevents a lost wake-up.
+    // like retries.
     target.planTimer = this.setIntervalImpl(
       () => {
         this.clearPlanTimer(target)
-        return (async () => {
-          await this.tickPromise
-          if (this.isCurrent(sessionKey, target)) await this.tick()
-        })().catch((error) => {
-          this.log?.warn(
-            'cachekeep tick failed',
-            classifyFailure(error, 'send'),
-          )
-        })
+        return this.wakeTarget(sessionKey, target)
       },
       Math.max(0, until - this.now()),
     )
@@ -745,27 +826,40 @@ export class CacheKeepManager<M = undefined> {
     failure: Failure,
     transient = false,
     status?: number,
+    retryAfterAt?: number,
   ): void {
     if (!this.isCurrent(sessionKey, target)) return
     target.failures += 1
     const now = this.now()
-    let delay =
+    const delay =
       typeof this.backoff === 'function'
         ? this.backoff({ sessionKey, failures: target.failures })
         : (this.backoff ?? DEFAULT_BACKOFF_MS)
-    const deadline = this.lastRetryStart(target)
-    const fastRetry = this.backoff === undefined && transient && now < deadline
-    if (fastRetry) {
-      delay = Math.min(
-        TRANSIENT_RETRY_STEP_MS * target.failures,
-        TRANSIENT_RETRY_MAX_MS,
-        deadline - now,
-      )
-    }
-    target.backoffUntil =
-      now + (Number.isFinite(delay) && delay > 0 ? delay : 0)
+    // A clipped retry needs time for a late timer and replay preparation;
+    // arming it exactly at the last safe start leaves no room for either.
+    const latestRetryAt = this.lastRetryStart(target) - RETRY_TIMER_SLACK_MS
+    const step = Math.min(
+      TRANSIENT_RETRY_STEP_MS * target.failures,
+      TRANSIENT_RETRY_MAX_MS,
+    )
+    // Never clip a provider's Retry-After to fit the cache lifetime.
+    const fastRetryAt = Math.max(
+      Math.min(now + step, latestRetryAt),
+      retryAfterAt ?? now,
+    )
+    const fastRetry =
+      this.backoff === undefined &&
+      transient &&
+      fastRetryAt > now &&
+      fastRetryAt <= latestRetryAt
+    target.backoffUntil = fastRetry
+      ? fastRetryAt
+      : Math.max(
+          now + (Number.isFinite(delay) && delay > 0 ? delay : 0),
+          retryAfterAt ?? now,
+        )
     this.clearRetry(target)
-    if (fastRetry) this.scheduleRetry(sessionKey, target, delay)
+    if (fastRetry) this.scheduleRetry(sessionKey, target, fastRetryAt - now)
     else if (target.plan) {
       this.schedulePlan(sessionKey, target, target.backoffUntil)
     }
@@ -806,21 +900,26 @@ export class CacheKeepManager<M = undefined> {
     // interval before dispatch so it acts as a one-shot retry timer.
     target.retryTimer = this.setIntervalImpl(() => {
       this.clearRetry(target)
-      return (async () => {
-        // A different target can still be warming. Wait for that tick before
-        // rechecking eligibility, rather than losing this wake-up to coalescing.
-        await this.tickPromise
-        if (this.isCurrent(sessionKey, target)) await this.tick()
-      })().catch((error) => {
-        this.log?.warn('cachekeep tick failed', classifyFailure(error, 'send'))
-      })
+      return this.wakeTarget(sessionKey, target)
     }, delay)
     if (typeof target.retryTimer === 'object' && 'unref' in target.retryTimer) {
       target.retryTimer.unref()
     }
   }
 
+  private async wakeTarget(
+    sessionKey: string,
+    target: Target<M>,
+  ): Promise<void> {
+    try {
+      await this.dispatchWarm(sessionKey, target)
+    } catch (error) {
+      this.log?.warn('cachekeep tick failed', classifyFailure(error, 'send'))
+    }
+  }
+
   private async warm(sessionKey: string, target: Target<M>): Promise<void> {
+    if (!this.isCurrent(sessionKey, target)) return
     if (this.retireIfExpired(sessionKey, target)) return
     if (!this.canRetry(target)) return
     this.clearRetry(target)
@@ -868,11 +967,17 @@ export class CacheKeepManager<M = undefined> {
     if (!this.canRetry(target)) return
 
     if (!this.refreshPlan(sessionKey, target)) return
-    if (
-      target.plan &&
-      this.planDecision(sessionKey, target).action !== 'warm'
-    ) {
-      return
+    if (target.plan) {
+      if (this.planDecision(sessionKey, target).action !== 'warm') return
+    } else {
+      // Preparation can cross the legacy hours window or idle bound. Check
+      // again here, before handing the replay to the adapter.
+      const now = this.now()
+      if (
+        this.retireIfIdle(sessionKey, target, this.getSustain?.() === true, now)
+      )
+        return
+      if (this.outsideWindow(now)) return
     }
     if (!this.isCurrent(sessionKey, target)) return
     const nextWarmCost = target.plan?.costs?.nextWarm ?? 0
@@ -889,10 +994,15 @@ export class CacheKeepManager<M = undefined> {
     let text = ''
     let stage: 'send' | 'response' = 'send'
     let status: number | undefined
+    let retryAfterAt: number | undefined
     try {
       response = await this.adapter.send({ target: view, body, signal })
       stage = 'response'
       status = response.status
+      // Keep the provider's earliest retry time even if draining the 429 fails.
+      if (status === 429) {
+        retryAfterAt = resolveRetryAfter(response.headers, this.now())?.resetAt
+      }
       // Drain the body to release the connection and let the adapter read usage.
       text = await response.text()
       signal.throwIfAborted()
@@ -908,6 +1018,7 @@ export class CacheKeepManager<M = undefined> {
           status === 429 ||
           status >= 500,
         status,
+        retryAfterAt,
       )
       return
     } finally {
@@ -926,6 +1037,7 @@ export class CacheKeepManager<M = undefined> {
           response.status === 429 ||
           response.status >= 500,
         response.status,
+        retryAfterAt,
       )
       return
     }
@@ -959,7 +1071,9 @@ export class CacheKeepManager<M = undefined> {
       warmCount: target.warmCount,
       ...usage,
     })
-    if (!current) return
+    // A synchronous report can capture a fresh request for this session.
+    // Its warm count is independent of the replay that just finished.
+    if (!this.isCurrent(sessionKey, target)) return
     if (
       this.usesLegacyBounds(target) &&
       target.maxWarms !== undefined &&
@@ -1038,6 +1152,12 @@ export class CacheKeepManager<M = undefined> {
   ): boolean {
     const target = this.targets.get(sessionKey)
     if (!target) return false
+    const queued = this.queuedWarms.get(target)
+    if (queued) {
+      this.queuedWarms.delete(target)
+      target.warmPromise = undefined
+      queued.resolve()
+    }
     this.clearRetry(target)
     this.clearPlanTimer(target)
     this.totalBytes -= target.bodyBytes

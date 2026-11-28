@@ -1,6 +1,6 @@
 import { describe, expect, mock } from 'bun:test'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
-import { body, fakeNow, makeManager } from './helpers.js'
+import { body, delay, fakeNow, makeManager } from './helpers.js'
 
 const hooks = lifetimeHooks()
 const { test } = hooks
@@ -138,6 +138,46 @@ describe('CacheKeepManager default transient retries', () => {
     })
   }
 
+  test.each(['seconds', 'HTTP-date on a failed drain'] as const)(
+    'retries a 429 at Retry-After given as %s when there is time left',
+    async (format) => {
+      let attempts = 0
+      const { mgr, send, clock, advance } = harness(
+        { leadMs: 180_000 },
+        {
+          send: async () => {
+            if (++attempts > 1) return new Response('{}')
+            const bodyReadFails = format === 'HTTP-date on a failed drain'
+            return new Response(
+              bodyReadFails
+                ? new ReadableStream({
+                    start(controller) {
+                      controller.error(new TypeError('response stream failed'))
+                    },
+                  })
+                : '{}',
+              {
+                status: 429,
+                headers: {
+                  'Retry-After': bodyReadFails
+                    ? new Date(clock.now() + 90_000).toUTCString()
+                    : '90',
+                },
+              },
+            )
+          },
+        },
+      )
+      mgr.track({ sessionKey: 'retry', bodyText: body('test') })
+      await advance(120_000)
+      expect(mgr.status().targets[0]?.backoffUntil).toBe(clock.now() + 90_000)
+      await advance(89_999)
+      expect(send).toHaveBeenCalledTimes(1)
+      await advance(1)
+      expect(send).toHaveBeenCalledTimes(2)
+    },
+  )
+
   for (const status of [301, 400, 401, 403, 404, 409, 422]) {
     test(`HTTP ${status} keeps the long backoff without a fast retry`, async () => {
       const { mgr, send, clock, advance, timers } = harness(
@@ -159,7 +199,7 @@ describe('CacheKeepManager default transient retries', () => {
   }
 
   for (const warmTimeoutMs of [30_000, 45_000]) {
-    test(`clips the final retry to expiry minus ${warmTimeoutMs}ms timeout and 5 seconds`, async () => {
+    test(`leaves a second of slack before the final retry deadline with a ${warmTimeoutMs}ms timeout`, async () => {
       const { mgr, send, clock, timers } = harness(
         { warmTimeoutMs, leadMs: 90_000 },
         { send: async () => new Response('{}', { status: 503 }) },
@@ -169,19 +209,19 @@ describe('CacheKeepManager default transient retries', () => {
       const deadline = expiry - warmTimeoutMs - 5_000
       clock.advance(deadline - clock.now() - 10_000)
       await mgr.tick()
-      expect(mgr.status().targets[0]!.backoffUntil).toBe(deadline)
+      expect(mgr.status().targets[0]!.backoffUntil).toBe(deadline - 1_000)
       const retry = [...timers.values()].find(
-        (timer) => timer.interval === 10_000,
+        (timer) => timer.interval === 9_000,
       )!
-      clock.advance(10_000)
+      clock.advance(9_001)
       await retry.callback()
       expect(send).toHaveBeenCalledTimes(2)
       expect(mgr.status().targets[0]!.cacheExpiresAt).toBe(expiry)
       expect(mgr.status().targets[0]!.backoffUntil).toBe(
-        deadline + LONG_BACKOFF,
+        deadline - 999 + LONG_BACKOFF,
       )
       expect(timers.size).toBe(1)
-      clock.advance(1)
+      clock.advance(1_000)
       await mgr.tick()
       expect(send).toHaveBeenCalledTimes(2)
     })
@@ -380,7 +420,7 @@ describe('CacheKeepManager default transient retries', () => {
     expect(mgr.status().tracked).toBe(0)
   })
 
-  test('a retry wake-up waits for an in-flight tick instead of being lost', async () => {
+  test('a retry wake-up does not wait for an unrelated send in the same tick', async () => {
     const pending = Promise.withResolvers<Response>()
     const { mgr, send, clock, timers } = harness(
       {},
@@ -395,24 +435,25 @@ describe('CacheKeepManager default transient retries', () => {
     mgr.track({ sessionKey: 'slow', bodyText: body('b') })
     clock.advance(240_000)
     const tick = mgr.tick()
-    // Yield until the first failure has armed its retry and the second send is pending.
-    for (let turn = 0; turn < 20 && send.mock.calls.length < 2; turn++)
-      await Promise.resolve()
-    expect(send).toHaveBeenCalledTimes(2)
+    // Let the failed attempt settle before simulating its next timer turn.
+    await delay(0)
     const retry = [...timers.values()].find(
       (timer) => timer.interval === 20_000,
-    )!
+    )
+    const initialSends = send.mock.calls.length
     clock.advance(20_000)
-    const wake = retry.callback()
-    expect(send).toHaveBeenCalledTimes(2)
+    const wake = retry?.callback()
+    for (let turn = 0; turn < 20 && send.mock.calls.length < 3; turn++)
+      await Promise.resolve()
+    const sendsBeforeSlowCompleted = send.mock.calls.map(
+      ([input]) => input.target.sessionKey,
+    )
     pending.resolve(new Response('{}'))
     await tick
     await wake
-    expect(send.mock.calls.map(([input]) => input.target.sessionKey)).toEqual([
-      'retry',
-      'slow',
-      'retry',
-    ])
+    expect(initialSends).toBe(2)
+    expect(retry).toBeDefined()
+    expect(sendsBeforeSlowCompleted).toEqual(['retry', 'slow', 'retry'])
   })
 
   for (const cleanup of [

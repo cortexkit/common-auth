@@ -1,7 +1,7 @@
 import { describe, expect, mock } from 'bun:test'
 import type { CacheKeepPlan } from '../../src/cachekeep/index.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
-import { body, DUE_MS, fakeNow, makeManager, TTL_MS } from './helpers.js'
+import { body, DUE_MS, delay, fakeNow, makeManager, TTL_MS } from './helpers.js'
 
 const hooks = lifetimeHooks()
 const { test } = hooks
@@ -670,29 +670,62 @@ describe('CacheKeepManager plan bounds and liveness', () => {
 })
 
 describe('CacheKeepManager fresh plan decisions', () => {
-  test('reads the next target plan after an earlier warm completes, before building its body', async () => {
-    let secondOff = false
+  test('a plan timer can start a newly due warm while a different warm is pending', async () => {
+    const pending = Promise.withResolvers<Response>()
+    const { mgr, track, clock, timers, send } = harness(
+      {},
+      {
+        plan: () => ({ mode: 'always' }),
+        send: async ({ target }) =>
+          target.sessionKey === 'slow' ? pending.promise : new Response('{}'),
+      },
+    )
+    track('slow')
+    clock.advance(1_000)
+    track('later')
+    const later = [...timers.values()].find(
+      (timer) => timer.due === clock.now() + DUE,
+    )
+    clock.advance(DUE - 1_000)
+    const tick = mgr.tick()
+    await delay(0)
+    clock.advance(1_000)
+    const wake = later?.callback()
+    await delay(0)
+    const beforeSlowCompleted = send.mock.calls.map(
+      ([{ target }]) => target.sessionKey,
+    )
+    pending.resolve(new Response('{}'))
+    await tick
+    await wake
+    expect(later).toBeDefined()
+    expect(beforeSlowCompleted).toEqual(['slow', 'later'])
+  })
+
+  test('reads a queued target’s plan again before building its body', async () => {
+    let queuedOff = false
     const buildBody = mock(() => '{}')
     const { mgr, track, warm, send } = harness(
       {},
       {
         plan: (sessionKey) => ({
-          mode: sessionKey === 'second' && secondOff ? 'off' : 'always',
+          mode: sessionKey === 'queued' && queuedOff ? 'off' : 'always',
         }),
         buildBody,
         onWarmed: () => {
-          secondOff = true
+          queuedOff = true
         },
       },
     )
-    track('first')
-    track('second')
+    const inFlight = ['a', 'b', 'c', 'd']
+    for (const sessionKey of inFlight) track(sessionKey)
+    track('queued')
     await warm()
-    expect(buildBody).toHaveBeenCalledTimes(1)
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(mgr.status().targets.map((target) => target.sessionKey)).toEqual([
-      'first',
-    ])
+    expect(buildBody).toHaveBeenCalledTimes(4)
+    expect(send).toHaveBeenCalledTimes(4)
+    expect(mgr.status().targets.map((target) => target.sessionKey)).toEqual(
+      inFlight,
+    )
   })
 
   test.each(['idle', 'warm cap'] as const)(

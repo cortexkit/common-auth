@@ -71,6 +71,51 @@ export function makeManager(
   return { mgr, send, log }
 }
 
+export function makeTimedManager(
+  options: Parameters<typeof makeManager>[1] = {},
+  adapter: Parameters<typeof makeManager>[2] = {},
+  start?: number,
+) {
+  const clock = fakeNow(start)
+  const timers = new Map<
+    ReturnType<typeof setInterval>,
+    { callback: () => unknown; due: number; interval: number }
+  >()
+  const handles: { unref: ReturnType<typeof mock> }[] = []
+  const result = makeManager(
+    clock,
+    {
+      setIntervalImpl: ((callback: () => unknown, interval: number) => {
+        const handle = { unref: mock(() => {}) }
+        handles.push(handle)
+        const id = handle as unknown as ReturnType<typeof setInterval>
+        timers.set(id, { callback, due: clock.now() + interval, interval })
+        return id
+      }) as typeof setInterval,
+      clearIntervalImpl: ((id: ReturnType<typeof setInterval>) => {
+        timers.delete(id)
+      }) as typeof clearInterval,
+      ...options,
+    },
+    adapter,
+  )
+  async function advance(ms: number) {
+    const until = clock.now() + ms
+    for (;;) {
+      const next = [...timers.values()]
+        .filter((timer) => timer.due <= until)
+        .sort((a, b) => a.due - b.due)[0]
+      if (!next) break
+      clock.advance(Math.max(0, next.due - clock.now()))
+      next.due = clock.now() + next.interval
+      await next.callback()
+      await result.mgr.tick()
+    }
+    clock.advance(Math.max(0, until - clock.now()))
+  }
+  return { ...result, clock, timers, handles, advance }
+}
+
 export function body(input: string, extra: Record<string, unknown> = {}) {
   return JSON.stringify({ input, ...extra })
 }

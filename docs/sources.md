@@ -764,7 +764,7 @@ The cachekeep and dump rows come from openai-auth `main` at b7ceb56 (`packages/o
 | cachekeep | Sustain leaves the clock window gating capture and warming | openai cachekeep | sustain leaves the configured clock window in control of capture and warming |
 | cachekeep | The target-count cap (default 32) evicts the least recently touched | openai cachekeep | caps Map size at default maxTargets (32) |
 | cachekeep | The byte cap (default 8 MiB) refuses an oversized body and evicts by recency | openai cachekeep | caps total bytes at default maxBytes |
-| cachekeep | An oversized body is refused without evicting existing targets | openai cachekeep | rejects an oversized body without evicting existing targets |
+| cachekeep | An oversized body is refused without evicting unrelated targets | openai cachekeep | rejects an oversized body without evicting unrelated targets |
 | cachekeep | A warm counts as a touch for least-recently-used eviction under sustain | openai cachekeep | sustain leaves least-recently-used eviction active |
 | cachekeep | Byte caps count UTF-8 bytes | new (neither copy) | byte caps count UTF-8 bytes, not string length |
 | cachekeep | Remove forgets a session, frees its bytes and stops its warms | new (neither copy) | remove forgets a session and frees its bytes |

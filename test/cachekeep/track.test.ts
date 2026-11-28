@@ -195,7 +195,7 @@ describe('CacheKeepManager.track', () => {
     expect(defaults.status().totalBytes).toBe(8 * 1024 * 1024)
   })
 
-  test('rejects an oversized body without evicting existing targets', () => {
+  test('rejects an oversized body without evicting unrelated targets', () => {
     const { mgr } = makeManager(clock, { maxBytes: 200 })
     mgr.track({ sessionKey: 'sess-1', bodyText: body('small') })
     mgr.track({ sessionKey: 'sess-oversize', bodyText: body('x'.repeat(300)) })
