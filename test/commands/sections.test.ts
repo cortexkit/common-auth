@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect } from 'bun:test'
+import { appendFile } from 'node:fs/promises'
 import type { CommandDialogPayload } from '../../src/commands/index.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import {
@@ -24,6 +25,20 @@ function section(payload: CommandDialogPayload, id: string) {
   const found = payload.menu.sections.find((entry) => entry.id === id)
   if (!found) throw new Error(`no section ${id}`)
   return found
+}
+
+function actionId(
+  shown: ReturnType<typeof section>,
+  label: string,
+  id?: string,
+) {
+  const actions =
+    id === undefined
+      ? shown.actions
+      : shown.items.find((item) => item.id === id)?.actions
+  const action = actions?.find((entry) => entry.label === label)
+  if (!action) throw new Error(`no ${label} action in ${shown.id}`)
+  return action.id
 }
 
 async function rows() {
@@ -81,13 +96,13 @@ describe('command menu sections', () => {
       ['b', 'acct-b', 'disabled', 'OAuth · acct-b · disabled: manual'],
       ['k', 'Keyed', 'enabled', 'API key'],
     ])
-    expect(accounts.items.map((item) => item.actions.map((a) => a.id))).toEqual(
-      [
-        ['disable', 'move', 'remove'],
-        ['enable', 'move', 'remove'],
-        ['disable', 'move', 'remove'],
-      ],
-    )
+    expect(
+      accounts.items.map((item) => item.actions.map((a) => a.label)),
+    ).toEqual([
+      ['Disable', 'Move', 'Remove'],
+      ['Enable', 'Move', 'Remove'],
+      ['Disable', 'Move', 'Remove'],
+    ])
   })
 
   it('add through a ready login adds the account to the store', async () => {
@@ -126,10 +141,12 @@ describe('command menu sections', () => {
       },
     })
     const n = notes()
+    const accounts = section(await menu.open(n.invocation), 'accounts')
+    const removeB = actionId(accounts, 'Remove', 'b')
     const unconfirmed = await apply(menu, n.invocation, {
       sectionId: 'accounts',
       itemId: 'b',
-      actionId: 'remove',
+      actionId: removeB,
     })
     expect(unconfirmed).toMatchObject({
       ok: false,
@@ -140,7 +157,7 @@ describe('command menu sections', () => {
     const removed = await apply(menu, n.invocation, {
       sectionId: 'accounts',
       itemId: 'b',
-      actionId: 'remove',
+      actionId: removeB,
       confirmed: true,
     })
     expect(removed).toMatchObject({ ok: true, text: 'Removed acct-b.' })
@@ -148,7 +165,7 @@ describe('command menu sections', () => {
     const refused = await apply(menu, n.invocation, {
       sectionId: 'accounts',
       itemId: 'a',
-      actionId: 'remove',
+      actionId: actionId(section(removed, 'accounts'), 'Remove', 'a'),
       confirmed: true,
     })
     expect(refused.ok).toBe(false)
@@ -160,10 +177,11 @@ describe('command menu sections', () => {
     await populate(m.store)
     const menu = m.menu()
     const n = notes()
+    const accounts = section(await menu.open(n.invocation), 'accounts')
     const off = await apply(menu, n.invocation, {
       sectionId: 'accounts',
       itemId: 'a',
-      actionId: 'disable',
+      actionId: actionId(accounts, 'Disable', 'a'),
     })
     expect(off).toMatchObject({ ok: true, text: 'Disabled Alice.' })
     expect((await rows()).find((row) => row.id === 'a')).toMatchObject({
@@ -173,7 +191,7 @@ describe('command menu sections', () => {
     const on = await apply(menu, n.invocation, {
       sectionId: 'accounts',
       itemId: 'a',
-      actionId: 'enable',
+      actionId: actionId(section(off, 'accounts'), 'Enable', 'a'),
     })
     expect(on).toMatchObject({ ok: true, text: 'Enabled Alice.' })
     expect((await rows()).find((row) => row.id === 'a')?.enabled).toBe(true)
@@ -183,10 +201,11 @@ describe('command menu sections', () => {
     await populate(m.store)
     const menu = m.menu()
     const n = notes()
+    const accounts = section(await menu.open(n.invocation), 'accounts')
     const moved = await apply(menu, n.invocation, {
       sectionId: 'accounts',
       itemId: 'k',
-      actionId: 'move',
+      actionId: actionId(accounts, 'Move', 'k'),
       values: { position: '1' },
     })
     expect(moved).toMatchObject({
@@ -196,14 +215,14 @@ describe('command menu sections', () => {
     expect(await rosterIds(m.store)).toEqual(['k', 'a', 'b'])
     const ordered = await apply(menu, n.invocation, {
       sectionId: 'routing',
-      actionId: 'order',
+      actionId: actionId(section(moved, 'routing'), 'Set order'),
       values: { order: 'b, a k' },
     })
     expect(ordered).toMatchObject({ ok: true, text: 'Order set to b, a, k.' })
     expect(await rosterIds(m.store)).toEqual(['b', 'a', 'k'])
     const bad = await apply(menu, n.invocation, {
       sectionId: 'routing',
-      actionId: 'order',
+      actionId: actionId(section(ordered, 'routing'), 'Set order'),
       values: { order: 'b, a' },
     })
     expect(bad).toMatchObject({
@@ -253,7 +272,7 @@ describe('command menu sections', () => {
     const one = await apply(menu, notes().invocation, {
       sectionId: 'quota',
       itemId: 'b',
-      actionId: 'check',
+      actionId: actionId(quota, 'Check this account', 'b'),
     })
     expect(one).toMatchObject({ ok: true, text: 'Checked quota for acct-b.' })
     expect(polled).toEqual([['b']])
@@ -265,10 +284,15 @@ describe('command menu sections', () => {
       requested.push(id)
       requestReading(id)
     }
-    const pulled = await apply(m.menu(), notes().invocation, {
+    const defaultMenu = m.menu()
+    const defaultQuota = section(
+      await defaultMenu.open(notes().invocation),
+      'quota',
+    )
+    const pulled = await apply(defaultMenu, notes().invocation, {
       sectionId: 'quota',
       itemId: 'k',
-      actionId: 'check',
+      actionId: actionId(defaultQuota, 'Check this account', 'k'),
     })
     expect(pulled).toMatchObject({ ok: true, text: 'Checked quota for Keyed.' })
     expect(requested).toEqual(['k'])
@@ -381,7 +405,7 @@ describe('command menu sections', () => {
       await apply(menu, n.invocation, {
         sectionId: 'limits',
         itemId: 'a',
-        actionId: 'floors',
+        actionId: actionId(section(payload, 'limits'), 'Set floors', 'a'),
         values: { primary: 12, secondary: null },
       }),
     ).toMatchObject({ ok: true })
@@ -399,6 +423,7 @@ describe('command menu sections', () => {
     const menu = m.menu()
     const n = notes()
     const limits = section(await menu.open(n.invocation), 'limits')
+    const setFloors = actionId(limits, 'Set floors', 'a')
     expect(limits.lines).toEqual(['Killswitch off'])
     expect(limits.items[0]?.actions[0]?.knobs.map((knob) => knob.id)).toEqual([
       'secondary',
@@ -414,7 +439,7 @@ describe('command menu sections', () => {
     const floors = await apply(menu, n.invocation, {
       sectionId: 'limits',
       itemId: 'a',
-      actionId: 'floors',
+      actionId: setFloors,
       values: { primary: 10, secondary: null },
     })
     expect(floors).toMatchObject({
@@ -428,7 +453,7 @@ describe('command menu sections', () => {
     const tooHigh = await apply(menu, n.invocation, {
       sectionId: 'limits',
       itemId: 'a',
-      actionId: 'floors',
+      actionId: setFloors,
       values: { primary: 140 },
     })
     expect(tooHigh).toMatchObject({
@@ -439,12 +464,30 @@ describe('command menu sections', () => {
     await apply(menu, n.invocation, {
       sectionId: 'limits',
       itemId: 'a',
-      actionId: 'floors',
+      actionId: setFloors,
       values: { primary: null },
     })
     expect((await m.s.config()).killswitch).toEqual({ enabled: true })
     // The pool itself is untouched by every settings write.
     expect(await rosterIds(m.store)).toEqual(['a', 'b', 'k'])
+  })
+
+  it('shows the saved killswitch value in the Limits toggle', async () => {
+    const menu = m.menu()
+    const { invocation } = notes()
+    const shown: unknown[] = []
+    for (const enabled of [false, true]) {
+      await m.store.updateSettings((settings) => {
+        settings.killswitch = { enabled }
+      })
+      const limits = section(await menu.open(invocation), 'limits')
+      const knob = limits.actions
+        .find((action) => action.id === 'killswitch')
+        ?.knobs.find((entry) => entry.id === 'enabled')
+      expect(knob?.kind).toBe('toggle')
+      shown.push(knob?.value)
+    }
+    expect(shown).toEqual([false, true])
   })
 
   it('built-in sections list accounts and then actions under group headers, with summaries only as short lines', async () => {
@@ -481,7 +524,7 @@ describe('command menu sections', () => {
     await apply(menu, notes().invocation, {
       sectionId: 'limits',
       itemId: 'a',
-      actionId: 'floors',
+      actionId: actionId(section(payload, 'limits'), 'Set floors', 'a'),
       values: { primary: 10, secondary: 20 },
     })
     const limits = section(await menu.open(notes().invocation), 'limits')
@@ -520,5 +563,127 @@ describe('command menu sections', () => {
     expect(section(payload, 'quota').lines).toEqual([])
     expect(JSON.stringify(payload)).not.toContain('Scope:')
     expect(JSON.stringify(payload)).not.toContain('not reported')
+  })
+
+  it('returns success when settings are written but the menu refresh fails', async () => {
+    const read = async () => {
+      const result = await m.store.readSettings()
+      if (result.status === 'error') throw new Error(result.reason)
+      return result.settings
+    }
+    let failNextRead = false
+    let refreshFailures = 0
+    const menu = m.menu({
+      settings: {
+        read: async () => {
+          if (failNextRead) {
+            failNextRead = false
+            refreshFailures++
+            throw new Error('settings refresh failed after write')
+          }
+          return read()
+        },
+        update: async (mutator) => {
+          await m.store.updateSettings(mutator)
+          failNextRead = true
+        },
+      },
+    })
+    const { invocation } = notes()
+    const routing = section(await menu.open(invocation), 'routing')
+    expect(routing.lines).toContain('Mode: Ordered (roster order)')
+
+    const pending = apply(menu, invocation, {
+      sectionId: routing.id,
+      actionId: 'mode',
+      values: { mode: 'sticky-balanced' },
+    })
+    const outcome = await pending.catch((error: unknown) => ({
+      rejected: String(error),
+    }))
+    expect((await read()).routing).toEqual({ mode: 'sticky-balanced' })
+    expect(refreshFailures).toBe(1)
+    expect(outcome).toMatchObject({
+      ok: true,
+      text: 'Routing mode set to Sticky balanced.',
+    })
+    expect(m.warnings).toContainEqual({
+      message: 'command menu settings read failed',
+      data: {
+        command: 'acme',
+        phase: 'refresh',
+        error: 'settings refresh failed after write',
+      },
+    })
+  })
+
+  it('keeps the last menu and logs a refresh that cannot be built after a write', async () => {
+    let failRefresh = false
+    const menu = m.menu({
+      routing: {
+        vaultOrder: () => {
+          if (failRefresh) throw new Error('vault order refresh failed')
+          return undefined
+        },
+      },
+      diagnostics: {
+        title: 'Diagnostics',
+        build: () => ({
+          actions: [
+            {
+              id: 'save',
+              label: 'Save',
+              run: async () => {
+                await m.store.updateSettings((settings) => {
+                  settings.routing = { mode: 'sticky-balanced' }
+                })
+                failRefresh = true
+                return 'Saved.'
+              },
+            },
+          ],
+        }),
+      },
+    })
+    const { invocation } = notes()
+    const before = await menu.open(invocation)
+    const result = await apply(menu, invocation, {
+      sectionId: 'diagnostics',
+      actionId: 'save',
+    })
+    expect(result).toMatchObject({ ok: true, text: 'Saved.' })
+    expect(result.menu).toEqual(before.menu)
+    expect((await m.s.config()).routing).toEqual({ mode: 'sticky-balanced' })
+    expect(m.warnings).toContainEqual({
+      message: 'command menu refresh failed',
+      data: { command: 'acme', error: 'vault order refresh failed' },
+    })
+  })
+
+  it('reports unreadable settings instead of showing saved defaults', async () => {
+    await m.store.updateSettings((settings) => {
+      settings.routing = { mode: 'sticky-balanced' }
+      settings.killswitch = { enabled: true }
+    })
+    const menu = m.menu()
+    const { invocation } = notes()
+    const before = await menu.open(invocation)
+    expect(section(before, 'routing').lines).toContain('Mode: Sticky balanced')
+    expect(section(before, 'limits').lines).toContain('Killswitch on')
+
+    await appendFile(m.s.configPath, '{')
+    expect(await m.store.readSettings()).toMatchObject({
+      status: 'error',
+      file: 'config',
+    })
+    const after = await menu.open(invocation)
+    const routing = section(after, 'routing').lines.join(' ')
+    const limits = section(after, 'limits').lines.join(' ')
+    expect([routing, limits]).toEqual([
+      expect.stringMatching(/cannot be read|could not be read|unreadable/i),
+      expect.stringMatching(/cannot be read|could not be read|unreadable/i),
+    ])
+    expect(routing).not.toContain('Mode: Ordered')
+    expect(limits).not.toContain('Killswitch off')
   })
 })

@@ -3,6 +3,7 @@
 // the store and write only through store operations, so a menu action takes
 // the same locks as any other writer of those files.
 
+import { createHmac, randomBytes } from 'node:crypto'
 import {
   formatQuota,
   isQuotaMap,
@@ -168,6 +169,7 @@ export interface BuiltinOptions {
   extraLocks?: readonly PoolLockSpec[]
   settings?: BuiltinSettingsPort
   now: () => number
+  onSettingsReadError?: (error: unknown) => void
   accounts?: AccountsSectionOptions
   quota?: QuotaSectionOptions
   routing?: RoutingSectionOptions
@@ -212,6 +214,33 @@ function count(n: number, noun: string): string {
 /** The header every section's own actions are listed under. */
 const ACTIONS_GROUP = 'Actions'
 
+function rowGeneration({ id, credentialEpoch }: PoolRow) {
+  return { id, credentialEpoch: credentialEpoch ?? null }
+}
+
+function rowActions(
+  row: PoolRow,
+  actions: ActionDefinition[],
+): ActionDefinition[] {
+  // Hosts already echo action ids. Bind each one to the account key and
+  // credential generation the user saw, not to a label, identity or token.
+  const pin = Buffer.from(
+    JSON.stringify([row.id, row.credentialEpoch ?? null]),
+  ).toString('base64url')
+  return actions.map((action) => ({ ...action, id: `row:${action.id}:${pin}` }))
+}
+
+const orderKey = randomBytes(32)
+
+function orderActionId(snapshot: unknown): string {
+  // A keyed digest binds the prompt to its ordered roster and label mapping
+  // without putting vault labels (which can be email addresses) on the wire.
+  const pin = createHmac('sha256', orderKey)
+    .update(JSON.stringify(snapshot))
+    .digest('base64url')
+  return `order:${pin}`
+}
+
 function loadProblem(load: PoolLoad): string | undefined {
   if (load.status === 'pending-migration')
     return 'The account pool has not been migrated yet.'
@@ -247,23 +276,30 @@ function failureMessage(error: unknown): string {
 interface Snapshot {
   load: PoolLoad
   rows: PoolRow[]
-  settings: PoolSettings
+  settings?: PoolSettings
   /** Set while the plugin routes through vault accounts. */
   vault?: VaultRoutingOrder
 }
 
 /** The plugin's settings port, or one over the account store's own settings. */
-function settingsPort(options: BuiltinOptions): BuiltinSettingsPort {
+function settingsPort(
+  options: BuiltinOptions,
+  row?: PoolRow,
+): BuiltinSettingsPort {
   if (options.settings) return options.settings
   const { store, extraLocks } = options
   const locks = extraLocks ? { extraLocks } : {}
   return {
     async read() {
       const read = await store.readSettings()
-      return read.status === 'error' ? {} : read.settings
+      if (read.status === 'error') throw new Error(read.reason)
+      return read.settings
     },
     async update(mutator) {
-      await store.updateSettings(mutator, locks)
+      await store.updateSettings(mutator, {
+        ...locks,
+        ...(row ? { expectedRow: rowGeneration(row) } : {}),
+      })
     },
   }
 }
@@ -271,12 +307,19 @@ function settingsPort(options: BuiltinOptions): BuiltinSettingsPort {
 async function snapshot(options: BuiltinOptions): Promise<Snapshot> {
   const { store } = options
   const load = await store.read()
-  const settings = await settingsPort(options).read()
-  const vault = await options.routing?.vaultOrder?.()
+  // Missing settings use defaults, but an unreadable file must not make
+  // those defaults look like the user's saved settings.
+  let settings: PoolSettings | undefined
+  try {
+    settings = await settingsPort(options).read()
+  } catch (error) {
+    options.onSettingsReadError?.(error)
+  }
+  const vault = settings ? await options.routing?.vaultOrder?.() : undefined
   return {
     load,
     rows: distinctRows(load),
-    settings,
+    ...(settings ? { settings } : {}),
     ...(vault ? { vault } : {}),
   }
 }
@@ -307,10 +350,15 @@ function accountsSection(
   const { store, extraLocks } = options
   const locks = extraLocks ? { extraLocks } : {}
   const ids = snap.rows.map((row) => row.id)
+  const roster = snap.rows.map(rowGeneration)
   const problem = loadProblem(snap.load)
   const enabledCount = snap.rows.filter((row) => row.enabled).length
   const items: ResolvedItem[] = snap.rows.map((row, index) => {
     const { account, name } = accountView(row, options)
+    const write = {
+      ...locks,
+      expectedCredentialEpoch: row.credentialEpoch ?? null,
+    }
     // An Accounts row shows only the credential type, identity and any
     // disabled reason; the account's quota windows are shown in the Quota
     // section instead, so this row fits one line.
@@ -332,7 +380,7 @@ function accountsSection(
         id: 'disable',
         label: 'Disable',
         run: async () => {
-          await store.disable(row.id, MENU_DISABLED_REASON, locks)
+          await store.disable(row.id, MENU_DISABLED_REASON, write)
           return `Disabled ${name}.`
         },
       })
@@ -341,7 +389,7 @@ function accountsSection(
         id: 'enable',
         label: 'Enable',
         run: async () => {
-          await store.enable(row.id, locks)
+          await store.enable(row.id, write)
           return `Enabled ${name}.`
         },
       })
@@ -365,7 +413,10 @@ function accountsSection(
           const position = Number(values.position)
           const order = ids.filter((id) => id !== row.id)
           order.splice(position - 1, 0, row.id)
-          const result = await store.reorder(order, locks)
+          const result = await store.reorder(order, {
+            ...locks,
+            expectedRows: roster,
+          })
           return result.outcome === 'unchanged'
             ? `${name} is already at position ${position}.`
             : `Moved ${name} to position ${position}.`
@@ -378,7 +429,7 @@ function accountsSection(
       confirm: `Remove ${name}? Its stored credential is deleted.`,
       run: async () => {
         await store.remove(row.id, {
-          ...locks,
+          ...write,
           ...(options.accounts?.protect
             ? { protect: options.accounts.protect }
             : {}),
@@ -393,7 +444,7 @@ function accountsSection(
       group: 'Accounts',
       status,
       account,
-      actions,
+      actions: rowActions(row, actions),
     }
   })
 
@@ -500,7 +551,7 @@ function quotaSection(
       status: formatQuota(quota, { now, form: 'compact' }),
       detail: formatQuota(quota, { now, form: 'full' }),
       account,
-      actions: [
+      actions: rowActions(row, [
         {
           id: 'check',
           label: 'Check this account',
@@ -509,7 +560,7 @@ function quotaSection(
             return `Checked quota for ${name}.`
           },
         },
-      ],
+      ]),
     }
   })
   const unchecked = snap.rows
@@ -596,6 +647,7 @@ function vaultNames(vault: VaultRoutingOrder) {
   const matches = (entry: string) =>
     rows.filter((row) => row.id === entry || row.label === entry)
   return {
+    actionId: orderActionId(['vault', rows]),
     ids: rows.map((row) => row.id),
     nameOf: (id: string) => rows.find((row) => row.id === id)?.label ?? id,
     /**
@@ -637,6 +689,13 @@ function routingSection(
   options: BuiltinOptions,
   snap: Snapshot,
 ): ResolvedSection {
+  if (!snap.settings)
+    return {
+      id: 'routing',
+      slot: 'routing',
+      title: 'Routing',
+      content: { lines: ['The settings could not be read.'] },
+    }
   const { store, extraLocks } = options
   const locks = extraLocks ? { extraLocks } : {}
   const port = settingsPort(options)
@@ -654,6 +713,7 @@ function routingSection(
   // In vault mode routing tries the vault accounts, so their order is the
   // one shown and set here; the pool roster's order is not used.
   const vault = snap.vault ? vaultNames(snap.vault) : undefined
+  const poolRoster = snap.rows.map(rowGeneration)
   const ids = vault ? vault.ids : snap.rows.map((row) => row.id)
   const nameOf = (id: string) => (vault ? vault.nameOf(id) : id)
   const tried = orderForPlacement(
@@ -690,7 +750,7 @@ function routingSection(
   ]
   if (ids.length > 1)
     actions.push({
-      id: 'order',
+      id: vault?.actionId ?? orderActionId(['pool', poolRoster]),
       label: 'Set order',
       group: ACTIONS_GROUP,
       knobs: [
@@ -712,10 +772,15 @@ function routingSection(
           .split(vault ? /[,\n]+/ : /[\s,]+/)
           .map((entry) => entry.trim())
           .filter((entry) => entry.length > 0)
+        // This action id already proved the shown label mapping is unchanged.
+        // Convert typed labels once; the writer only ever receives route ids.
         const result =
           snap.vault && vault
             ? await reorderVault(snap.vault, vault.resolve(entries))
-            : await store.reorder(entries, locks)
+            : await store.reorder(entries, {
+                ...locks,
+                expectedRows: poolRoster,
+              })
         return result.outcome === 'unchanged'
           ? 'The order is unchanged.'
           : `Order set to ${result.ids.map(nameOf).join(', ')}.`
@@ -802,6 +867,13 @@ function limitsSection(
   options: BuiltinOptions,
   snap: Snapshot,
 ): ResolvedSection {
+  if (!snap.settings)
+    return {
+      id: 'limits',
+      slot: 'limits',
+      title: 'Limits',
+      content: { lines: ['The settings could not be read.'] },
+    }
   const port = settingsPort(options)
   const killswitch = record(snap.settings.killswitch)
   const enabled = killswitch.enabled === true
@@ -823,7 +895,7 @@ function limitsSection(
           ? 'no floors'
           : set.map((label) => `${nameOf(label)} ≥${own[label]}%`).join(' · '),
       account,
-      actions: [
+      actions: rowActions(row, [
         {
           id: 'floors',
           label: 'Set floors',
@@ -840,7 +912,7 @@ function limitsSection(
             }),
           ),
           run: async ({ values }) => {
-            await port.update((settings) => {
+            await settingsPort(options, row).update((settings) => {
               const next = record(settings.killswitch)
               const accounts = record(next.accounts)
               const mine = record(accounts[row.id])
@@ -859,7 +931,7 @@ function limitsSection(
             return `Floors updated for ${name}.`
           },
         },
-      ],
+      ]),
     }
   })
   return {
@@ -881,7 +953,9 @@ function limitsSection(
               kind: 'toggle',
               id: 'enabled',
               label: 'Killswitch',
-              value: !enabled,
+              // Renderers mark the saved setting as current, not the option
+              // the action label is offering to switch to.
+              value: enabled,
             },
           ],
           run: async ({ values }) => {

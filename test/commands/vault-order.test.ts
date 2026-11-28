@@ -96,10 +96,14 @@ async function vaultRoster(
   return { path, id, order, onDisk }
 }
 
-function setOrder(menu: ReturnType<MenuScenario['menu']>, order: string) {
-  return apply(menu, notes().invocation, {
+async function setOrder(menu: ReturnType<MenuScenario['menu']>, order: string) {
+  const { invocation } = notes()
+  const routing = section(await menu.open(invocation), 'routing')
+  const action = routing.actions.find((entry) => entry.label === 'Set order')
+  if (!action) throw new Error('Missing order action')
+  return apply(menu, invocation, {
     sectionId: 'routing',
-    actionId: 'order',
+    actionId: action.id,
     values: { order },
   })
 }
@@ -119,7 +123,7 @@ describe('routing set order in vault mode', () => {
       'Vault account order: work, personal account, side',
     ])
     expect(
-      routing.actions.find((action) => action.id === 'order')?.knobs[0],
+      routing.actions.find((action) => action.label === 'Set order')?.knobs[0],
     ).toMatchObject({
       label: 'Vault accounts, first to last, separated by commas',
       value: 'work, personal account, side',
@@ -159,6 +163,47 @@ describe('routing set order in vault mode', () => {
     ])
   })
 
+  it('does not apply typed vault labels to different accounts after the labels change', async () => {
+    const v = await vaultRoster(['acctA', 'acctB'], {
+      acctA: 'Primary',
+      acctB: 'Backup',
+    })
+    let labelsSwapped = false
+    const menu = m.menu({
+      routing: {
+        vaultOrder: async () => {
+          const order = await v.order()
+          if (!labelsSwapped) return order
+          return {
+            ...order,
+            rows: order.rows.map((row) => ({
+              ...row,
+              label: row.id === v.id('acctA') ? 'Backup' : 'Primary',
+            })),
+          }
+        },
+      },
+    })
+    const { invocation } = notes()
+    const routing = section(await menu.open(invocation), 'routing')
+    const action = routing.actions.find((entry) => entry.label === 'Set order')
+    if (!action) throw new Error('Missing order action')
+    expect(action.knobs[0]).toMatchObject({ value: 'Primary, Backup' })
+    const before = await readFile(v.path, 'utf8')
+
+    labelsSwapped = true
+    const result = await apply(menu, invocation, {
+      sectionId: routing.id,
+      actionId: action.id,
+      values: { order: 'Backup, Primary' },
+    })
+    expect(result).toMatchObject({ ok: false, code: 'changed' })
+    expect(
+      result.menu.sections.find((entry) => entry.id === 'routing')?.lines,
+    ).toContain('Vault account order: Backup, Primary')
+    expect(await readFile(v.path, 'utf8')).toBe(before)
+  })
+
   it('an unknown entry, a repeated account or a left-out account refuses, naming only what was typed, and writes nothing', async () => {
     const v = await vaultRoster(['alpha', 'bravo'])
     const menu = m.menu({ routing: { vaultOrder: v.order } })
@@ -194,7 +239,7 @@ describe('routing set order in vault mode', () => {
     // The input starts with route ids for the two accounts a label cannot
     // tell apart, so its default is an order that can be applied as is.
     expect(
-      routing.actions.find((action) => action.id === 'order')?.knobs[0],
+      routing.actions.find((action) => action.label === 'Set order')?.knobs[0],
     ).toMatchObject({
       value: `${v.id('alpha')}, bravo, ${v.id('charlie')}`,
     })

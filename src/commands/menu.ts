@@ -4,7 +4,11 @@
 // caller's context.
 
 import { createLogger, type RedactionOptions } from '../logger/index.js'
-import type { PoolLockSpec, PoolStore } from '../store/index.js'
+import {
+  type PoolLockSpec,
+  PoolOperationError,
+  type PoolStore,
+} from '../store/index.js'
 import {
   type AccountsSectionOptions,
   type BuiltinSettingsPort,
@@ -94,8 +98,8 @@ export interface CommandMenuOptions {
   /** Receives the seam's warnings and failed actions; defaults to the library logger. */
   logger?: SeamLogger
   /**
-   * The provider's secret shapes, added to the redactor every string that
-   * leaves the menu goes through (payloads and notifications). Without a
+   * The provider's secret shapes, added to the redactor for display text
+   * in payloads and notifications. Without a
    * pattern for its key format, a plugin's API key quoted in an outcome's
    * text is not recognised.
    */
@@ -217,6 +221,12 @@ function findAction(
   return actions?.find((action) => action.id === request.actionId)
 }
 
+const ACTION_CHANGED: ApplyOutcome = {
+  ok: false,
+  code: 'changed',
+  text: 'That selection changed. Choose again from the refreshed menu.',
+}
+
 export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
   const logger: SeamLogger = options.logger ?? createLogger('commands')
   const redact = createTextRedactor(options.redaction)
@@ -275,6 +285,7 @@ export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
   /** Every section, in the fixed slot order. */
   async function sections(
     invocation: CommandInvocation,
+    phase: 'open' | 'apply' | 'refresh',
   ): Promise<ResolvedSection[]> {
     // Built-in sections read the store once; a fully replaced menu never
     // touches it.
@@ -283,6 +294,15 @@ export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
         ? await builtinSections({
             store,
             now,
+            onSettingsReadError: (error) => {
+              logger.warn('command menu settings read failed', {
+                command: options.command,
+                phase,
+                error: redact(
+                  error instanceof Error ? error.message : String(error),
+                ),
+              })
+            },
             ...(options.extraLocks ? { extraLocks: options.extraLocks } : {}),
             ...(options.settings ? { settings: options.settings } : {}),
             ...(options.accounts ? { accounts: options.accounts } : {}),
@@ -324,30 +344,37 @@ export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
       return dialogPayload(
         options.command,
         options.title,
-        await sections(own),
+        await sections(own, 'open'),
         seam,
       )
     },
     async apply(request, invocation) {
       const own = ownInvocation(invocation, redact)
-      const finish = async (outcome: ApplyOutcome) =>
-        applyResult(
-          options.command,
-          options.title,
-          await sections(own),
-          outcome,
-          seam,
-        )
-      const action =
-        request.command === options.command
-          ? findAction(await sections(own), request)
-          : undefined
+      const before = await sections(own, 'apply')
+      const finish = (outcome: ApplyOutcome, model = before) =>
+        applyResult(options.command, options.title, model, outcome, seam)
+      const ownCommand = request.command === options.command
+      const guarded =
+        ownCommand &&
+        builtSlots.some((slot) => slot === request.sectionId) &&
+        (request.itemId !== undefined ||
+          (request.sectionId === 'routing' &&
+            (request.actionId === 'order' ||
+              request.actionId.startsWith('order:'))))
+      // Compare against the exact id we'd issue for the rebuilt menu. An
+      // old or malformed pin must never fall back to finding an action by
+      // its unpinned name, even when the row still has the same key.
+      const action = ownCommand ? findAction(before, request) : undefined
       if (!action)
-        return finish({
-          ok: false,
-          code: 'unavailable',
-          text: 'That action is no longer available.',
-        })
+        return finish(
+          guarded
+            ? ACTION_CHANGED
+            : {
+                ok: false,
+                code: 'unavailable',
+                text: 'That action is no longer available.',
+              },
+        )
       const confirmation = confirmationOf(action)
       if (confirmation && request.confirmed !== true)
         return finish({
@@ -381,7 +408,14 @@ export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
       } catch (error) {
         // The raw text goes only to the log (redacted); the user sees the
         // projected code and message, never the exception's own words.
-        const failure = projectFailure(error)
+        const failure =
+          guarded &&
+          error instanceof PoolOperationError &&
+          (error.kind === 'attribution' ||
+            error.kind === 'unknown-row' ||
+            error.kind === 'row-key-changed')
+            ? ACTION_CHANGED
+            : projectFailure(error)
         logger.warn('command menu action failed', {
           command: options.command,
           section: request.sectionId,
@@ -391,7 +425,18 @@ export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
         })
         outcome = { ok: false, ...failure }
       }
-      return finish(outcome)
+      // A refresh is not part of the write. If rebuilding fails after the
+      // action ran, keep its real outcome and give the host the last menu we
+      // could build rather than asking the user to repeat a completed write.
+      try {
+        return finish(outcome, await sections(own, 'refresh'))
+      } catch (error) {
+        logger.warn('command menu refresh failed', {
+          command: options.command,
+          error: redact(error instanceof Error ? error.message : String(error)),
+        })
+        return finish(outcome)
+      }
     },
   }
 }

@@ -122,6 +122,94 @@ describe('command payload seam', () => {
     })
   })
 
+  it('can apply an item action using the hex-shaped id returned by the menu', async () => {
+    const menu = m.menu({
+      diagnostics: {
+        title: 'Diagnostics',
+        build: () => ({
+          items: [
+            {
+              id: '0123456789abcdef0123456789abcdef',
+              label: 'Sample',
+              actions: [
+                { id: 'use', label: 'Use', run: async () => 'Used sample.' },
+              ],
+            },
+          ],
+        }),
+      },
+    })
+    const { invocation } = notes()
+    const payload = await menu.open(invocation)
+    const diagnostics = payload.menu.sections.find(
+      (s) => s.id === 'diagnostics',
+    )
+    const item = diagnostics?.items[0]
+    const action = item?.actions[0]
+    if (!diagnostics || !item || !action)
+      throw new Error('Missing sample action')
+    const result = await apply(menu, invocation, {
+      sectionId: diagnostics.id,
+      itemId: item.id,
+      actionId: action.id,
+    })
+    expect({ ok: result.ok, text: result.text, code: result.code }).toEqual({
+      ok: true,
+      text: 'Used sample.',
+      code: undefined,
+    })
+  })
+
+  it('preserves choice values but still masks the same string used as display text or a fact', async () => {
+    const hex = '0123456789abcdef0123456789abcdef'
+    const menu = m.menu({
+      diagnostics: {
+        title: 'Diagnostics',
+        build: () => ({
+          facts: { id: hex },
+          actions: [
+            {
+              id: 'use',
+              label: 'Use',
+              knobs: [
+                {
+                  kind: 'choice',
+                  id: 'selection',
+                  label: 'Selection',
+                  choices: [{ value: hex, label: hex }],
+                  value: hex,
+                },
+              ],
+              run: async ({ values }) =>
+                values.selection === hex ? 'Selected sample.' : 'Wrong value.',
+            },
+          ],
+        }),
+      },
+    })
+    const { invocation } = notes()
+    const payload = await menu.open(invocation)
+    const diagnostics = payload.menu.sections.find(
+      (entry) => entry.id === 'diagnostics',
+    )
+    const action = diagnostics?.actions[0]
+    const knob = action?.knobs[0]
+    const choice = knob?.kind === 'choice' ? knob.choices[0] : undefined
+    if (!diagnostics || !action || !choice)
+      throw new Error('Missing sample choice')
+    expect(knob?.value).toBe(hex)
+    expect(choice.value).toBe(hex)
+    expect(choice.label).not.toContain(hex)
+    expect(diagnostics.facts?.id).not.toBe(hex)
+    expect(
+      await apply(menu, invocation, {
+        sectionId: diagnostics.id,
+        actionId: action.id,
+        values: { selection: choice.value },
+      }),
+    ).toMatchObject({ ok: true, text: 'Selected sample.' })
+  })
+
   it('a plugin section’s groups and statuses cross the seam, and nothing else rides along', async () => {
     const menu = m.menu({
       extras: [

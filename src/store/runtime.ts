@@ -122,3 +122,22 @@ export function refusal(
     message,
   })
 }
+
+/** A menu must be able to target even a broken row, without requiring a bound credential. */
+export function assertCredentialGeneration(
+  operation: PoolOperation,
+  id: string,
+  row: PoolRow | undefined,
+  expected: number | null | undefined,
+): void {
+  if (
+    expected !== undefined &&
+    (!row || (row.credentialEpoch ?? null) !== expected)
+  )
+    throw refusal(
+      operation,
+      id,
+      'attribution',
+      `row ${id} no longer matches the expected credential generation`,
+    )
+}

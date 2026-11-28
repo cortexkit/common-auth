@@ -11,7 +11,7 @@ import {
   runOperation,
 } from './mutate.js'
 import type { PoolLockSpec } from './refresh-lock.js'
-import type { StoreRuntime } from './runtime.js'
+import { assertCredentialGeneration, type StoreRuntime } from './runtime.js'
 import { isRecord, POOL_KEY } from './schema.js'
 
 /**
@@ -58,6 +58,8 @@ export interface UpdateSettingsOptions {
   onFailure?: (error: PoolOperationError) => void | Promise<void>
   /** Locks taken, in this order, before the store locks. */
   extraLocks?: readonly PoolLockSpec[]
+  /** A per-account edit can require that the account still has the shown generation. */
+  expectedRow?: { id: string; credentialEpoch: number | null }
 }
 
 export type UpdateSettingsResult = {
@@ -185,6 +187,15 @@ export async function updatePoolSettings(
         const result = await readPool(ctx)
         if (result.status !== 'ready')
           throw notReadyError(result, 'updateSettings', undefined)
+        if (options.expectedRow) {
+          const { id, credentialEpoch } = options.expectedRow
+          assertCredentialGeneration(
+            'updateSettings',
+            id,
+            result.rows.find((row) => row.id === id),
+            credentialEpoch,
+          )
+        }
         const current = settingsOf(result.config)
         const draft = structuredClone(current)
         const returned = await runInsideHook('updateSettings', () =>

@@ -29,6 +29,7 @@ import {
 } from './provider-state.js'
 import type { PoolLockSpec } from './refresh-lock.js'
 import {
+  assertCredentialGeneration,
   readRow,
   refusal,
   requireBound,
@@ -214,6 +215,8 @@ export interface RemoveView {
 }
 
 export interface RemoveOptions extends RowToggleOptions {
+  /** Refuse under the store locks if the roster row's generation changed; null expects no epoch. */
+  expectedCredentialEpoch?: number | null
   /** Exact reservation required to remove a row that is still staged. */
   staged?: { reservation: string }
   /**
@@ -273,6 +276,8 @@ export interface ReorderOptions {
   onFailure?: (error: PoolOperationError) => void | Promise<void>
   /** Locks taken, in this order, before the store locks. */
   extraLocks?: readonly PoolLockSpec[]
+  /** Refuse if the roster no longer has these rows, generations and order under the store locks. */
+  expectedRows?: readonly { id: string; credentialEpoch: number | null }[]
 }
 
 export type ReorderResult = {
@@ -1487,6 +1492,8 @@ export async function rotateRow(
  */
 export interface RowTransitionOptions extends RowToggleOptions {
   protect?: ProtectFn
+  /** Refuse under the store locks if the roster row's generation changed; null expects no epoch. */
+  expectedCredentialEpoch?: number | null
   /**
    * The credential epoch and recorded identity the caller's evidence for the
    * transition was obtained under (as `recordQuota`'s attribution: an
@@ -1593,6 +1600,12 @@ async function transitionRow(
         progress,
         { operation, rowId: id },
         async (tx): Promise<RowTransitionResult> => {
+          assertCredentialGeneration(
+            operation,
+            id,
+            tx.row(id),
+            options.expectedCredentialEpoch,
+          )
           await protectIn(tx, id, options.protect)
           tx.assertNotStaged(id)
           const loaded = tx.row(id)
@@ -1806,6 +1819,13 @@ export async function removeRow(
         progress,
         { operation: 'remove', rowId: id },
         async (tx): Promise<RemoveResult> => {
+          const row = tx.row(id)
+          assertCredentialGeneration(
+            'remove',
+            id,
+            row,
+            options.expectedCredentialEpoch,
+          )
           const reservation = tx.reservation(id)
           if (reservation !== undefined) {
             if (
@@ -1826,7 +1846,6 @@ export async function removeRow(
               'attribution',
               `row ${id} is no longer reserved`,
             )
-          const row = tx.row(id)
           const orphan = hasStateAccount(tx.state, id)
           if (!row && !orphan) throw unknownRow('remove', id)
           if (rowLockKey(row ?? { id }) !== seenKey)
@@ -2067,6 +2086,27 @@ export async function reorderRows(
         progress,
         { operation: 'reorder', rowId: undefined },
         async (tx): Promise<ReorderResult> => {
+          const expected = options.expectedRows
+          if (expected) {
+            const rows = tx.rows()
+            if (
+              rows.length !== expected.length ||
+              expected.some(({ id, credentialEpoch }, index) => {
+                const row = rows[index]
+                return (
+                  row?.id !== id ||
+                  (row.credentialEpoch ?? null) !== credentialEpoch
+                )
+              })
+            )
+              throw new PoolOperationError({
+                operation: 'reorder',
+                phase: 'before-first-write',
+                retryable: false,
+                kind: 'attribution',
+                message: 'The roster changed before it could be reordered.',
+              })
+          }
           const roster = tx.roster()
           const problem = orderProblem(roster, ids)
           if (problem)

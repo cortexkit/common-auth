@@ -39,6 +39,11 @@ and independent trailing indicator colors. `provenance.json` lists every changed
 frame and its decision numbers; compare against its baseline git commit for
 the exact old/new lines.
 
+The later collapsed reset capture replaces the old percentage with
+`reset since last check` and hides that text when it cannot fit. The same
+past-reset account is the only changed row at all four widths; the other
+28 raw frames and style captures are byte-identical.
+
 ## Shared presentation decisions
 
 1. Filled bar cells mean used quota; figures still say how much is left.

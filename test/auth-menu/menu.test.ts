@@ -100,6 +100,20 @@ describe('menu runtime', () => {
     expect(outcome).toEqual({ status: 'ran', action: 'second' })
   })
 
+  test('selects the second row when Down is split before Enter', async () => {
+    const first = action('first')
+    const second = action('second')
+    const fake = fakeTerminal(['\x1b[', 'B\r'])
+
+    const outcome = await runMenu({
+      title: 'Example accounts',
+      actions: [first.action, second.action],
+      terminal: fake.terminal,
+    })
+
+    expect(outcome).toEqual({ status: 'ran', action: 'second' })
+  })
+
   test('Escape cancels the menu, runs nothing and restores the terminal', async () => {
     const only = action('only')
     const fake = fakeTerminal([KEY.escape])

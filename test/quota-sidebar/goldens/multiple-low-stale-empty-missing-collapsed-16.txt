@@ -1,6 +1,6 @@
  ▶ OPENAI v1.8.4
 active-low     ●
-s… 5h 79% left ⊘
+stale-idle-lo… ⊘
 empty        — ●
 missing      — ●
                 

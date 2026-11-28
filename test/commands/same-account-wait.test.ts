@@ -148,9 +148,9 @@ describe('same-account wait menu', () => {
       'Mode: Ordered (roster order)',
       'Roster order: a, b, k',
     ])
-    expect(section.actions.map((action) => action.id)).toEqual([
-      'mode',
-      'order',
+    expect(section.actions.map((action) => action.label)).toEqual([
+      'Change mode',
+      'Set order',
     ])
     for (const options of [{}, { sameAccountWait: false }]) {
       expect(await m.menu({ routing: options }).open(invocation)).toEqual(
