@@ -73,6 +73,38 @@ test('withLock forwards awaited lock steps and renewal timer observations', asyn
   expect(timers).toEqual(['scheduled', 'cancelled'])
 })
 
+test('withLock renews a 500 ms lease before a second callback can enter', async () => {
+  const epoch = Date.UTC(2026, 0, 1)
+  const origin = performance.now()
+  const clock = spyOn(Date, 'now').mockImplementation(
+    () => epoch + Math.floor(performance.now() - origin),
+  )
+  const options = { name, ttlMs: 500, timeoutMs: 2000, renew: true }
+  const order: string[] = []
+  const entered = Promise.withResolvers<void>()
+  try {
+    const first = withLock(target, options, async () => {
+      entered.resolve()
+      await sleep(900)
+      order.push('first ended')
+    })
+    const second = async () => {
+      await Promise.race([entered.promise, first])
+      await sleep(600)
+      await withLock(target, options, async () => {
+        order.push('second started')
+      })
+    }
+    const results = await Promise.allSettled([first, second()])
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
+    expect(order).toEqual(['first ended', 'second started'])
+  } finally {
+    clock.mockRestore()
+  }
+})
+
 test('the fs subpath exports the try-once lock: a held lock returns null until released', async () => {
   const publicApi = await import('../../src/fs/index.js')
   const first = await publicApi.acquireRefreshFileLock({

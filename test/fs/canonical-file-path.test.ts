@@ -14,6 +14,30 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true })
 })
 
+test.skipIf(process.platform === 'win32')(
+  'a relative symlink target traverses its symlinked folder before its parent',
+  async () => {
+    const p = join(root, 'p')
+    const q = join(root, 'q')
+    const nested = join(q, 'nested')
+    await fs.mkdir(p)
+    await fs.mkdir(nested, { recursive: true })
+    await fs.symlink(nested, join(p, 'dirlink'), 'dir')
+    const file = join(p, 'current.jsonc')
+    await fs.symlink('dirlink/../settings.jsonc', file, 'file')
+    await fs.writeFile(join(p, 'settings.jsonc'), '{"folder":"p"}')
+    const actual = join(q, 'settings.jsonc')
+    const text = '{"folder":"q"}'
+    await fs.writeFile(actual, text)
+    expect(await fs.readFile(file, 'utf8')).toBe(text)
+    const expected = join(await fs.realpath(q), 'settings.jsonc')
+    expect({
+      asyncPath: await canonicalFilePath(file, fs),
+      syncPath: canonicalFilePathSync(file, syncFs),
+    }).toEqual({ asyncPath: expected, syncPath: expected })
+  },
+)
+
 describe.each(['async', 'sync'])('%s canonical file paths', (mode) => {
   function canonical(file: string) {
     return mode === 'async'

@@ -33,6 +33,14 @@ test('atomic writer supports compact serialization', async () => {
   expect(await fs.readFile(target, 'utf8')).toBe('{"answer":42}')
 })
 
+test('atomic writer rejects undefined and leaves the previous JSON intact', async () => {
+  await fs.writeFile(target, '{"a":1}')
+  await expect(writeJsonAtomic(target, undefined)).rejects.toBeInstanceOf(
+    TypeError,
+  )
+  expect(await fs.readFile(target, 'utf8')).toBe('{"a":1}')
+})
+
 test('beforeRename runs after staging and before commit', async () => {
   await fs.writeFile(target, 'old')
   let called = false

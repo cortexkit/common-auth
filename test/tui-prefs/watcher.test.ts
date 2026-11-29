@@ -435,6 +435,35 @@ test('metadata probe recovers a missed native event within 1.5 seconds', async (
   expect(fired).toBe(1)
 })
 
+test('notifies when an existing preferences file disappears', async () => {
+  await writeFile(file, '{"collapsed":true}')
+  start()
+  await rm(file)
+  await sleep(1_450)
+  expect(fired).toBe(1)
+})
+
+test.skipIf(process.platform === 'win32')(
+  'notifies when the new target of a preferences symlink changes',
+  async () => {
+    const first = join(dir, 'first.jsonc')
+    const second = join(dir, 'second.jsonc')
+    await writeFile(first, '{}')
+    await writeFile(second, '{}')
+    await symlink(first, file)
+    start()
+
+    const replacement = join(dir, 'replacement')
+    await symlink(second, replacement)
+    await rename(replacement, file)
+    await sleep(1_450)
+    const afterRetarget = fired
+    await writeFile(second, '{"collapsed":true}')
+    await sleep(1_450)
+    expect(fired - afterRetarget).toBeGreaterThanOrEqual(1)
+  },
+)
+
 test('metadata probe detects atomic rename with unchanged size and mtime', async () => {
   await writeFile(file, '{"a":1}')
   const original = await stat(file)

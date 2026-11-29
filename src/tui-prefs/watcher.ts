@@ -1,7 +1,5 @@
 import {
-  lstatSync,
   readFileSync,
-  readlinkSync,
   realpathSync,
   type Stats,
   statSync,
@@ -10,7 +8,6 @@ import {
 import { readFile, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { clearTimeout, setTimeout } from 'node:timers'
-import { canonicalFilePathSync } from '../fs/canonical-file-path.js'
 import {
   PrivateFileError,
   readPrivateText,
@@ -37,7 +34,7 @@ interface SharedWatcher {
   subscribe: (onChange: () => void) => () => void
 }
 
-const pathFsDefaults = { lstatSync, readlinkSync, realpathSync }
+const pathFsDefaults = { realpathSync }
 const pathFs = { ...pathFsDefaults }
 
 /** Internal test hook; omitted path operations use the native implementation. */
@@ -52,12 +49,17 @@ function canonicalPath(file: string): string {
   // Leave reparse points in the path for private-files' ancestor walk to reject;
   // realpath would follow them before the security backend saw the original path.
   if (windowsPrivateFiles) return path
+  const parent = dirname(path)
+  if (parent === path) return path
   try {
-    return canonicalFilePathSync(path, pathFs)
+    // Share watches across aliases of the containing folder, but keep the
+    // filename so reads and probes follow a retargeted file symlink. A retargeted
+    // parent-folder alias is picked up only when the watcher restarts.
+    const realpath = pathFs.realpathSync.native ?? pathFs.realpathSync
+    return join(realpath(parent), basename(path))
   } catch {
     // Resolve existing ancestors even when the preferences file is not yet present.
-    const parent = dirname(path)
-    return parent === path ? path : join(canonicalPath(parent), basename(path))
+    return join(canonicalPath(parent), basename(path))
   }
 }
 
@@ -72,8 +74,8 @@ function identity(info: Metadata | null, settings: boolean): string | null {
  * across bundled copies. Native events use a 150 ms debounce; missed events
  * recover through a 1,000 ms stat probe (formerly a 100 ms full-file poll).
  * Watching the directory preserves atomic replacement and missing-file recovery.
- * Only changed raw text notifies; each subscriber is isolated and independently
- * disposable. The last unsubscribe stops both the native watcher and the poll.
+ * Only changed raw text or disappearance notifies; each subscriber is isolated
+ * and independently disposable. The last unsubscribe stops both kinds of watch.
  */
 export function watchTuiPreferences(
   file: string,
@@ -145,7 +147,7 @@ function watchFile(
     for (const subscriber of [...subscribers]) {
       if (!subscribers.has(subscriber)) continue
       try {
-        subscriber.notify()
+        void Promise.resolve(subscriber.notify()).catch(() => {})
       } catch {
         // A broken subscriber must not prevent the others from observing a change.
       }
@@ -154,40 +156,54 @@ function watchFile(
   let checking = Promise.resolve()
   const checkForChange = (native: boolean) => {
     // Serialize native and poll checks so an older read cannot roll back state.
-    checking = checking.then(async () => {
-      if (disposed) return
-      const metadata = identity(await probe(path).catch(() => null), settings)
-      if (disposed) return
-      if (!native && metadata === lastMetadata) return
-      // A missing file has nothing to read; remember that so the probe stays
-      // quiet until it reappears.
-      if (metadata === null) {
-        const disappeared = lastMetadata !== null
-        lastMetadata = null
-        if (settings && disappeared) {
-          // Dropping the bytes makes recreation observable even with the old text.
-          lastSeen = null
-          notifySubscribers()
+    checking = checking
+      .then(async () => {
+        if (disposed) return
+        let metadata: string | null
+        try {
+          metadata = identity(await probe(path), settings)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code
+          // A temporary stat failure is not evidence the file was deleted.
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') return
+          metadata = null
         }
-        return
-      }
-      const text = await read(path).catch((error: unknown) => {
-        if (error instanceof PrivateFileError && error.code !== 'ENOENT') {
-          if (options.onError) options.onError(error)
-          else process.emitWarning(error.message, error.name)
+        if (disposed) return
+        if (!native && metadata === lastMetadata) return
+        // A missing file has nothing to read; remember that so the probe stays
+        // quiet until it reappears.
+        if (metadata === null) {
+          const disappeared = lastMetadata !== null
+          lastMetadata = null
+          if (disappeared) {
+            // Notify so consumers return to defaults. Clear the old bytes so a
+            // later recreation is observable even with the same text.
+            lastSeen = null
+            notifySubscribers()
+          }
+          return
         }
-        return null
+        const text = await read(path).catch((error: unknown) => {
+          if (error instanceof PrivateFileError && error.code !== 'ENOENT') {
+            if (options.onError)
+              void Promise.resolve(options.onError(error)).catch(() => {})
+            else process.emitWarning(error.message, error.name)
+          }
+          return null
+        })
+        if (disposed) return
+        // Record the metadata only once its contents were read. A failed read
+        // leaves the old value, so the next probe sees a change and retries
+        // instead of skipping a file whose new contents were never observed.
+        if (text === null) return
+        lastMetadata = metadata
+        if (text === lastSeen) return
+        lastSeen = text
+        notifySubscribers()
       })
-      if (disposed) return
-      // Record the metadata only once its contents were read. A failed read
-      // leaves the old value, so the next probe sees a change and retries
-      // instead of skipping a file whose new contents were never observed.
-      if (text === null) return
-      lastMetadata = metadata
-      if (text === lastSeen) return
-      lastSeen = text
-      notifySubscribers()
-    })
+      .catch(() => {
+        // A failing read or error observer must not stop subsequent checks.
+      })
     return checking
   }
   const scheduleCheck = () => {
@@ -200,6 +216,15 @@ function watchFile(
   }
 
   let watcher: ReturnType<typeof watch> | null = null
+  const closeWatcher = () => {
+    try {
+      watcher?.close()
+    } catch {
+      // A broken native watcher must not interfere with polling or disposal.
+    } finally {
+      watcher = null
+    }
+  }
   try {
     watcher = (options.watchDirectory ?? watch)(
       dirname(path),
@@ -214,8 +239,7 @@ function watchFile(
     )
     watcher.on('error', () => {
       // Polling continues if the native watcher fails after construction.
-      watcher?.close()
-      watcher = null
+      closeWatcher()
     })
   } catch {
     // The probe still recovers a later creation, even with no native watcher.
@@ -239,7 +263,7 @@ function watchFile(
         disposed = true
         if (timer) clearTimeout(timer)
         if (pollTimer) clearTimeout(pollTimer)
-        watcher?.close()
+        closeWatcher()
         if (registry.get(path) === entry) registry.delete(path)
       }
     },

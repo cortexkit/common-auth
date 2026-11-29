@@ -12,7 +12,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   createDumper,
   type DumpOptions,
@@ -507,6 +507,22 @@ async function writeAged(path: string, bytes: string, mtimeMs: number) {
 
 /** Poll until `check` holds; the automatic sweep runs off the request path. */
 describe('response artifacts', () => {
+  test('disabling dumps prevents a response write with an existing handle', async () => {
+    const d = dumper()
+    const handle = await d.dump({
+      session: 's',
+      channel: 'http',
+      bodyText: '{}',
+    })
+    expect(handle).toBeDefined()
+    const before = (await readdir(dumpDir)).sort()
+
+    d.setEnabled(false)
+    await d.dumpResponse(handle, { status: 200 })
+
+    expect((await readdir(dumpDir)).sort()).toEqual(before)
+  })
+
   test('failed request dumps return no handle or orphan response artifact', async () => {
     await mkdir(dumpDir, { recursive: true })
     const original = fs.writeFile
@@ -812,6 +828,42 @@ describe('dump directory byte cap', () => {
     expect(await readdir(dumpDir)).toEqual([dumpArtifactName(3, 'request')])
   })
 
+  test('concurrent sweeps keep the newest group when both count the same files', async () => {
+    await mkdir(dumpDir)
+    const oldest = join(dumpDir, dumpArtifactName(1))
+    const newest = dumpArtifactName(2)
+    await writeAged(oldest, '12345678', 1_000)
+    await writeAged(join(dumpDir, newest), '12345678', 2_000)
+
+    const bothCounted = Promise.withResolvers<void>()
+    const unlink = fs.unlink
+    let attempts = 0
+    const timer = setTimeout(() => bothCounted.resolve(), 2_000)
+    const pause = spyOn(fs, 'unlink').mockImplementation(
+      async (path: Parameters<typeof unlink>[0]) => {
+        if (path === oldest) {
+          if (++attempts === 2) bothCounted.resolve()
+          await bothCounted.promise
+        }
+        await unlink(path)
+      },
+    )
+    try {
+      const options = { dir: dumpDir, maxBytes: 8, now: 120_000 }
+      const results = await Promise.allSettled([
+        sweepDumpDirectory(options),
+        sweepDumpDirectory(options),
+      ])
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason
+      }
+    } finally {
+      clearTimeout(timer)
+      pause.mockRestore()
+    }
+    expect(await readdir(dumpDir)).toEqual([newest])
+  })
+
   test('the sweep keeps a protected dump even when it is the oldest', async () => {
     await mkdir(dumpDir)
     const oldest = join(dumpDir, dumpArtifactName(1))
@@ -987,6 +1039,72 @@ describe('dump directory byte cap', () => {
     expect(await readdir(dumpDir)).toContain(dumpArtifactName(1))
   })
 
+  test('a terminal response does not leave an orphan after sweeping its group', async () => {
+    let now = 0
+    const d = dumper({ maxBytes: 1, now: () => now })
+    const handle = await d.dump({
+      session: 's',
+      channel: 'http',
+      bodyText: '{}',
+    })
+    expect(handle).toBeDefined()
+    const opening = await d.dumpResponse(handle, {
+      status: 200,
+      complete: false,
+    })
+    expect(opening).toBe(handle!.responseFile)
+    for (const path of [...Object.values(handle!.files), opening!]) {
+      await utimes(path, new Date(1_000), new Date(1_000))
+    }
+    now = 120_000
+    expect((await d.sweep()).removed).toBe(4)
+    expect(await readdir(dumpDir)).toEqual([])
+
+    await d.dumpResponse(handle, { status: 200, complete: true })
+
+    expect(await readdir(dumpDir)).toEqual([])
+  })
+
+  test('a sweep removes a response published after it scanned the request group', async () => {
+    let now = 0
+    const d = dumper({ maxBytes: 1, now: () => now })
+    const handle = await d.dump({
+      session: 's',
+      channel: 'http',
+      bodyText: '{}',
+    })
+    for (const path of Object.values(handle!.files)) {
+      await utimes(path, new Date(1_000), new Date(1_000))
+    }
+    now = 120_000
+    const scanned = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const unlink = fs.unlink
+    const pause = spyOn(fs, 'unlink').mockImplementation(async (path) => {
+      if (path === handle!.files.request) {
+        scanned.resolve()
+        await resume.promise
+      }
+      return unlink(path)
+    })
+    const sweep = d.sweep()
+    try {
+      await Promise.race([
+        scanned.promise,
+        sweep.then(() => {
+          throw new Error('sweep did not reach the request')
+        }),
+      ])
+      expect(await d.dumpResponse(handle, { status: 200 })).toBe(
+        handle!.responseFile,
+      )
+    } finally {
+      resume.resolve()
+      await sweep.finally(() => pause.mockRestore())
+    }
+    expect(await readdir(dumpDir)).toEqual([])
+  })
+
   test('the automatic sweep runs at most once per interval while sweep runs now', async () => {
     await mkdir(dumpDir)
     let t = Date.now()
@@ -1052,3 +1170,16 @@ for (const kind of ['file', 'symlink'] as const) {
     })
   })
 }
+
+test('changing the dump directory does not carry over the diff baseline', async () => {
+  let dir = dumpDir
+  const d = dumper({ dir: () => dir })
+  const input = { session: 's', channel: 'http' } as const
+  expect(await d.dump({ ...input, bodyText: turns(1) })).toBeDefined()
+  dir = join(root, 'new-dumps')
+  const second = await d.dump({ ...input, bodyText: turns(2) })
+  expect(second).toBeDefined()
+  expect(dirname(second!.files.metadata)).toBe(dir)
+  const meta = JSON.parse(await readFile(second!.files.metadata, 'utf8'))
+  expect(meta.diff).toBeNull()
+})

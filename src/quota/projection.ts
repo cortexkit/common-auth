@@ -116,12 +116,15 @@ function compareLimits(left: ProjectedLimit, right: ProjectedLimit): number {
 }
 
 function projectBudget(budget: CreditBudgetReading): ProjectedBudget {
+  // Some providers give only the spent percentage. Use its complement for
+  // display, just as for a window, without changing the provider's verdict.
+  const remainingPercent =
+    budget.remainingPercent ??
+    (budget.usedPercent === undefined ? undefined : 100 - budget.usedPercent)
   return {
     checkedAt: budget.checkedAt,
     reached: budget.reached,
-    ...(budget.remainingPercent === undefined
-      ? {}
-      : { remainingPercent: budget.remainingPercent }),
+    ...(remainingPercent === undefined ? {} : { remainingPercent }),
     ...(budget.resetsAt === undefined ? {} : { resetsAt: budget.resetsAt }),
   }
 }
@@ -182,6 +185,16 @@ export interface ExhaustionReset {
   resetAtMs: number
 }
 
+const zoneLessReset =
+  /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/i
+
+function parseResetAt(value: string): number {
+  // Provider reset times without an offset are UTC, like zone-less
+  // Retry-After dates. The machine's time zone must not affect exhaustion.
+  const text = value.trim()
+  return Date.parse(zoneLessReset.test(text) ? `${text}Z` : text)
+}
+
 /**
  * The credit budget's own exhaustion signal. Admission and the sticky
  * routing decision to move a session off its pinned row both use it, so the
@@ -197,7 +210,7 @@ export function budgetExhaustedResetAt(
   if (budget?.reached !== true || typeof budget.resetsAt !== 'string') {
     return undefined
   }
-  const resetAtMs = Date.parse(budget.resetsAt)
+  const resetAtMs = parseResetAt(budget.resetsAt)
   if (!Number.isFinite(resetAtMs) || resetAtMs <= now) return undefined
   return { resetsAt: budget.resetsAt, resetAtMs }
 }
@@ -218,6 +231,6 @@ export function futureResetAt(
   now: number,
 ): number | undefined {
   if (typeof limit.resetsAt !== 'string') return undefined
-  const resetAtMs = Date.parse(limit.resetsAt)
+  const resetAtMs = parseResetAt(limit.resetsAt)
   return Number.isFinite(resetAtMs) && resetAtMs > now ? resetAtMs : undefined
 }

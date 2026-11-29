@@ -1098,7 +1098,8 @@ export async function acquireRefreshFileLockWithClock(
   function scheduleRenewal() {
     if (!options.renew || released || loss) return
     const intervalMs =
-      options.renewIntervalMs ?? Math.max(1_000, Math.floor(options.ttlMs / 3))
+      // Renew before a short lease expires, with a 1 ms floor for the timer.
+      options.renewIntervalMs ?? Math.max(1, Math.floor(options.ttlMs / 3))
     renewTimer = setRefreshLockRenewalTimeout(() => {
       renewTimer = null
       const renewal = (async () => {

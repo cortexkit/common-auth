@@ -26,6 +26,19 @@ export interface DumpLogger {
   warn(message: string, data?: unknown): void
 }
 
+function report(
+  logger: DumpLogger | undefined,
+  level: keyof DumpLogger,
+  message: string,
+  data: unknown,
+): void {
+  try {
+    void Promise.resolve(logger?.[level](message, data)).catch(() => {})
+  } catch {
+    // Dump logging is diagnostic too; a broken logger cannot fail a request.
+  }
+}
+
 export interface DumpOptions {
   /** Directory dumps are written to; a function is read on every dump. */
   dir: string | (() => string)
@@ -66,8 +79,8 @@ export interface DumpOptions {
   /** Least time between two automatic sweeps. Default five minutes. */
   sweepIntervalMs?: number
   /**
-   * A dump whose newest file is younger than this is never evicted, so a
-   * sweep cannot remove a dump whose response is still being attached.
+   * A dump whose newest file is younger than this is never evicted, giving
+   * a response time to be attached before its request is swept.
    * Default one minute.
    */
   sweepMinAgeMs?: number
@@ -92,7 +105,7 @@ export interface DumpInput {
   session?: string | null
   /**
    * Diff baseline group: a dump is diffed against the previous dump of the
-   * same session and channel (for example, one per transport).
+   * same directory, session, and channel (for example, one per transport).
    */
   channel: string
   /** Finer label for the filename, e.g. prewarm or main; it does not split the baseline. */
@@ -167,9 +180,9 @@ export interface Dumper {
   /**
    * Write the response artifact of an earlier dump as
    * `<id>.response.json`, replacing any earlier one, so a stream can record
-   * its opening usage and later its final usage. Does nothing for an
-   * undefined dump. Returns the path, or undefined when the write failed
-   * (logged, never thrown).
+   * its opening usage and later its final usage. Does nothing when disabled
+   * or when there is no request dump left. Returns the path, or undefined
+   * when the write failed (logged, never thrown).
    */
   dumpResponse(
     dump: DumpResult | undefined,
@@ -284,13 +297,17 @@ export async function sweepDumpDirectory(
     let total = files.reduce((sum, file) => sum + file.size, 0)
     let removed = 0
     let freedBytes = 0
-    const remove = async (file: Entry) => {
+    const remove = async (path: string, size: number, countedBytes = size) => {
       try {
-        await unlink(file.path)
-        total -= file.size
-        freedBytes += file.size
+        await unlink(path)
+        total -= countedBytes
+        freedBytes += size
         removed += 1
-      } catch {
+      } catch (error) {
+        // A concurrent sweep already freed these bytes. Correct our snapshot
+        // without taking credit, or we may evict a newer dump unnecessarily.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+          total -= countedBytes
         // Best-effort: what cannot be removed now is tried again next sweep.
       }
     }
@@ -301,7 +318,7 @@ export async function sweepDumpDirectory(
       if (file.group !== undefined) continue
       if (protectedPaths.has(resolve(file.path))) continue
       if (now - file.mtimeMs < partialStaleMs) continue
-      await remove(file)
+      await remove(file.path, file.size)
     }
 
     const groups = new Map<string, { files: Entry[]; newest: number }>()
@@ -316,16 +333,46 @@ export async function sweepDumpDirectory(
       ([leftName, left], [rightName, right]) =>
         left.newest - right.newest || leftName.localeCompare(rightName),
     )
-    for (const [, group] of oldestFirst) {
+    for (const [id, group] of oldestFirst) {
       if (total <= maxBytes) break
       if (now - group.newest < minAgeMs) continue
-      if (group.files.some((file) => protectedPaths.has(resolve(file.path))))
+      const requestPath = join(dir, `${id}.request.json`)
+      const responsePath = join(dir, `${id}.response.json`)
+      if (
+        protectedPaths.has(resolve(responsePath)) ||
+        group.files.some((file) => protectedPaths.has(resolve(file.path)))
+      )
         continue
-      for (const file of group.files) await remove(file)
+
+      const request = group.files.find((file) => file.path === requestPath)
+      const response = group.files.find((file) => file.path === responsePath)
+      // Remove the request marker before rechecking for a response. If a
+      // response arrived after the scan, we remove it here; if it arrives
+      // later, its writer sees the missing request and removes it instead.
+      if (request) await remove(request.path, request.size)
+      for (const file of group.files) {
+        if (file !== request && file !== response)
+          await remove(file.path, file.size)
+      }
+      if (request) {
+        const countedBytes = response?.size ?? 0
+        try {
+          const current = await lstat(responsePath)
+          if (current.isFile())
+            await remove(responsePath, current.size, countedBytes)
+          else total -= countedBytes
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+            total -= countedBytes
+        }
+      } else if (response) await remove(response.path, response.size)
     }
 
     if (removed > 0) {
-      options.logger?.debug('removed old dump files', { removed, freedBytes })
+      report(options.logger, 'debug', 'removed old dump files', {
+        removed,
+        freedBytes,
+      })
     }
     return { removed, freedBytes }
   } catch (error) {
@@ -346,10 +393,12 @@ export async function sweepDumpDirectory(
 async function replaceFile(
   path: string,
   text: string,
-  stageName?: () => string,
+  beforeRename: () => Promise<void>,
+  stageName: (() => string) | undefined,
 ): Promise<void> {
   if (windowsPrivateFiles) {
     return writePrivateAtomic(path, text, {
+      beforeRename,
       stagePath: `${path}.${stageName ? stageName() : randomBytes(12).toString('hex')}.partial`,
     })
   }
@@ -364,6 +413,7 @@ async function replaceFile(
       await handle.chmod(0o600)
       await handle.close()
       handle = undefined
+      await beforeRename()
       await rename(staging, path)
       return
     } catch (error) {
@@ -596,32 +646,34 @@ export function createDumper(options: DumpOptions): Dumper {
 
   async function dump(input: DumpInput): Promise<DumpResult | undefined> {
     if (!enabled) return undefined
-    const counter = ++processDumpCounter
-    const session = input.session?.trim() || UNKNOWN_SESSION
-    const dir = resolveDir()
-    const createdAt = new Date(now()).toISOString()
-    // The pid makes names unique across processes: each process starts its
-    // counter at zero, so two processes dumping the same session in the same
-    // millisecond into a shared directory would otherwise pick the same name.
-    const id = [
-      createdAt.replace(/[:.]/g, '-'),
-      String(pid),
-      String(counter).padStart(6, '0'),
-      fileSegment(session, UNKNOWN_SESSION),
-      fileSegment(input.channel, 'channel'),
-      ...(input.phase ? [fileSegment(input.phase, 'phase')] : []),
-    ].join('-')
-    const prefix = join(dir, id)
-    const files = {
-      body: `${prefix}.body.json`,
-      metadata: `${prefix}.meta.json`,
-      request: `${prefix}.request.json`,
-    }
-    // Hashed so the metadata identifies the baseline without spelling out the
-    // full session id.
-    const baselineKey = hashText(`${input.channel}\u0000${session}`)
-
+    let session = UNKNOWN_SESSION
     try {
+      const counter = ++processDumpCounter
+      session = input.session?.trim() || UNKNOWN_SESSION
+      const dir = resolveDir()
+      const createdAt = new Date(now()).toISOString()
+      // The pid makes names unique across processes: each process starts its
+      // counter at zero, so two processes dumping the same session in the same
+      // millisecond into a shared directory would otherwise pick the same name.
+      const id = [
+        createdAt.replace(/[:.]/g, '-'),
+        String(pid),
+        String(counter).padStart(6, '0'),
+        fileSegment(session, UNKNOWN_SESSION),
+        fileSegment(input.channel, 'channel'),
+        ...(input.phase ? [fileSegment(input.phase, 'phase')] : []),
+      ].join('-')
+      const prefix = join(dir, id)
+      const files = {
+        body: `${prefix}.body.json`,
+        metadata: `${prefix}.meta.json`,
+        request: `${prefix}.request.json`,
+      }
+      // Keep the on-disk key stable, but scope memory to this folder so a
+      // directory change cannot compare against a body the reader can't find.
+      const baselineKey = hashText(`${input.channel}\u0000${session}`)
+      const memoryKey = `${resolve(dir)}\u0000${baselineKey}`
+
       if (windowsPrivateFiles) await ensurePrivateDirectory(dir)
       else {
         await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -629,7 +681,7 @@ export function createDumper(options: DumpOptions): Dumper {
         await chmod(dir, 0o700)
       }
 
-      let previous = previousBodies.get(baselineKey)
+      let previous = previousBodies.get(memoryKey)
       let baselineSource: 'memory' | 'disk' | undefined =
         previous === undefined ? undefined : 'memory'
       if (previous === undefined) {
@@ -689,6 +741,7 @@ export function createDumper(options: DumpOptions): Dumper {
         [files.metadata, `${JSON.stringify(metadata, null, 2)}\n`],
         [files.request, `${JSON.stringify(request, null, 2)}\n`],
       ]
+      if (!enabled) return undefined
       // Settle every write before judging the group, so a cleanup never
       // races a write that is still in flight.
       const settled = await Promise.allSettled(
@@ -702,8 +755,8 @@ export function createDumper(options: DumpOptions): Dumper {
         if (options.cleanupFailedDumps) await removeGroup(writes, settled)
         throw failed.reason
       }
-      remember(baselineKey, body.text)
-      log?.debug('dumped request', {
+      remember(memoryKey, body.text)
+      report(log, 'debug', 'dumped request', {
         id,
         session: shortSession(session),
         body: files.body,
@@ -711,12 +764,7 @@ export function createDumper(options: DumpOptions): Dumper {
       scheduleSweep(dir, Object.values(files))
       return { id, files, responseFile: `${prefix}.response.json` }
     } catch (error) {
-      if (
-        error instanceof PrivateFileError &&
-        (windowsPrivateFiles || error.code === 'ERR_PRIVATE_FILES_SECURITY')
-      )
-        throw error
-      log?.warn('request dump failed', {
+      report(log, 'warn', 'request dump failed', {
         session: shortSession(session),
         error: error instanceof Error ? error.message : String(error),
       })
@@ -770,39 +818,53 @@ export function createDumper(options: DumpOptions): Dumper {
 
   /** Sweep in the background, off the request path, at most once per interval. */
   function scheduleSweep(dir: string, protectedPaths: readonly string[]): void {
-    if (!(maxBytes > 0)) return
+    if (!enabled || !(maxBytes > 0)) return
     const at = now()
     if (at - lastSweepAt < sweepIntervalMs) return
     lastSweepAt = at
-    void sweepDumpDirectory(sweepOptions(dir, protectedPaths))
+    // Background maintenance is best-effort even if private-file checks fail.
+    void sweepDumpDirectory(sweepOptions(dir, protectedPaths)).catch(() => {})
   }
 
   async function dumpResponse(
     result: DumpResult | undefined,
     input: DumpResponseInput,
   ): Promise<string | undefined> {
-    if (!result) return undefined
-    const artifact = scrub({
-      status: input.status,
-      requestId: input.requestId,
-      usage: input.usage,
-      ...input.fields,
-      complete: input.complete ?? true,
-    })
+    // An old handle is not permission to keep dumping after a user opts out.
+    if (!enabled || !result) return undefined
+    const checkRequest = async () => {
+      if (!(await lstat(result.files.request)).isFile())
+        throw new Error('response dump has no request file')
+    }
     try {
+      await checkRequest()
+      const artifact = scrub({
+        status: input.status,
+        requestId: input.requestId,
+        usage: input.usage,
+        ...input.fields,
+        complete: input.complete ?? true,
+      })
+      if (!enabled) return undefined
       await replaceFile(
         result.responseFile,
         `${JSON.stringify(artifact, null, 2)}\n`,
+        async () => {
+          if (!enabled) throw new Error('dumping is disabled')
+        },
         options.stageName,
       )
+      try {
+        await checkRequest()
+      } catch (error) {
+        // The sweep may have removed the request after our first check but
+        // before publishing the response. Do not leave that response behind.
+        await unlink(result.responseFile).catch(() => {})
+        throw error
+      }
       return result.responseFile
     } catch (error) {
-      if (
-        error instanceof PrivateFileError &&
-        (windowsPrivateFiles || error.code === 'ERR_PRIVATE_FILES_SECURITY')
-      )
-        throw error
-      log?.warn('response dump failed', {
+      report(log, 'warn', 'response dump failed', {
         id: result.id,
         error: error instanceof Error ? error.message : String(error),
       })
