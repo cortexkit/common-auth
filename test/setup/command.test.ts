@@ -1,13 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeEnrollmentTokenFile } from '@cortexkit/claustrum-client'
 import { parse } from 'jsonc-parser'
@@ -20,7 +12,13 @@ import {
   type SetupHostEnrollment,
   setupEnrollment,
 } from '../../src/setup/index.js'
-import { fakeIO, plugin, terminal } from './helpers.js'
+import {
+  fakeIO,
+  fakeSetupProfile,
+  plugin,
+  setupTestRoot,
+  terminal,
+} from './helpers.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -29,7 +27,7 @@ afterEach(async () => {
   )
 })
 async function profile() {
-  const root = await mkdtemp(join(tmpdir(), 'common-auth-setup-flow-'))
+  const root = await setupTestRoot('common-auth-setup-flow-')
   roots.push(root)
   return root
 }
@@ -532,6 +530,7 @@ describe('setup flow', () => {
 
   test('local flow signs in then registers then migrates and summarizes', async () => {
     const root = await profile()
+    const state = await profile()
     const p = plugin(root)
     const order: string[] = []
     p.signInLocal = async (host) => {
@@ -552,7 +551,7 @@ describe('setup flow', () => {
     await runSetup(p, ['--yes', '--login'], {
       terminal: term,
       home: root,
-      env: { PATH: '', OPENCODE_CONFIG_DIR: root },
+      env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: state },
       fence: {
         async listRunningHosts() {
           return []
@@ -583,7 +582,7 @@ describe('setup flow', () => {
     await runSetup(p, ['--yes', '--login', '--opencode=2'], {
       terminal: terminal(),
       home: root,
-      env: { PATH: '', OPENCODE_CONFIG_DIR: root },
+      env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: root },
       fence: {
         async listRunningHosts() {
           return []
@@ -731,6 +730,7 @@ describe('setup flow', () => {
 
   test('host starting during sign-in stops registration and migration', async () => {
     const root = await profile()
+    const state = await profile()
     const p = plugin(root)
     let running = false
     p.signInLocal = async () => {
@@ -743,7 +743,7 @@ describe('setup flow', () => {
       runSetup(p, ['--yes'], {
         terminal: terminal(),
         home: root,
-        env: { PATH: '', OPENCODE_CONFIG_DIR: root },
+        env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: state },
         fence: {
           async listRunningHosts() {
             return running ? [{ pid: 99, command: 'pi' }] : []
@@ -941,10 +941,7 @@ describe('setup flow', () => {
   test('vault Connect waits for approval and persists enrollment before migration', async () => {
     const root = await profile()
     const p = plugin(root)
-    const io = fakeIO()
-    io.env = { PATH: '/bin', OPENCODE_CONFIG_DIR: join(root, 'config') }
-    io.files.set('/bin/opencode', '')
-    io.files.set('/bin/ck', '')
+    const io = fakeSetupProfile(root, ['opencode', 'ck'])
     io.files.set(p.vault.connectionFile, '{}')
     let polled = 0
     let closed = 0
@@ -1024,11 +1021,7 @@ describe('setup flow', () => {
   test('a failure after OpenCode enrolled and before Pi names the connected host', async () => {
     const root = await profile()
     const p = plugin(root)
-    const io = fakeIO()
-    io.env = { PATH: '/bin', OPENCODE_CONFIG_DIR: join(root, 'config') }
-    io.files.set('/bin/opencode', '')
-    io.files.set('/bin/pi', '')
-    io.files.set('/bin/ck', '')
+    const io = fakeSetupProfile(root, ['opencode', 'pi', 'ck'])
     io.files.set(p.vault.connectionFile, '{}')
     io.connect = async () => approvingVault()
     io.wait = async () => {}
@@ -1077,10 +1070,7 @@ describe('setup flow', () => {
     test(`a failure during the enrollment wait is settled by the token file: ${name}`, async () => {
       const root = await profile()
       const p = plugin(root)
-      const io = fakeIO()
-      io.env = { PATH: '/bin', OPENCODE_CONFIG_DIR: join(root, 'config') }
-      io.files.set('/bin/opencode', '')
-      io.files.set('/bin/ck', '')
+      const io = fakeSetupProfile(root, ['opencode', 'ck'])
       io.files.set(p.vault.connectionFile, '{}')
       const tokenPath = join(root, 'vault', 'opencode-enrollment.json')
       await mkdir(join(root, 'vault'), { recursive: true, mode: 0o700 })
@@ -1216,11 +1206,7 @@ describe('setup flow', () => {
     test(`a failure after enrollment rethrows ${name} untouched`, async () => {
       const root = await profile()
       const p = plugin(root)
-      const io = fakeIO()
-      io.env = { PATH: '/bin', OPENCODE_CONFIG_DIR: join(root, 'config') }
-      io.files.set('/bin/opencode', '')
-      io.files.set('/bin/pi', '')
-      io.files.set('/bin/ck', '')
+      const io = fakeSetupProfile(root, ['opencode', 'pi', 'ck'])
       io.files.set(p.vault.connectionFile, '{}')
       io.connect = async () => approvingVault()
       io.wait = async () => {}

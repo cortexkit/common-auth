@@ -8,13 +8,18 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findExecutableOnPath } from '@cortexkit/common-auth/setup'
 import { parse } from 'jsonc-parser'
 
-const root = mkdtempSync(join(tmpdir(), 'common-auth-npm-setup-'))
+// Use a temporary profile on a trusted volume for the real setup lock.
+const base =
+  process.platform === 'win32'
+    ? process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+    : tmpdir()
+const root = mkdtempSync(join(base, 'common-auth-npm-setup-'))
 const config = join(root, '.config', 'opencode', 'opencode.jsonc')
 const bin = fileURLToPath(new URL('./setup-bin.mjs', import.meta.url))
 const env = {
@@ -26,7 +31,7 @@ const env = {
   OPENCODE_CONFIG_CONTENT: '',
   XDG_CONFIG_HOME: '',
   XDG_DATA_HOME: '',
-  XDG_STATE_HOME: '',
+  XDG_STATE_HOME: root,
   PI_CODING_AGENT_DIR: join(root, 'absent-pi'),
 }
 let checks = 0

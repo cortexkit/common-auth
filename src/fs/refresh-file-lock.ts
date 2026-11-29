@@ -425,14 +425,32 @@ export function acquireRefreshFileLock(
   return acquireRefreshFileLockWithClock({ ...options, now: Date.now })
 }
 
+/** Acquire a lease whose storage path is separate from the target it guards. */
+export function acquireRefreshFileLockAtPath(
+  lockPath: string,
+  options: RefreshFileLockOptions,
+): Promise<RefreshFileLock | null> {
+  return acquireLease(lockPath, options, Date.now)
+}
+
 /** @internal Clock seam for lease tests; not exported by the package's fs entry point. */
-export async function acquireRefreshFileLockWithClock(
+export function acquireRefreshFileLockWithClock(
   options: RefreshFileLockOptions & { now?: () => number },
 ): Promise<RefreshFileLock | null> {
-  const lockPath = lockPathFor(options.path, options.name)
+  return acquireLease(
+    lockPathFor(options.path, options.name),
+    options,
+    options.now ?? Date.now,
+  )
+}
+
+async function acquireLease(
+  lockPath: string,
+  options: RefreshFileLockOptions,
+  now: () => number,
+): Promise<RefreshFileLock | null> {
   const legacyOwnerPath = join(lockPath, 'owner.json')
   const ownerId = randomUUID()
-  const now = options.now ?? Date.now
   let renewTimer: ReturnType<typeof setTimeout> | null = null
   let released = false
   let releaseConfirmed = false

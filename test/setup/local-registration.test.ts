@@ -1,5 +1,14 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -9,9 +18,11 @@ import {
   registerOpenCode,
   runSetup,
 } from '../../src/setup/index.js'
-import { fakeIO, plugin, terminal } from './helpers.js'
+import * as setupLock from '../../src/setup/setup-lock.js'
+import { fakeIO, plugin, setupTestRoot, terminal } from './helpers.js'
 
 const pkg = '@cortexkit/opencode-test-auth'
+const setupArgs = ['--yes', '--no-claustrum', '--host=opencode', '--opencode=2']
 const roots: string[] = []
 afterEach(async () => {
   await Promise.all(
@@ -212,43 +223,98 @@ describe('setup local registration', () => {
   test('normal and dry runs report the existing entry and warn about npm duplicates', async () => {
     const root = await mkdtemp(join(tmpdir(), 'common-auth-setup-local-'))
     roots.push(root)
+    const state = await setupTestRoot('common-auth-setup-state-')
+    roots.push(state)
     const configDir = join(root, 'opencode')
     const configFile = join(configDir, 'opencode.jsonc')
+    const local =
+      process.platform === 'win32' ? 'C:\\Build\\auth' : '/build/auth'
     for (const dryRun of [false, true]) {
       for (const duplicate of [false, true]) {
-        const io = fakeIO()
-        io.env = { ...io.env, OPENCODE_CONFIG_DIR: configDir }
-        io.files.set('/bin/opencode', '')
-        io.files.set('/build/auth/package.json', JSON.stringify({ name: pkg }))
+        const io = fakeIO(process.platform)
+        io.env = {
+          ...io.env,
+          OPENCODE_CONFIG_DIR: configDir,
+          XDG_STATE_HOME: state,
+        }
+        io.folders.add(configDir)
+        io.files.set(join(local, 'package.json'), JSON.stringify({ name: pkg }))
+        const localEntry = { package: local, options: { flag: true } }
         const text = JSON.stringify({
-          plugin: [{ package: '/build/auth', options: { flag: true } }],
+          plugin: [localEntry],
           plugins: duplicate ? [`${pkg}@0.1`] : ['keep@1'],
         })
         io.files.set(configFile, text)
         const term = terminal()
         await runSetup(
           plugin(),
-          [
-            '--yes',
-            '--no-claustrum',
-            '--host=opencode',
-            '--opencode=2',
-            ...(dryRun ? ['--dry-run'] : []),
-          ],
+          [...setupArgs, ...(dryRun ? ['--dry-run'] : [])],
           { ...io, terminal: term },
         )
         expect(io.files.get(configFile)).toBe(text)
         const output = term.lines.join('')
         expect(output).toContain(
-          'already registered from {"package":"/build/auth","options":{"flag":true}}',
+          `already registered from ${JSON.stringify(localEntry)}`,
         )
         expect(output).not.toContain('Would write')
         expect(output.includes('may load twice')).toBe(duplicate)
         if (duplicate) {
           expect(output).toContain(`${pkg}@0.1`)
-          expect(output).toContain('/build/auth')
+          expect(output).toContain(JSON.stringify(local).slice(1, -1))
         }
       }
+    }
+  })
+
+  test('setup locks in state home even when the config parent is unsafe', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'common-auth-unsafe-config-'))
+    roots.push(parent)
+    if (process.platform !== 'win32') await chmod(parent, 0o777)
+    const state = await setupTestRoot('common-auth-setup-state-')
+    roots.push(state)
+    // The profile directory is absent on disk; its config is supplied by the fake FS.
+    const config = join(parent, 'opencode')
+    const io = fakeIO(process.platform)
+    io.env = { ...io.env, OPENCODE_CONFIG_DIR: config, XDG_STATE_HOME: state }
+    io.folders.add(config)
+    io.files.set(
+      join(config, 'opencode.jsonc'),
+      JSON.stringify({ plugins: [`${pkg}@1.2.3`] }),
+    )
+    const lockDir = join(state, 'cortexkit', 'setup-locks')
+    const key = createHash('sha256').update(config).digest('hex').slice(0, 16)
+    const p = plugin()
+    p.beforeRegister = async () => {
+      expect(await readdir(lockDir)).toEqual([key])
+      expect(await readdir(parent)).toEqual([])
+    }
+
+    await runSetup(p, setupArgs, { ...io, terminal: terminal() })
+    expect(await readdir(lockDir)).toEqual([])
+  })
+
+  test('a dry run creates no setup lock file or state directory', async () => {
+    const root = await setupTestRoot('common-auth-setup-dry-')
+    roots.push(root)
+    const config = join(root, 'opencode')
+    const io = fakeIO(process.platform)
+    io.env = {
+      ...io.env,
+      OPENCODE_CONFIG_DIR: config,
+      XDG_STATE_HOME: join(root, 'state'),
+    }
+    io.folders.add(config)
+    const acquire = spyOn(setupLock, 'acquireSetupLock')
+    try {
+      const result = await runSetup(plugin(), [...setupArgs, '--dry-run'], {
+        ...io,
+        terminal: terminal(),
+      })
+      expect(result.hosts).toEqual(['opencode'])
+      expect(acquire).not.toHaveBeenCalled()
+      expect(await readdir(root)).toEqual([])
+    } finally {
+      acquire.mockRestore()
     }
   })
 })

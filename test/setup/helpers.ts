@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events'
-import { posix, win32 } from 'node:path'
+import { mkdtemp } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join, posix, win32 } from 'node:path'
 import type { MenuTerminal } from '../../src/auth-menu/terminal.js'
 import type {
   CommandRunner,
@@ -7,6 +9,15 @@ import type {
   SetupIO,
   SetupPlugin,
 } from '../../src/setup/index.js'
+
+export function setupTestRoot(prefix: string): Promise<string> {
+  // On Windows the runner's temp drive can have an untrusted volume owner.
+  const base =
+    process.platform === 'win32'
+      ? process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+      : tmpdir()
+  return mkdtemp(join(base, prefix))
+}
 
 export function plugin(root = '/fixture'): SetupPlugin {
   return {
@@ -80,6 +91,21 @@ export function fakeIO(platform = 'linux'): SetupIO & {
       },
     },
   }
+}
+
+/** Fake host reads and commands, but keep real setup locks inside this fixture. */
+export function fakeSetupProfile(root: string, executables: readonly string[]) {
+  const io = fakeIO(process.platform)
+  io.env = {
+    ...io.env,
+    OPENCODE_CONFIG_DIR: join(root, 'config'),
+    XDG_STATE_HOME: root,
+  }
+  for (const name of executables) {
+    const file = process.platform === 'win32' ? `${name}.exe` : name
+    io.files.set(join(io.env.PATH ?? '', file), '')
+  }
+  return io
 }
 
 export function terminal(

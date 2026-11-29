@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
   lstat,
-  mkdtemp,
   readdir,
   readFile,
   readlink,
@@ -9,7 +8,6 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse } from 'jsonc-parser'
 import {
@@ -18,7 +16,7 @@ import {
   runSetup,
   updatePluginConfig,
 } from '../../src/setup/index.js'
-import { fakeIO, plugin, terminal } from './helpers.js'
+import { fakeIO, plugin, setupTestRoot, terminal } from './helpers.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -28,7 +26,7 @@ afterEach(async () => {
 })
 
 async function profile() {
-  const root = await mkdtemp(join(tmpdir(), 'common-auth-setup-config-edit-'))
+  const root = await setupTestRoot('common-auth-setup-config-edit-')
   roots.push(root)
   return root
 }
@@ -193,7 +191,7 @@ describe('setup config edit preservation', () => {
     await runSetup(p, ['--yes', '--no-claustrum', '--opencode=1'], {
       home: root,
       cwd: root,
-      env: { PATH: '', OPENCODE_CONFIG_DIR: root },
+      env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: root },
       fence: fakeIO().fence,
       terminal: terminal(),
     })
@@ -221,7 +219,7 @@ describe('setup config edit preservation', () => {
       runSetup(p, ['--yes', '--no-claustrum', '--opencode=1'], {
         home: root,
         cwd: root,
-        env: { PATH: '', OPENCODE_CONFIG_DIR: root },
+        env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: root },
         fence: fakeIO().fence,
         terminal: terminal(),
       }),

@@ -206,7 +206,19 @@ chooses vault or local sign-in, runs `beforeRegister(host, mode)`, registers,
 migrates (when the plugin supplies `migrate`), and prints a next step. The process check runs again between side
 effects and before atomic config publication. Failed/malformed process inspection refuses on
 a real run; a dry run only reports active hosts or inspection failure and proceeds
-with its no-mutation plan. On Windows, each real fence uses one PowerShell
+with its no-mutation plan.
+
+For a real registration, setup holds a per-profile lease through `beforeRegister`,
+registration and migration. All plugins use the same lease at
+`<state>/cortexkit/setup-locks/<key>`, where `<key>` is the first 16 hex digits of
+the SHA-256 of the config folder's real path (or its resolved path if it doesn't
+exist yet). The state directory is `XDG_STATE_HOME` if set, otherwise
+`~/.local/state` on Linux and macOS or `%LOCALAPPDATA%` on Windows. Keeping the
+lease in user state means the config folder's parent doesn't have to be private.
+Setup waits up to five seconds for a held lease before refusing. Dry runs do not
+acquire a lease or create its directory.
+
+On Windows, each real fence uses one PowerShell
 `Get-CimInstance Win32_Process` query for host and runtime images, recognizing npm
 Pi/OpenCode entry scripts from Node/Bun command lines. A missing completion marker,
 malformed row or unreadable runtime command line fails closed. The full process

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rename, rm, symlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readFile, rename, rm, symlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import * as enrollmentClient from '@cortexkit/claustrum-client'
 import {
@@ -8,12 +7,12 @@ import {
   hostEnrollmentPaths,
 } from '../../src/claustrum/enrollment.js'
 import type { ClaustrumEnrollmentConnection } from '../../src/claustrum/index.js'
-import { acquireRefreshFileLock } from '../../src/fs/refresh-file-lock.js'
 import { runSetup } from '../../src/setup/command.js'
 import * as configWrite from '../../src/setup/config-write.js'
 import { ProcessFenceViolationError } from '../../src/setup/process-fence.js'
+import { acquireSetupLock } from '../../src/setup/setup-lock.js'
 import type { SetupIO } from '../../src/setup/types.js'
-import { plugin, terminal } from './helpers.js'
+import { plugin, setupTestRoot, terminal } from './helpers.js'
 
 const roots: string[] = []
 const restores: Array<() => void> = []
@@ -74,7 +73,7 @@ function assertGuarded(events: string[]) {
 }
 
 async function fixture(events: string[], both = false) {
-  const root = await mkdtemp(join(tmpdir(), 'common-auth-process-order-'))
+  const root = await setupTestRoot('common-auth-process-order-')
   roots.push(root)
   const bin = join(root, 'bin')
   const ck = join(bin, process.platform === 'win32' ? 'ck.exe' : 'ck')
@@ -120,6 +119,7 @@ async function fixture(events: string[], both = false) {
       PATH: bin,
       OPENCODE_CONFIG_DIR: join(root, 'opencode'),
       PI_CODING_AGENT_DIR: join(root, 'pi'),
+      XDG_STATE_HOME: root,
     },
     terminal: terminal(),
     now: () => 0,
@@ -230,13 +230,11 @@ describe('setup ordered process checks', () => {
   test('a held profile lock refuses setup after five seconds without writing host files', async () => {
     const events: string[] = []
     const { p, io } = await fixture(events)
-    const held = await acquireRefreshFileLock({
-      path: io.env.OPENCODE_CONFIG_DIR,
-      name: 'setup',
-      ttlMs: 30_000,
-      renew: true,
-    })
-    if (!held) throw new Error('Could not lock the test profile.')
+    const held = await acquireSetupLock(
+      io.env.OPENCODE_CONFIG_DIR,
+      io.env.XDG_STATE_HOME,
+      io,
+    )
 
     let now = 0
     recordWrites(events)

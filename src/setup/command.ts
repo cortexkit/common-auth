@@ -203,7 +203,7 @@ export async function runSetup(
     )
     return { hosts, dryRun: options.dryRun, mode: 'local', detection }
   }
-  const { env, platform } = setupPaths(io)
+  const { env, platform, state } = setupPaths(io)
   const fence =
     io.fence ??
     createProcessFence(io.runner ?? defaultCommandRunner, {
@@ -311,6 +311,7 @@ export async function runSetup(
         `Warning: ${plugin.displayName} may load twice in ${write.path}: ${entries.join(', ')}. Entries were left unchanged.`,
       )
   }
+  // Taking a profile lease writes a record, so only real registration locks.
   if (options.dryRun) {
     printLine(
       terminal,
@@ -388,7 +389,7 @@ export async function runSetup(
         if (options.enrollOnly) continue
         // A browser or vault approval can take minutes. Only lock the host
         // profile for registration and migration, after sign-in has finished.
-        const lock = await acquireSetupLock(detection[host].directory, {
+        const lock = await acquireSetupLock(detection[host].directory, state, {
           now: io.now,
           // An editor could start while setup is waiting for the other writer.
           wait: (ms) => guard.step(() => (io.wait ?? delay)(ms)),

@@ -57,7 +57,14 @@ export function isChangingLockRecord(
   target: string,
   name: string,
 ): error is PrivateFileError {
-  const path = resolve(lockPathFor(target, name))
+  return isChangingLockRecordAtPath(error, lockPathFor(target, name))
+}
+
+export function isChangingLockRecordAtPath(
+  error: unknown,
+  lockPath: string,
+): error is PrivateFileError {
+  const path = resolve(lockPath)
   const paths = [path, join(path, 'owner.json')]
   return (
     ((isWindowsSharingViolation(error) ||

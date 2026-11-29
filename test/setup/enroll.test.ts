@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   ClaustrumCredentialError,
@@ -17,7 +16,13 @@ import {
   type SetupIO,
   setupEnrollment,
 } from '../../src/setup/index.js'
-import { fakeIO, plugin, terminal } from './helpers.js'
+import {
+  fakeIO,
+  fakeSetupProfile,
+  plugin,
+  setupTestRoot,
+  terminal,
+} from './helpers.js'
 
 const roots: string[] = []
 // The overall enrollment wait: five minutes, the length of the 300 one-second
@@ -29,7 +34,7 @@ afterEach(async () => {
   )
 })
 async function profile() {
-  const root = await mkdtemp(join(tmpdir(), 'common-auth-setup-enroll-'))
+  const root = await setupTestRoot('common-auth-setup-enroll-')
   roots.push(root)
   return root
 }
@@ -162,10 +167,7 @@ describe('setup enrollment wait', () => {
       setup.vault.hosts.opencode.requestedGrants = requestedGrants
       setup.vault.hosts.opencode.grantFallback = grantFallback
       setup.vault.hosts.opencode.displayName = 'Plugin for OpenCode'
-      const io = fakeIO(root)
-      io.env = { PATH: '/bin', OPENCODE_CONFIG_DIR: join(root, 'config') }
-      io.files.set('/bin/opencode', '')
-      io.files.set('/bin/ck', '')
+      const io = fakeSetupProfile(root, ['opencode', 'ck'])
       io.files.set(setup.vault.connectionFile, '{}')
       const term = terminal()
       let listings = 0

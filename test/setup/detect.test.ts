@@ -133,6 +133,21 @@ describe('setup detection', () => {
     expect(setupPaths(unix).opencode).toBe('/xdg/opencode')
   })
 
+  test('setup state uses XDG_STATE_HOME before the platform default', () => {
+    for (const platform of ['linux', 'darwin']) {
+      const io = fakeIO(platform)
+      expect(setupPaths(io).state).toBe('/home/test/.local/state')
+      io.env = { XDG_STATE_HOME: '/xdg/state' }
+      expect(setupPaths(io).state).toBe('/xdg/state')
+    }
+    const windows = fakeIO('win32')
+    expect(setupPaths(windows).state).toBe('C:\\Users\\test\\AppData\\Local')
+    windows.env = { LOCALAPPDATA: 'C:\\local' }
+    expect(setupPaths(windows).state).toBe('C:\\local')
+    windows.env.XDG_STATE_HOME = 'C:\\xdg\\state'
+    expect(setupPaths(windows).state).toBe('C:\\xdg\\state')
+  })
+
   test('Pi CLI is installed even if its version probe fails', async () => {
     const io = fakeIO()
     io.files.set('/bin/pi', '')

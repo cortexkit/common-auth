@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parse } from 'jsonc-parser'
 import { parseSetupFlags, SETUP_FLAGS } from '../../src/setup/flags.js'
@@ -9,7 +8,7 @@ import {
   type SetupPlugin,
   setupUsage,
 } from '../../src/setup/index.js'
-import { fakeIO, plugin, terminal } from './helpers.js'
+import { fakeIO, plugin, setupTestRoot, terminal } from './helpers.js'
 
 const UNAVAILABLE_HOST =
   'Requested setup host is unknown or unavailable. Use --host=opencode or --host=pi with a detected host.'
@@ -21,7 +20,7 @@ afterEach(async () => {
   )
 })
 async function profile() {
-  const root = await mkdtemp(join(tmpdir(), 'common-auth-setup-flags-'))
+  const root = await setupTestRoot('common-auth-setup-flags-')
   roots.push(root)
   return root
 }
@@ -74,7 +73,7 @@ describe('optional migrate', () => {
     const result = await runSetup(p, ['--yes', '--login'], {
       terminal: term,
       home: root,
-      env: { PATH: '', OPENCODE_CONFIG_DIR: root },
+      env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: root },
       fence: {
         async listRunningHosts() {
           return []

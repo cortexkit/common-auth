@@ -13,6 +13,8 @@ export function setupPaths(io: SetupIO = {}) {
   const absolute = (value: string) => path.resolve(cwd, value)
   const config = env.OPENCODE_CONFIG_DIR?.trim()
   const xdg = env.XDG_CONFIG_HOME?.trim()
+  const state = env.XDG_STATE_HOME?.trim()
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
   let agent = env.PI_CODING_AGENT_DIR?.trim() || path.join(home, '.pi', 'agent')
   if (agent === '~') agent = home
   else if (/^~[/\\]/.test(agent)) agent = path.join(home, agent.slice(2))
@@ -23,6 +25,12 @@ export function setupPaths(io: SetupIO = {}) {
     path,
     home,
     cwd,
+    localAppData,
+    state: state
+      ? absolute(state)
+      : platform === 'win32'
+        ? absolute(localAppData)
+        : path.join(home, '.local', 'state'),
     opencode: config
       ? absolute(config)
       : xdg
