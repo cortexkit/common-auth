@@ -19,6 +19,10 @@ import {
   resetSettingsReportedForTest,
 } from '../../src/settings/handle.js'
 import type { ReportEntry } from '../../src/settings/snapshot.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 
 // Windows reads settings files every time.
 const cachedReads = process.platform !== 'win32'
@@ -59,6 +63,7 @@ beforeEach(async () => {
   legacyFile = join(project, 'legacy.json')
 })
 afterEach(async () => {
+  resetFileReadCacheClock()
   setSettingsFsForTest()
   resetSettingsReportedForTest()
   await rm(home, { recursive: true, force: true })
@@ -105,6 +110,7 @@ describe('settings levels', () => {
   )
 
   test('an isolated host uses its own project entry before its own user entry', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "isolated_wait": { "pi": 3 } }')
     await put(projectFile, '{ "isolated_wait": { "pi": 4 } }')
     const handle = openSettings(definition, {
@@ -117,6 +123,7 @@ describe('settings levels', () => {
     expect(await handle.get('isolated_wait', { ...pi, project })).toBe(4)
 
     await put(projectFile, '{ "isolated_wait": { "default": 5 } }')
+    advance()
     expect(await handle.get('isolated_wait', { ...pi, project })).toBe(3)
     expect(await handle.get('isolated_wait', { ...host, project })).toBe(5)
     expect(handle.report()).toEqual([])
@@ -162,6 +169,7 @@ describe('settings levels', () => {
   })
 
   test('project values apply only to allowed settings and an explicit project', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "wait": 2, "private_value": 21 }')
     await put(projectFile, '{ "wait": 3, "private_value": 99 }')
     const paths: string[] = []
@@ -191,11 +199,13 @@ describe('settings levels', () => {
     expect(log.warn).toHaveBeenCalledTimes(1)
     expect(legacyProject).not.toHaveBeenCalled()
     await unlink(file)
+    advance()
     expect(await handle.get('private_value', { ...host, project })).toBe(20)
     expect(await handle.get('wait', host)).toBe(10)
   })
 
   test('the legacy reader supplies the cached project level only while the new file is absent', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "wait": 2 }')
     await put(legacyFile, '{ "old_wait": 7 }')
     const reader = mock((text: string) => ({
@@ -234,6 +244,7 @@ describe('settings levels', () => {
       }) as typeof stat,
       readFile: mock(readFile) as typeof readFile,
     })
+    advance()
     await handle.read({ project })
     expect(calls.toSorted()).toEqual(
       cachedReads ? [file, projectFile, legacyFile].toSorted() : [],
@@ -241,9 +252,11 @@ describe('settings levels', () => {
     expect(SettingsFs.readFile).toHaveBeenCalledTimes(cachedReads ? 0 : 3)
     expect(reader).toHaveBeenCalledTimes(cachedReads ? 1 : 3)
     await put(legacyFile, '{ "old_wait": 8 }')
+    advance()
     expect(await handle.get('wait', { ...host, project })).toBe(8)
     expect(reader).toHaveBeenCalledTimes(cachedReads ? 2 : 4)
     await put(projectFile, '{}')
+    advance()
     legacyProject.mockClear()
     await handle.read({ project })
     expect(handle.report()).toEqual([])
@@ -255,6 +268,7 @@ describe('settings levels', () => {
   test.each(['unparseable', 'unreadable'] as const)(
     'an existing %s project file replaces legacy reports without consulting legacy',
     async (reason) => {
+      const advance = useFileReadCacheClock()
       await put(file, '{ "wait": 2 }')
       await put(legacyFile, '{ "wait": 7, "unknown": true }')
       const reader = mock(JSON.parse)
@@ -280,6 +294,7 @@ describe('settings levels', () => {
         })
       }
       legacyProject.mockClear()
+      advance()
       await handle.read({ project })
       expect(handle.report()).toEqual([
         entry('project', projectFile, [], reason),
@@ -291,6 +306,7 @@ describe('settings levels', () => {
   )
 
   test('a throwing legacy reader is cached and reported unreadable, then recovers after a file change', async () => {
+    const advance = useFileReadCacheClock()
     await put(legacyFile, 'bad old format')
     const reader = mock((text: string) => JSON.parse(text))
     const log = logger()
@@ -308,6 +324,7 @@ describe('settings levels', () => {
     ])
     expect(log.warn).toHaveBeenCalledTimes(1)
     await put(legacyFile, '{ "wait": 6 }')
+    advance()
     expect(await handle.get('wait', { ...host, project })).toBe(6)
     expect(handle.report()).toEqual([])
   })
@@ -393,6 +410,7 @@ describe('settings levels', () => {
   )
 
   test('warning identities include file path, key path and reason, but not file kind', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "first": 1, "second": 2 }')
     await put(projectFile, '{ "first": 1 }')
     const log = logger()
@@ -404,6 +422,7 @@ describe('settings levels', () => {
     await handle.read({ project })
     expect(log.warn).toHaveBeenCalledTimes(3)
     await put(file, '{ "schema_version": 2, "first": 1 }')
+    advance()
     await handle.read()
     expect(log.warn).toHaveBeenCalledTimes(4)
     const other = openSettings(definition, {
@@ -453,6 +472,7 @@ describe('settings levels', () => {
   })
 
   test('legacy failures retain the last good snapshot, but deletion discards it', async () => {
+    const advance = useFileReadCacheClock()
     const reader = mock(JSON.parse)
     const handle = openSettings(definition, {
       file,
@@ -464,17 +484,21 @@ describe('settings levels', () => {
     expect(reader).not.toHaveBeenCalled()
     expect(handle.report()).toEqual([])
     await put(legacyFile, '{ "wait": 7, "unknown": true }')
+    advance()
     expect(await handle.get('wait', { ...host, project })).toBe(7)
     await put(legacyFile, 'garbage')
+    advance()
     expect(await handle.get('wait', { ...host, project })).toBe(7)
     expect(handle.report()).toEqual([
       entry('legacy-project', legacyFile, [], 'unreadable'),
       entry('legacy-project', legacyFile, ['unknown'], 'unknown-key'),
     ])
     await unlink(legacyFile)
+    advance()
     expect(await handle.get('wait', { ...host, project })).toBe(10)
     expect(handle.report()).toEqual([])
     await put(legacyFile, '[]')
+    advance()
     expect(await handle.get('wait', { ...host, project })).toBe(10)
     expect(handle.report()).toEqual([
       entry('legacy-project', legacyFile, [], 'unparseable'),
@@ -482,6 +506,7 @@ describe('settings levels', () => {
   })
 
   test('a stale legacy read cannot replace a newer project selection or its reports', async () => {
+    const advance = useFileReadCacheClock()
     await put(legacyFile, '{ "wait": 7, "unknown": true }')
     const captured = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -507,6 +532,7 @@ describe('settings levels', () => {
     await captured.promise
     try {
       await put(projectFile, '{ "wait": 3 }')
+      advance()
       expect(await handle.get('wait', { ...host, project })).toBe(3)
     } finally {
       release.resolve()

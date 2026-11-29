@@ -22,6 +22,10 @@ import {
   mergeQuotaObservation,
   type QuotaObservation,
 } from '../../src/quota/index.ts'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { manualQuotaTimer } from '../quota/commit-timer.js'
 import { cleanupDirs, family, tempDir, writeToken } from './helpers.ts'
@@ -31,6 +35,7 @@ const { afterEach, test } = lifetimeHooks()
 const consumers: Array<{ close(): void }> = []
 const daemons: MockDaemon[] = []
 afterEach(async () => {
+  resetFileReadCacheClock()
   for (const consumer of consumers.splice(0)) consumer.close()
   await Promise.all(daemons.splice(0).map((daemon) => daemon.stop()))
   await cleanupDirs()
@@ -543,6 +548,7 @@ test('route lookup misses an unbound roster account without authorizing', async 
 })
 
 test('background route lookups avoid full roster clones and observe a file replacement', async () => {
+  const advance = useFileReadCacheClock()
   const { consumer, dir, routeId } = await scenario()
   await consumer.refreshInsulaQuota()
   const path = join(dir, 'first-roster.json')
@@ -576,6 +582,7 @@ test('background route lookups avoid full roster clones and observe a file repla
       ...roster,
       rows: roster.rows.filter((row) => row.routeId !== routeId),
     })
+    advance()
     expect(await consumer.lookupInsulaQuotaForRoute(routeId)).toEqual({
       miss: 'unreachable',
     })

@@ -15,6 +15,10 @@ import {
   type LimitsRegistry,
 } from '../../src/limits/index.js'
 import { createVaultLimitsAdapter } from '../../src/limits/vault.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { deferred, oauth, type Scenario, scenario } from '../store/helpers.js'
 import {
@@ -28,6 +32,7 @@ const { test, afterEach } = hooks
 const owners: LimitsRegistry[] = []
 const scenarios: Scenario[] = []
 afterEach(async () => {
+  resetFileReadCacheClock()
   await Promise.all(owners.splice(0).map((owner) => owner.dispose()))
   for (const s of scenarios.splice(0)) s.cleanup()
 })
@@ -178,6 +183,7 @@ for (const change of [
   'bind',
 ] as const) {
   test(`vault: queued pre-login mark ${['remove-readd', 'known-identity'].includes(change) ? 'rejects' : 'accepts'} child ${change} without an intervening reload`, async () => {
+    const advance = useFileReadCacheClock()
     const f = await fixture('vault', change === 'bind')
     const command = f.mark()
     f.owner.enqueue(command)
@@ -213,6 +219,7 @@ for (const change of [
     expect(f.reads()).toBe(1)
     expect(f.writes()).toBe(0)
     expect(f.owner.pendingCommands).toBe(1)
+    advance()
     const row = (await readVaultRoster(f.path))!.rows[0]!
     expect(row.routeId).toBe(command.binding.account.accountId)
     expect(row.addedAt).toBe(change === 'remove-readd' ? 30 : 10)

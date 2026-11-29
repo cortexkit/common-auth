@@ -11,11 +11,16 @@ import {
 } from '../../src/claustrum/roster.js'
 import { writeJsonAtomic } from '../../src/fs/atomic-write.js'
 import * as privateFiles from '../../src/fs/private-files.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { cleanupDirs, tempDir } from './helpers.js'
 
 const { afterEach, test } = lifetimeHooks()
 afterEach(cleanupDirs)
+afterEach(resetFileReadCacheClock)
 
 const roster: VaultRosterFile = {
   version: 1,
@@ -82,22 +87,28 @@ test('roster row reads isolate nested data from caller mutations', async () => {
 })
 
 test('roster reads observe rewrites, deletion, absence and recreation', async () => {
+  const advance = useFileReadCacheClock()
   const path = await fixture()
   expect(await readVaultRoster(path)).toEqual(roster)
   await writeJsonAtomic(path, { ...roster, view: 'replacement' })
+  advance()
   expect((await readVaultRoster(path))?.view).toBe('replacement')
   await fs.writeFile(path, JSON.stringify({ ...roster, view: 'in-place' }))
+  advance()
   expect((await readVaultRoster(path))?.view).toBe('in-place')
   await fs.unlink(path)
+  advance()
   expect(await readVaultRoster(path)).toBeUndefined()
   expect(await readVaultRoster(path)).toBeUndefined()
   await writeJsonAtomic(path, roster)
+  advance()
   expect(await readVaultRoster(path)).toEqual(roster)
 })
 
 test.skipIf(process.platform === 'win32')(
   'roster reads detect same-size rewrites with restored mtime through ctime',
   async () => {
+    const advance = useFileReadCacheClock()
     const path = await fixture()
     await fs.writeFile(path, JSON.stringify(roster))
     await fs.utimes(path, 123, 123)
@@ -113,11 +124,13 @@ test.skipIf(process.platform === 'win32')(
       before.mtimeMs,
     ])
     expect(after.ctimeMs).not.toBe(before.ctimeMs)
+    advance()
     expect((await readVaultRoster(path))?.view).toBe('two')
   },
 )
 
-test('a peer roster mutation changes the inode and is seen on the next read', async () => {
+test('a peer roster mutation changes the inode and is seen after the recheck interval', async () => {
+  const advance = useFileReadCacheClock()
   const path = await fixture()
   expect(await readVaultRoster(path)).toEqual(roster)
   const before = await fs.stat(path)
@@ -138,6 +151,7 @@ test('a peer roster mutation changes the inode and is seen on the next read', as
   expect(exit, stderr).toBe(0)
   const after = await fs.stat(path)
   expect(after.ino).not.toBe(before.ino)
+  advance()
   expect((await readVaultRoster(path))?.view).toBe('peer')
 })
 
@@ -162,6 +176,27 @@ test.skipIf(process.platform === 'win32')(
 )
 
 test.skipIf(process.platform === 'win32')(
+  'a roster write invalidates the window immediately without using a stale locked snapshot',
+  async () => {
+    const advance = useFileReadCacheClock()
+    const path = await fixture()
+    expect(await readVaultRoster(path)).toEqual(roster)
+    const external = { ...roster, view: 'external' }
+    await writeJsonAtomic(path, external)
+    advance(1)
+    expect(await readVaultRoster(path)).toEqual(roster)
+    await mutateVaultRoster(path, (current) => {
+      expect(current).toEqual(external)
+      return { next: { ...external, complete: false }, result: undefined }
+    })
+    expect(await readVaultRoster(path)).toEqual({
+      ...external,
+      complete: false,
+    })
+  },
+)
+
+test.skipIf(process.platform === 'win32')(
   'roster reads accept mode 0644 on both cache misses and hits',
   async () => {
     const path = await fixture()
@@ -176,6 +211,7 @@ test.skipIf(process.platform === 'win32')(
 test.skipIf(process.platform === 'win32')(
   'roster reads follow symlinks on misses and hits and observe new targets',
   async () => {
+    const advance = useFileReadCacheClock()
     const target = await fixture()
     const path = `${target}.link`
     await fs.symlink(target, path)
@@ -185,11 +221,13 @@ test.skipIf(process.platform === 'win32')(
         expect(await readVaultRoster(path)).toEqual(roster)
       expect(reads.mock.calls.filter(([file]) => file === path)).toHaveLength(1)
       await writeJsonAtomic(target, { ...roster, view: 'target-replaced' })
+      advance()
       expect((await readVaultRoster(path))?.view).toBe('target-replaced')
       const other = `${target}.other`
       await writeJsonAtomic(other, { ...roster, view: 'repointed' })
       await fs.unlink(path)
       await fs.symlink(other, path)
+      advance()
       expect((await readVaultRoster(path))?.view).toBe('repointed')
       expect(reads.mock.calls.filter(([file]) => file === path)).toHaveLength(3)
     } finally {
@@ -201,8 +239,10 @@ test.skipIf(process.platform === 'win32')(
 test.skipIf(process.platform === 'win32')(
   'roster stat errors fall through to full reads and evict the previous value',
   async () => {
+    const advance = useFileReadCacheClock()
     const path = await fixture()
     await readVaultRoster(path)
+    advance()
     const probes = spyOn(fs, 'stat').mockRejectedValue(
       Object.assign(new Error('probe refused'), { code: 'EACCES' }),
     )
@@ -226,9 +266,11 @@ test.skipIf(process.platform === 'win32')(
 )
 
 test('roster replacement errors cannot return a previous cached success', async () => {
+  const advance = useFileReadCacheClock()
   const path = await fixture()
   await readVaultRoster(path)
   await fs.writeFile(path, '{broken')
+  advance()
   await expect(readVaultRoster(path)).rejects.toThrow(
     'roster file is not valid',
   )
@@ -236,6 +278,7 @@ test('roster replacement errors cannot return a previous cached success', async 
   expect(await readVaultRoster(path)).toEqual(roster)
   await fs.unlink(path)
   await fs.mkdir(path)
+  advance()
   await expect(readVaultRoster(path)).rejects.toThrow()
 })
 

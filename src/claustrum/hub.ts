@@ -46,6 +46,7 @@ import {
   decodedVaultRoster,
   forgetPendingVaultDiscovery,
   isVaultRosterLockRefusal,
+  readFreshVaultRoster,
   readVaultRoster,
   refreshVaultRoster,
   type VaultRosterFile,
@@ -1016,7 +1017,7 @@ export class ClaustrumDiscoveryHub {
           async (entry) =>
             [
               entry,
-              await readVaultRoster(entry.path).then(
+              await readFreshVaultRoster(entry.path).then(
                 (file) => (file ? { file } : {}),
                 (error: unknown) =>
                   error instanceof Error ? error : new Error(String(error)),

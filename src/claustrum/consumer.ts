@@ -842,9 +842,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   }
 
   /**
-   * Authorize one physical send on a vault route. The roster file is re-read
-   * first, so a decline committed by another process applies before the next
-   * poll, and a route whose credential or account changed is refused.
+   * Authorize one physical send on a vault route. Check the roster before
+   * dispatch, so a decline or changed binding can be seen before the next poll.
+   * A roster change from another process can take up to one second to appear.
    */
   async authorize(
     routeId: string,

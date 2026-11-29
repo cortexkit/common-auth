@@ -1,5 +1,5 @@
 import { join, resolve } from 'node:path'
-import { FileReadCache } from '../fs/file-read-cache.js'
+import { createSettingsReadCache } from '../fs/settings-read-cache.js'
 import type { ChannelLogger } from '../logger/engine.js'
 import { watchSettings } from '../tui-prefs/watcher.js'
 import type { SettingDeclaration, SettingsDefinition } from './define.js'
@@ -84,7 +84,7 @@ export function openSettings<
   options = { createMissing: false, lockTimeoutMs: 2_000, ...options }
   const userPath = resolve(options.file)
   const createCache = () =>
-    new FileReadCache<ReadOutcome>({
+    createSettingsReadCache<ReadOutcome>({
       followSymlinks: true,
       // Read SettingsFs at call time so setSettingsFsForTest reaches open handles.
       stat: (path: string) => SettingsFs.stat(path),

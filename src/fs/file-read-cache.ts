@@ -6,6 +6,16 @@ type FileIdentity = Stats | 'absent'
 
 type Probe = (path: string) => Promise<Stats>
 
+// Plugins see another process's roster or settings changes within one second.
+export const LOCAL_FILE_RECHECK_MS = 1000
+
+let testNow: (() => number) | undefined
+
+/** Internal test hook for caches created by the package, not a package export. */
+export function setFileReadCacheNowForTest(now?: () => number): void {
+  testNow = now
+}
+
 async function identity(
   path: string,
   probe: Probe,
@@ -36,14 +46,18 @@ function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
 /** Process-local reads, capped at 64 path sets with one value per resolved set. */
 export class FileReadCache<T> {
   readonly #probe: Probe
+  readonly #recheckMs?: number
+  readonly #now: () => number
   readonly #shouldCache?: (
     value: T,
     identities: readonly FileIdentity[],
   ) => boolean
   readonly #entries = new Map<
     string,
-    { identities: FileIdentity[]; value: T }
+    { identities: FileIdentity[]; value: T; recheckAt?: number }
   >()
+  readonly #pending = new Map<string, symbol>()
+  #generation = 0
 
   constructor(
     options: {
@@ -51,14 +65,25 @@ export class FileReadCache<T> {
       stat?: Probe
       lstat?: Probe
       shouldCache?: (value: T, identities: readonly FileIdentity[]) => boolean
+      recheckMs?: number
+      now?: () => number
     } = {},
   ) {
     this.#shouldCache = options.shouldCache
+    this.#recheckMs = options.recheckMs
+    this.#now = options.now ?? (() => testNow?.() ?? performance.now())
     // Look the probe up on every call, not once here: tests replace the
     // node:fs/promises functions (and SettingsFs methods) after caches exist.
     this.#probe = options.followSymlinks
       ? (path) => (options.stat ?? stat)(path)
       : (path) => (options.lstat ?? lstat)(path)
+  }
+
+  clear(): void {
+    this.#entries.clear()
+    this.#pending.clear()
+    // An uncached read that started before a write must not refill the cache.
+    this.#generation++
   }
 
   async read(
@@ -68,34 +93,68 @@ export class FileReadCache<T> {
   ): Promise<T> {
     const resolvedPaths = paths.map((path) => resolve(path))
     const key = JSON.stringify(resolvedPaths)
-    const probed = await Promise.all(
-      resolvedPaths.map((path) => identity(path, this.#probe)),
-    )
-    const identities = probed.every((entry) => entry !== undefined)
-      ? probed
-      : undefined
-    const cached = this.#entries.get(key)
+    const now = this.#recheckMs === undefined ? undefined : this.#now()
+    const trusted = this.#entries.get(key)
+    // Hit validators can depend on current file permissions, not just identity.
     if (
-      identities &&
-      cached &&
-      identities.every((entry, index) => {
-        const previous = cached.identities[index]
-        return previous !== undefined && sameIdentity(entry, previous)
-      })
+      !validateHit &&
+      now !== undefined &&
+      trusted?.recheckAt !== undefined &&
+      now < trusted.recheckAt
     ) {
-      validateHit?.(identities)
-      return cached.value
+      return trusted.value
     }
-    // A failed probe or read must not leave a previous successful value reusable.
-    this.#entries.delete(key)
-    const value = await read(resolvedPaths)
-    if (identities && (this.#shouldCache?.(value, identities) ?? true)) {
-      if (this.#entries.size >= 64) {
-        const oldest = this.#entries.keys().next().value
-        if (oldest !== undefined) this.#entries.delete(oldest)
+    const generation = this.#generation
+    // Measure from the start of the probe so I/O time cannot extend staleness.
+    const recheckAt =
+      now !== undefined && this.#recheckMs !== undefined
+        ? now + this.#recheckMs
+        : undefined
+    // A slow read must not give an older observation a new window after a
+    // newer read has already noticed a change to the same file.
+    const attempt = recheckAt === undefined ? undefined : Symbol()
+    if (attempt) this.#pending.set(key, attempt)
+    const current = () =>
+      generation === this.#generation &&
+      (attempt === undefined || this.#pending.get(key) === attempt)
+    try {
+      const probed = await Promise.all(
+        resolvedPaths.map((path) => identity(path, this.#probe)),
+      )
+      const identities = probed.every((entry) => entry !== undefined)
+        ? probed
+        : undefined
+      const cached = this.#entries.get(key)
+      if (
+        identities &&
+        cached &&
+        identities.every((entry, index) => {
+          const previous = cached.identities[index]
+          return previous !== undefined && sameIdentity(entry, previous)
+        })
+      ) {
+        if (current()) cached.recheckAt = undefined
+        validateHit?.(identities)
+        if (current()) cached.recheckAt = recheckAt
+        return cached.value
       }
-      this.#entries.set(key, { identities, value })
+      // A failed probe or read must not leave a previous successful value reusable.
+      if (current()) this.#entries.delete(key)
+      const value = await read(resolvedPaths)
+      if (
+        identities &&
+        (this.#shouldCache?.(value, identities) ?? true) &&
+        current()
+      ) {
+        if (this.#entries.size >= 64) {
+          const oldest = this.#entries.keys().next().value
+          if (oldest !== undefined) this.#entries.delete(oldest)
+        }
+        this.#entries.set(key, { identities, value, recheckAt })
+      }
+      return value
+    } finally {
+      if (attempt && current()) this.#pending.delete(key)
     }
-    return value
   }
 }

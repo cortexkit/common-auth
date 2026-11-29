@@ -5,6 +5,7 @@ import {
   ensurePrivateDirectory,
   PrivateFileError,
 } from '../fs/private-files.js'
+import { invalidateSettingsReads } from '../fs/settings-read-cache.js'
 import {
   LockContentionError,
   LockOwnershipError,
@@ -348,6 +349,7 @@ async function publish(
       result.outcome = 'aborted-target-appeared'
       return result
     }
+    invalidateSettingsReads()
     result.outcome = 'moved'
     try {
       await SettingsFs.unlink(temp)

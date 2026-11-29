@@ -14,10 +14,15 @@ import type {
   LimitsPersistenceSnapshot,
 } from '../../src/limits/index.js'
 import { createVaultLimitsAdapter } from '../../src/limits/vault.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { runChild } from '../store/helpers.js'
 
 const directories: string[] = []
 afterEach(async () => {
+  resetFileReadCacheClock()
   await Promise.all(
     directories
       .splice(0)
@@ -84,6 +89,7 @@ for (const change of [
   'bind',
 ] as const) {
   test(`validates vault binding after another process commits ${change}, without a reload`, async () => {
+    const advance = useFileReadCacheClock()
     const { path, adapter, list, roster } = await fixture(change === 'bind')
     const observed = await adapter.read()
     const command = mark(observed)
@@ -129,6 +135,7 @@ for (const change of [
       ...(change === 'known-identity' && { knownIdentity: 'account-other' }),
     })
     expect(await child.exited, child.output()).toBe(0)
+    advance()
     const changed = await readVaultRoster(path)
     if (change === 'remove-readd') {
       expect(changed?.rows[0]?.routeId).toBe(roster.rows[0]!.routeId)

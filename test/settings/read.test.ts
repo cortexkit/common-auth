@@ -25,6 +25,10 @@ import { defineSettings } from '../../src/settings/define.js'
 import { integer, oneOf } from '../../src/settings/descriptors.js'
 import { setSettingsFsForTest } from '../../src/settings/fs.js'
 import { openSettings } from '../../src/settings/handle.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 
 // Windows reads settings files every time.
 const cachedReads = process.platform !== 'win32'
@@ -50,6 +54,7 @@ beforeEach(async () => {
   file = join(home, 'user.jsonc')
 })
 afterEach(async () => {
+  resetFileReadCacheClock()
   setSettingsFsForTest()
   await rm(home, { recursive: true, force: true })
 })
@@ -96,6 +101,32 @@ function projectFile(project: string): string {
 }
 
 describe('settings reads', () => {
+  test.skipIf(!cachedReads)(
+    'a settings update plans against fresh bytes and invalidates other handles immediately',
+    async () => {
+      const advance = useFileReadCacheClock()
+      await put(file, '{ "x": 2 }')
+      const options = { file, log, separateInstall: false }
+      const reader = openSettings(definition, options)
+      const writer = openSettings(definition, options)
+      expect(await reader.get('x', getOptions)).toBe(2)
+      await put(file, '{ "x": 3, "routing_mode": "b" }')
+      advance(1)
+      expect(await reader.get('x', getOptions)).toBe(2)
+      expect(
+        await writer.update((current) => {
+          expect(current).toEqual({
+            status: 'ready',
+            document: { x: 3, routing_mode: 'b' },
+          })
+          return [{ setting: 'x', value: 4 }]
+        }, getOptions),
+      ).toEqual({ outcome: 'updated' })
+      expect(await reader.get('x', getOptions)).toBe(4)
+      expect(await reader.get('routing_mode', getOptions)).toBe('b')
+    },
+  )
+
   test('retries an unchanged settings file after a transient EMFILE', async () => {
     const saved = '{ "x": 2 }'
     await put(file, saved)
@@ -123,6 +154,7 @@ describe('settings reads', () => {
   })
 
   test('an unchanged user file costs one seam stat and no read or lstat', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "x": 2 }')
     const fs = countedFs()
     const handle = openSettings(definition, {
@@ -137,6 +169,7 @@ describe('settings reads', () => {
       read: [file],
     })
     fs.reset()
+    advance()
     await handle.read()
     expect(fs.calls).toEqual({
       stat: cachedReads ? [file] : [],
@@ -147,6 +180,7 @@ describe('settings reads', () => {
   })
 
   test('an unchanged symlinked user file costs one seam stat and no read', async () => {
+    const advance = useFileReadCacheClock()
     const target = join(home, 'target.jsonc')
     await put(target, '{ "x": 2 }')
     await symlink(target, file)
@@ -158,6 +192,7 @@ describe('settings reads', () => {
     })
     expect(await handle.get('x', getOptions)).toBe(2)
     fs.reset()
+    advance()
     expect(await handle.get('x', getOptions)).toBe(2)
     expect(fs.calls).toEqual({
       stat: cachedReads ? [file] : [],
@@ -165,11 +200,13 @@ describe('settings reads', () => {
       read: cachedReads ? [] : [file],
     })
     await put(target, '{ "x": 3 }')
+    advance()
     expect(await handle.get('x', getOptions)).toBe(3)
     expect(handle.report()).toEqual([])
   })
 
   test('an unchanged unparseable file is cached as an outcome', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, 'garbage')
     const fs = countedFs()
     const handle = openSettings(definition, {
@@ -179,6 +216,7 @@ describe('settings reads', () => {
     })
     await handle.read()
     fs.reset()
+    advance()
     expect(await handle.get('x', getOptions)).toBe(1)
     expect(fs.calls).toEqual({
       stat: cachedReads ? [file] : [],
@@ -195,6 +233,7 @@ describe('settings reads', () => {
   })
 
   test('an unchanged project file costs one seam stat and no read', async () => {
+    const advance = useFileReadCacheClock()
     const project = join(home, 'project')
     const path = projectFile(project)
     await put(file, '{ "x": 2 }')
@@ -207,6 +246,7 @@ describe('settings reads', () => {
     })
     expect(await handle.get('x', { ...getOptions, project })).toBe(3)
     fs.reset()
+    advance()
     await handle.read({ project })
     expect(fs.calls.stat.toSorted()).toEqual(
       cachedReads ? [file, path].toSorted() : [],
@@ -218,6 +258,7 @@ describe('settings reads', () => {
   })
 
   test('65 project paths evict the oldest cache and report state, not the user', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "x": 2, "user_unknown": true }')
     const fs = countedFs()
     const handle = openSettings(definition, {
@@ -243,6 +284,7 @@ describe('settings reads', () => {
     expect(reportedPaths).toContain(projectFile(second))
     expect(reportedPaths).toContain(file)
     fs.reset()
+    advance()
     await handle.read({ project: first })
     expect(fs.calls.stat.toSorted()).toEqual(
       cachedReads ? [file, projectFile(first)].toSorted() : [],
@@ -318,6 +360,7 @@ describe('settings reads', () => {
   test.each(['unparseable', 'unreadable'] as const)(
     '%s reads retain the last good snapshot and its entries',
     async (reason) => {
+      const advance = useFileReadCacheClock()
       await put(file, '{ "x": 2, "unknown": true }')
       let denyRead = false
       setSettingsFsForTest({
@@ -335,6 +378,7 @@ describe('settings reads', () => {
       expect(await handle.get('x', getOptions)).toBe(2)
       await put(file, reason === 'unparseable' ? 'garbage' : '{ "x": 3 }')
       denyRead = reason === 'unreadable'
+      advance()
       expect(await handle.get('x', getOptions)).toBe(2)
       expect(handle.report()).toEqual([
         { file: { kind: 'user', path: file }, keyPath: [], reason },
@@ -350,6 +394,7 @@ describe('settings reads', () => {
   test.each(['user', 'project'] as const)(
     'deleting a %s file discards its snapshot before an unparseable recreation',
     async (kind) => {
+      const advance = useFileReadCacheClock()
       const project = kind === 'project' ? join(home, 'project') : undefined
       const path = project === undefined ? file : projectFile(project)
       const handle = openSettings(definition, {
@@ -360,9 +405,11 @@ describe('settings reads', () => {
       await put(path, '{ "x": 2, "unknown": true }')
       expect(await handle.get('x', { ...getOptions, project })).toBe(2)
       await unlink(path)
+      advance()
       expect(await handle.get('x', { ...getOptions, project })).toBe(1)
       expect(handle.report()).toEqual([])
       await put(path, 'garbage')
+      advance()
       expect(await handle.get('x', { ...getOptions, project })).toBe(1)
       expect(handle.report()).toEqual([
         { file: { kind, path }, keyPath: [], reason: 'unparseable' },
@@ -373,6 +420,7 @@ describe('settings reads', () => {
   test.each(['user', 'project'] as const)(
     'a stale %s read cannot restore a snapshot or report after a newer deletion',
     async (kind) => {
+      const advance = useFileReadCacheClock()
       const project = kind === 'project' ? join(home, 'project') : undefined
       const path = project === undefined ? file : projectFile(project)
       await put(path, '{ "x": 2, "old_unknown": true }')
@@ -408,6 +456,7 @@ describe('settings reads', () => {
       expect(await oldRead).toBe(1)
       expect(handle.report()).toEqual([])
       await put(path, 'garbage')
+      advance()
       expect(await handle.get('x', { ...getOptions, project })).toBe(1)
       expect(handle.report()).toEqual([
         { file: { kind, path }, keyPath: [], reason: 'unparseable' },
@@ -416,6 +465,7 @@ describe('settings reads', () => {
   )
 
   test('get reads changes without a watcher and preserves inferred value types', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "x": 2, "routing_mode": "b" }')
     const handle = openSettings(definition, {
       file,
@@ -427,10 +477,12 @@ describe('settings reads', () => {
     expectTypeOf(mode).toEqualTypeOf<Promise<'a' | 'b'>>()
     expect(await mode).toBe('b')
     await put(file, '{ "x": 3 }')
+    advance()
     expect(await handle.get('x', getOptions)).toBe(3)
   })
 
   test('get observes a same-length in-place rewrite with restored timestamps', async () => {
+    const advance = useFileReadCacheClock()
     await writeFile(file, '{ "x": 2 }')
     // Whole-second timestamps can be restored exactly on every platform.
     await utimes(file, 123, 123)
@@ -450,6 +502,7 @@ describe('settings reads', () => {
       before.size,
       before.mtimeMs,
     ])
+    advance()
     expect(await handle.get('x', getOptions)).toBe(3)
   })
 
@@ -470,6 +523,7 @@ describe('settings reads', () => {
   })
 
   test('report is synchronous and holds each project at its last read', async () => {
+    const advance = useFileReadCacheClock()
     await put(file, '{ "user_unknown": true }')
     const first = join(home, 'first')
     const second = join(home, 'second')
@@ -484,6 +538,7 @@ describe('settings reads', () => {
     await handle.read({ project: first })
     await handle.read({ project: second })
     await put(projectFile(first), '{}')
+    advance()
     fs.reset()
     const entries = handle.report()
     expect(Array.isArray(entries)).toBe(true)

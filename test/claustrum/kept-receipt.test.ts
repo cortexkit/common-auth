@@ -14,6 +14,10 @@ import {
   declineVaultRoute,
   mutateVaultRoster,
 } from '../../src/claustrum/index.ts'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import {
   captureLogger,
@@ -34,6 +38,7 @@ const hooks = lifetimeHooks()
 const { afterEach, test } = hooks
 const daemons: MockDaemon[] = []
 afterEach(async () => {
+  resetFileReadCacheClock()
   await Promise.all(daemons.splice(0).map((daemon) => daemon.stop()))
   await cleanupDirs()
 })
@@ -250,6 +255,7 @@ for (const change of [
   'turned-off',
 ] as const) {
   test(`kept receipt is dropped when roster is ${change}`, async () => {
+    const advance = useFileReadCacheClock()
     const s = await scenario()
     await s.warm()
     const original = await readFile(s.options.rosterPath, 'utf8')
@@ -267,6 +273,7 @@ for (const change of [
     await expect(s.send()).rejects.toBeDefined()
     // Restoring an earlier roster must not restore the token discarded when the route changed.
     await writeFile(s.options.rosterPath, original)
+    advance()
     s.record.refuse = 'unavailable'
     await expect(s.afterWait(s.send())).rejects.toMatchObject({
       code: 'unavailable',

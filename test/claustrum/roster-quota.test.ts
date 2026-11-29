@@ -15,12 +15,17 @@ import {
   refreshVaultRoster,
   type VaultRosterFile,
 } from '../../src/claustrum/roster.js'
+import { writeJsonAtomic } from '../../src/fs/atomic-write.js'
 import {
   acquireRefreshFileLock,
   LockContentionError,
   lockPathFor,
 } from '../../src/fs/index.js'
 import { mergeQuotaObservation } from '../../src/quota/index.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { manualQuotaTimer } from '../quota/commit-timer.js'
 import { cleanupDirs, tempDir } from './helpers.js'
@@ -28,6 +33,7 @@ import { cleanupDirs, tempDir } from './helpers.js'
 const hooks = lifetimeHooks()
 const { test, afterEach } = hooks
 afterEach(cleanupDirs)
+afterEach(resetFileReadCacheClock)
 
 const initial = (): VaultRosterFile => ({
   version: 1,
@@ -55,6 +61,53 @@ const receipt = {
   accountIdentity: '0',
   accountIdentitySource: 'asserted' as const,
 }
+
+test.skipIf(process.platform === 'win32')(
+  'quota precheck drops a reading for a peer-added row until the roster is rechecked',
+  async () => {
+    const advance = useFileReadCacheClock()
+    const path = join(await tempDir(), 'roster.json')
+    const next = initial()
+    await writeJsonAtomic(path, { ...next, rows: [] })
+    expect((await readVaultRoster(path))?.rows).toEqual([])
+    await writeJsonAtomic(path, next)
+    advance(1)
+    expect(
+      await recordVaultQuota(path, { ...receipt, observation: reading(1) }),
+    ).toBe(false)
+    advance(999)
+    expect((await readVaultRoster(path))?.rows[0]?.quota).toBeUndefined()
+    expect(
+      await recordVaultQuota(path, { ...receipt, observation: reading(2) }),
+    ).toBe(true)
+    await drainVaultQuota(path)
+    expect(
+      (await readVaultRoster(path))?.rows[0]?.quota?.limits[0],
+    ).toMatchObject({ checkedAt: 2 })
+  },
+)
+
+test.skipIf(process.platform === 'win32')(
+  'the locked quota write drops a reading queued for a peer-removed row',
+  async () => {
+    const advance = useFileReadCacheClock()
+    const path = await fixture()
+    expect((await readVaultRoster(path))?.rows[0]?.routeId).toBe(
+      receipt.routeId,
+    )
+    const next = initial()
+    await writeJsonAtomic(path, { ...next, rows: next.rows.slice(1) })
+    const peerInode = (await stat(path)).ino
+    advance(1)
+    expect(
+      await recordVaultQuota(path, { ...receipt, observation: reading(1) }),
+    ).toBe(true)
+    await drainVaultQuota(path)
+    expect((await stat(path)).ino).toBe(peerInode)
+    advance(999)
+    expect((await readVaultRoster(path))?.rows).toEqual(next.rows.slice(1))
+  },
+)
 
 test('coalescing preserves last enqueue on equal timestamps across receipt sources', async () => {
   const path = await fixture()

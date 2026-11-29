@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { FileReadCache } from '../fs/file-read-cache.js'
+import { writeJsonAtomicTracked } from '../fs/atomic-write.js'
+import { FileReadCache, LOCAL_FILE_RECHECK_MS } from '../fs/file-read-cache.js'
 import {
   acquireRefreshFileLock,
   LockContentionError,
@@ -9,7 +10,6 @@ import {
   lockPathFor,
   PrivateFileError,
   withLock,
-  writeJsonAtomic,
 } from '../fs/index.js'
 import { readPrivateText, windowsPrivateFiles } from '../fs/private-files.js'
 import {
@@ -537,6 +537,9 @@ export function decodedVaultRoster(roster: VaultRosterFile): VaultRosterFile {
 
 const rosterReadCache = new FileReadCache<VaultRosterFile | undefined>({
   followSymlinks: true,
+  recheckMs: LOCAL_FILE_RECHECK_MS,
+  shouldCache: (roster, [identity]) =>
+    (roster === undefined) === (identity === 'absent'),
 })
 const rosterSnapshotTokens = new WeakMap<VaultRosterFile, symbol>()
 
@@ -585,7 +588,8 @@ function readVaultRosterSnapshot(
   )
 }
 
-async function readFreshVaultRoster(
+/** Read the bytes directly when deciding what a roster commit may replace. */
+export async function readFreshVaultRoster(
   path: string,
 ): Promise<VaultRosterFile | undefined> {
   let text: string
@@ -663,13 +667,19 @@ export async function mutateVaultRoster<T>(
         // Staging the file takes several awaited steps; check both the caller's
         // lease and this lock again at the last moment before the rename.
         try {
-          await writeJsonAtomic(path, next, {
-            beforeRename: async () => {
-              await options.beforePublish?.()
-              options.signal?.throwIfAborted()
-              await lock.assertOwned()
+          await writeJsonAtomicTracked(
+            path,
+            next,
+            {
+              beforeRename: async () => {
+                await options.beforePublish?.()
+                options.signal?.throwIfAborted()
+                await lock.assertOwned()
+              },
             },
-          })
+            // Other paths in the read cache may resolve through symlinks here.
+            () => rosterReadCache.clear(),
+          )
         } catch (error) {
           if (
             error &&
@@ -894,9 +904,9 @@ function receiptFence(
  * while the row still holds that receipt's credential (as representative or
  * alias) and account, so a slow read for a replaced account can never land on
  * its successor. Resolves false when the fence refuses the reading against the
- * roster as it stands now (on disk, plus readings this process has not
- * written yet), and true once the reading is queued for the next write. The
- * write applies the fence again, so a rebind between the two still refuses.
+ * latest roster seen by this process (plus its queued readings), and true once
+ * the reading is queued. Another process's changes may take up to one second
+ * to appear; the locked write applies the fence to fresh bytes.
  */
 export async function recordVaultQuota(
   path: string,
@@ -916,9 +926,10 @@ export async function recordVaultQuota(
   })
 }
 
-// The answer callers rely on (false for a replaced account) comes from the
-// fence, so it runs here against the current roster before anything is
-// queued. The read takes no lock: the roster file is replaced atomically.
+// Check the roster this process saw within the last second before enqueueing.
+// A peer's new row may not be visible yet; a refused observation is dropped
+// and the next observation checks again. A peer's removed row may still look
+// eligible, but the locked write rechecks the current file and drops it.
 async function enqueueFencedVaultQuota(
   path: string,
   publication: VaultQuotaPublication,
@@ -935,8 +946,9 @@ async function enqueueFencedVaultQuota(
  * lands only while the row is still bound to that exact known account, so a
  * reading taken before a replacement never reaches the successor. Unlike
  * `recordVaultQuota` it never binds an account: a row without a known account
- * is refused. Resolves false when the row is not bound to that account now,
- * and true once the reading is queued, as `recordVaultQuota` does.
+ * is refused. Resolves false when the latest roster seen by this process does
+ * not bind the row to that account, and true once the reading is queued, as
+ * `recordVaultQuota` does. The locked write checks the binding again.
  */
 export function recordVaultAccountQuota(
   path: string,
@@ -1091,7 +1103,7 @@ async function readUnlockedCommitTarget(
     // Roster files are replaced by rename, so each attempt reads one whole
     // file either way.
     const before = await fileStamp(path)
-    const current = await readVaultRoster(path)
+    const current = await readFreshVaultRoster(path)
     let target: VaultRosterFile | undefined
     let local: VaultRosterFile | undefined
     let changed: boolean
@@ -1191,7 +1203,7 @@ export async function refreshVaultRoster(options: {
     | { inventory: VaultInventory; previousView: string | undefined }
     | undefined
   try {
-    const previous = await readVaultRoster(options.path)
+    const previous = await readFreshVaultRoster(options.path)
     const pending = listedOver ? undefined : pendingForView()
     // Opaque view cursors cannot be ordered. Reuse a discovery only while no
     // peer has committed a different view since it was read.
@@ -1246,7 +1258,7 @@ export async function refreshVaultRoster(options: {
       if (!(await isActive())) return undefined
       // Returned as a later read of the file: that is what today's locked
       // unchanged commit returns, and memory keeps only what was committed.
-      return await readVaultRoster(options.path)
+      return await readFreshVaultRoster(options.path)
     }
     return await mutateVaultRoster(
       options.path,

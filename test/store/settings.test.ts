@@ -16,6 +16,10 @@ import {
   type PoolSettings,
   readPoolSettingsAt,
 } from '../../src/store/index.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { loadAccounts } from '../fixtures/legacy-openai-auth/accounts.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import {
@@ -34,6 +38,7 @@ beforeEach(async () => {
   s = hooks.lifetime.manage(await scenario())
 })
 afterEach(() => s.cleanup())
+afterEach(resetFileReadCacheClock)
 
 async function populate() {
   const store = s.open()
@@ -78,6 +83,7 @@ describe('readSettings', () => {
   )
 
   it('observes config rename replacement, in-place rewrite and deletion', async () => {
+    const advance = useFileReadCacheClock()
     await s.writeConfig({ logging: { level: 'info' } })
     const store = s.open()
     expect(await store.readSettings()).toEqual({
@@ -87,11 +93,13 @@ describe('readSettings', () => {
     const replacement = `${s.configPath}.next`
     await writeFile(replacement, JSON.stringify({ logging: { level: 'warn' } }))
     await rename(replacement, s.configPath)
+    advance()
     expect(await store.readSettings()).toEqual({
       status: 'ready',
       settings: { logging: { level: 'warn' } },
     })
     await utimes(s.configPath, 123, 123)
+    advance()
     await store.readSettings()
     const before = await stat(s.configPath)
     await writeFile(
@@ -107,11 +115,13 @@ describe('readSettings', () => {
       before.mtimeMs,
     ])
     expect(after.ctimeMs).not.toBe(before.ctimeMs)
+    advance()
     expect(await store.readSettings()).toEqual({
       status: 'ready',
       settings: { logging: { level: 'info' } },
     })
     await unlink(s.configPath)
+    advance()
     expect(await store.readSettings()).toEqual({
       status: 'ready',
       settings: {},
@@ -119,6 +129,7 @@ describe('readSettings', () => {
   })
 
   it('isolates settings from state errors and caller mutations', async () => {
+    const advance = useFileReadCacheClock()
     await s.writeConfig({ logging: { level: 'info' } })
     await writeFile(s.statePath, '{broken')
     const store = s.open()
@@ -134,6 +145,7 @@ describe('readSettings', () => {
       settings: { logging: { level: 'info' } },
     })
     await writeFile(s.configPath, '{broken')
+    advance()
     expect(await store.readSettings()).toEqual({
       status: 'error',
       file: 'config',
@@ -176,6 +188,33 @@ describe('readPoolSettingsAt', () => {
 })
 
 describe('updateSettings', () => {
+  it.skipIf(process.platform === 'win32')(
+    'publishes pool settings immediately inside the reader recheck window',
+    async () => {
+      const advance = useFileReadCacheClock()
+      const store = s.open()
+      await s.writeConfig({ marker: 'cached' })
+      expect(await store.readSettings()).toEqual({
+        status: 'ready',
+        settings: { marker: 'cached' },
+      })
+      await s.writeConfig({ marker: 'external' })
+      advance(1)
+      expect(await store.readSettings()).toEqual({
+        status: 'ready',
+        settings: { marker: 'cached' },
+      })
+      await store.updateSettings((settings) => {
+        expect(settings.marker).toBe('external')
+        settings.next = true
+      })
+      expect(await readPoolSettingsAt(s.configPath)).toEqual({
+        status: 'ready',
+        settings: { marker: 'external', next: true },
+      })
+    },
+  )
+
   it('updateSettings writes settings beside the pool, keeping every pool-owned key and the state file unchanged', async () => {
     await populate()
     const before = await s.config()

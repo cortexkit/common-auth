@@ -2,7 +2,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import {
   AtomicSyncError,
   syncJsonFile,
-  writeJsonAtomic,
   writeJsonAtomicTracked,
 } from '../fs/atomic-write.js'
 import {
@@ -10,6 +9,7 @@ import {
   readPrivateText,
   windowsPrivateFiles,
 } from '../fs/private-files.js'
+import { invalidateSettingsReads } from '../fs/settings-read-cache.js'
 import { LockContentionError, LockOwnershipError } from '../fs/with-lock.js'
 import {
   type PoolFailurePhase,
@@ -507,6 +507,7 @@ export class Transaction {
         },
       },
       () => {
+        if (file === 'config') invalidateSettingsReads()
         if (counted) this.progress.writes++
         onRenamed?.()
       },
@@ -548,12 +549,17 @@ export async function initializePool(
     next.version = LEGACY_STORE_VERSION
     next[POOL_KEY] = { schemaVersion: POOL_SCHEMA_VERSION, [POOL_ROWS_KEY]: {} }
     const info = { operation: 'initialize' as const, rowId: undefined }
-    await writeJsonAtomic(ctx.configPath, next, {
-      beforeRename: async () => {
-        await ctx.onStep?.('before-config-write', info)
-        await locks.assertAll()
+    await writeJsonAtomicTracked(
+      ctx.configPath,
+      next,
+      {
+        beforeRename: async () => {
+          await ctx.onStep?.('before-config-write', info)
+          await locks.assertAll()
+        },
       },
-    })
+      invalidateSettingsReads,
+    )
     progress.writes++
     await ctx.onStep?.('after-config-write', info)
     return 'initialized'

@@ -1066,10 +1066,12 @@ written automatically.
 An unreadable or unparseable file keeps that file's last good snapshot. Without
 one, that level contributes no values. A missing file clears its snapshot and
 contributes no values; with no usable file values, the declaration defaults apply.
-Missing files are not errors. Linux and macOS use the file-identity cache.
-Windows reads the file on every `get` (and every `read`), because a quick same-size
-rewrite can retain the metadata used by the cache. Reads take no settings lock,
-but `get` awaits the read.
+Missing files are not errors. Linux and macOS recheck each cached file on the
+first read after one second. Writes through the library in the same process are
+visible on the next read; edits from another process can take up to one second
+to appear. Windows reads the file on every `get` (and every `read`), because a
+quick same-size rewrite can retain the metadata used by the cache. Reads take no
+settings lock, but `get` awaits the read.
 
 `ReportEntry` is `{ file: { kind: 'user' | 'project' | 'legacy-project', path },
 keyPath: string[], reason: ReportReason, detail?: string }`. Each distinct
@@ -2079,7 +2081,7 @@ Runtime exports: `openPoolStore(options)`, `PoolOperationError`, `PoolReentryErr
 | `enable(id, {onFailure?, extraLocks?, attribution?, providerState?}?)` | since 0.2.3; locks as `disable`; one config write setting the roster row's `enabled: true` and dropping the entry's `disabledReason`; an enabled row with no reason is left unwritten. Since 0.7.0 the same options as `disable` | as `disable` | `duplicate-identity` (another enabled OAuth row holds the row's identity, the rule `add` applies when it stores a duplicate disabled), `unknown-row`, `invalid-row`, `row-key-changed`, `pending-migration`, `load-error`, `lock-contention`, `lock-ownership`; since 0.7.0 with the new options also the kinds `disable` adds |
 | `remove(id, {onFailure?, extraLocks?, protect?, attribution?}?)` | since 0.2.3; locks as `disable`; `attribution` (since 0.11.7, the `Attribution` `{credentialEpoch, identity?}` the other row writes take) is checked under every lock, before `protect` and before any write or torn-row repair: a roster row must be bound, not torn, and hold exactly that epoch and recorded identity; a state-only orphan must carry a stamp the store can bind to the credential beside it, naming exactly that epoch and identity. Epochs only grow per id, so an orphan a later interrupted `add` of the id left never matches the removed row's epoch. The epoch survives refresh and `rotate`, so a caller that must match one exact token still checks the loaded credential in `protect`. Without `attribution`, behaviour is unchanged; `protect(id, {row, config, state}) → reason \| undefined \| Promise<…>` is awaited under every lock before any write, with the files as read under the store locks, so a plugin refuses an id it reserves or one its own pending-operation record names (the store keeps no record of a plugin's in-flight work); a store operation called from inside it rejects with `PoolReentryError` | `{id, outcome:'removed'\|'completed'}`: the roster row and its entry (quota, epoch, disabled reason; the identity is the roster row's `accountId`) go in one config write, then the row's state-file entry (credential and runtime fields) in one state write; `completed` when only a state entry was left by a removal interrupted between the two writes, which is then dropped | `row-protected`, `invalid-input` (empty id, malformed attribution), `attribution` (retryable; another epoch or identity, or a torn row), `unbound-credential` (no bindable stamp), `unknown-row`, `row-key-changed`, `pending-migration`, `load-error`, `lock-contention`, `lock-ownership`; both attribution refusals leave both files byte for byte unchanged. These are existing kinds: no exported union gains a member |
 | `reorder(ids, {onFailure?, extraLocks?}?)` | since 0.2.4; `ids` is the new roster order and must name every roster id exactly once; `extraLocks`, then the store locks, and no row or provider-wide lock (no row's credential, identity or quota changes); `onFailure(error)` takes no row id; one config write that reorders the legacy `accounts` array and nothing else: every roster row and pool entry keeps its bytes and the state file is not written; an order equal to the current one writes nothing. A roster row with no string id keeps its position; a second row with an already-seen id travels right after the first. Older readers load the new order | `{ids, outcome:'reordered'\|'unchanged'}` | `invalid-order` (an id missing, unknown, repeated or not a string; nothing written), `pending-migration`, `load-error`, `lock-contention`, `lock-ownership` |
-| `readSettings()` | since 0.2.6 | `{status:'ready'\|'pending-migration', settings}` or `{status:'error', file, reason}`; `settings` is every top-level config key except the pool-owned ones (`POOL_OWNED_KEYS`: `version`, `accounts`, `commonAuthPool`); takes no lock and never writes. The same read without a store is the exported `readPoolSettingsAt(configPath)` (since 0.50.0): it reads only that file (no state file, lock, write or migration), for a plugin that has already resolved which config file to trust | never throws for file content |
+| `readSettings()` | since 0.2.6 | `{status:'ready'\|'pending-migration', settings}` or `{status:'error', file, reason}`; `settings` is every top-level config key except the pool-owned ones (`POOL_OWNED_KEYS`: `version`, `accounts`, `commonAuthPool`); takes no lock and never writes. The same read without a store is the exported `readPoolSettingsAt(configPath)` (since 0.50.0): it reads only that file (no state file, lock, write or migration), for a plugin that has already resolved which config file to trust. On Linux and macOS, another process's edits can take up to one second to appear; writes through the library in the same process are visible on the next read. Windows reads the file every time | never throws for file content |
 | `updateSettings(mutator, {onFailure?, extraLocks?}?)` | since 0.2.6; `mutator(settings) → next \| undefined` gets a private copy and either edits it in place or returns the whole next object; it runs inside the store's hook guard, so a store call from it is refused; `extraLocks`, then the store locks, as `reorder` | `{settings, outcome:'updated'\|'unchanged'}`; one config write that replaces the settings keys (kept in place, dropped ones removed, new ones appended) and writes every pool-owned key back exactly as read; an unchanged result writes nothing; the state file is never written | `invalid-input` (the result sets a pool-owned key, or is not an object), `pending-migration`, `load-error`, `lock-contention`, `lock-ownership`, `unexpected` (the mutator threw) |
 | `recordIdentity(id, identity, {credentialEpoch}, options?)` | since 0.3.1 the third argument is required: the credential epoch the identity lookup was issued for (a row without an entry is at epoch 1), read from the row before the lookup; options as `add` | `{id, disabled: ids disabled as duplicates}` | as `replace`; `attribution` (retryable: the row was replaced after the lookup was issued, nothing written), `identity-mismatch` (the row is recorded for another account: that is a replacement), `invalid-input` (no integer epoch from 1), `unbound-credential` (since 0.4.3, `requireCredentialStamps` only) |
 | `updateProviderState(id, {credentialEpoch, identity?}, mutator, {onFailure?, extraLocks?}?)` | since 0.6.0; the fence is the epoch and recorded identity the caller read the row at (as `recordQuota`'s attribution: an identity left out means the row had none); `mutator(current, row) → next \| undefined \| Promise<…>` gets a private copy of the shown value (undefined when none) and returns the next value, undefined clearing it; it runs inside the hook guard. Row lock, `extraLocks`, store locks; no provider-wide lock | `{id, outcome:'updated'\|'cleared'\|'unchanged', providerState?}`; one state write, the config untouched; an unchanged result writes nothing | `attribution` (retryable: another epoch or identity), `unknown-row` (removed), `unbound-credential` (strict and unbound, or no stamp of this store to bind to), `invalid-provider-state`, `invalid-input` (no codec, no epoch), `no-credential`, `invalid-row`, `row-key-changed`, `pending-migration`, `load-error`, `lock-contention`, `lock-ownership` |
@@ -2413,19 +2415,18 @@ watch.close() // custody.close() also stops it
 
 **Detached roster quota publication.** `recordVaultQuota(path, input)`,
 `recordVaultAccountQuota(path, input)`, `consumer.recordQuota(routeId, observation, receipt)`
-and `consumer.recordAccountQuota(routeId, accountIdentity, observation)` retain their
-`Promise<boolean>` signatures and their meaning, but now **resolve after a
-lock-free fence check and enqueue, never on a file write**. The fence runs against
-the roster as it stands (the file, read without a lock, plus this process's
-unwritten readings): `false` means the reading was refused (a replaced or other
-account, an unbound route, a missing row, or a malformed observation), as in
-0.22; `true` means it passed and is queued. The write applies the fence again
-under the write lock, so a rebind between the answer and the write still keeps
-the reading out of the file.
+and `consumer.recordAccountQuota(routeId, accountIdentity, observation)` return
+`Promise<boolean>` and **resolve after a lock-free fence check and enqueue, never
+on a file write**. The fence uses the latest roster seen by this process, plus
+its unwritten readings: `false` means the reading was refused and dropped;
+`true` means it passed and is queued. On Linux and macOS a row added by a peer
+in the last second may not be visible yet, so its next reading can be the first
+one queued. A row removed by a peer may still pass the enqueue check, but the
+write reads the file again under the lock and drops the reading.
 Do not use the acknowledgement as a durable receipt or fail a request over quota
 bookkeeping. Every consumer sharing the resolved roster path updates its in-memory
-quota immediately, including routing/admission; persisted-file reloads overlay
-pending observations without reviving an account removed by a peer.
+quota immediately, including routing/admission; once a roster read observes a
+peer's removal, overlaying pending observations does not revive that account.
 
 There is one mailbox per resolved roster path per process, one pending entry per
 known account identity (or per route while its identity is unknown), and at most
@@ -2605,7 +2606,7 @@ Fresh OAuth reads still demand `minTtlMs` 300 000 and refuse a served token with
 **Declared limits.**
 
 1. **Wire-malformed rows.** Skipping per record works for records the client decodes. A row the client's decoder rejects (wrong JSON types) still fails the whole `list_scoped` call inside `@cortexkit/claustrum-client`; the consumer keeps serving the last committed roster. Skipping those too would need a lenient decoder below the client, which needs `@cortexkit/subc-client` as a dependency.
-2. **Peer declines and `onRoster`.** A decline committed by another process applies to dispatch at once (the roster file is re-read on every `authorize`) and reaches `snapshot()` on the next poll, but does not fire `onRoster`, which follows the vault's view only.
+2. **Roster freshness and `onRoster`.** On Linux and macOS, `readVaultRoster` and `authorize` can reuse a roster for up to one second before rechecking it. A decline committed by this process applies to dispatch on the next read; a decline from another process can take up to one second to apply. `snapshot()` picks it up on a subsequent poll, but it does not fire `onRoster`, which follows the vault's view only. Windows still performs a full private-file read every time. Enrollment status and token checks still run on every request.
 
 ### ./opencode2
 

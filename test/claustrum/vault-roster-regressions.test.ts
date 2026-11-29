@@ -22,6 +22,10 @@ import {
 } from '../../src/fs/index.ts'
 import * as privateFiles from '../../src/fs/private-files.ts'
 import { mergeQuotaObservation } from '../../src/quota/index.ts'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.ts'
 import {
   captureLogger,
@@ -39,6 +43,7 @@ import {
 const hooks = lifetimeHooks()
 const { afterEach, test } = hooks
 afterEach(cleanupDirs)
+afterEach(resetFileReadCacheClock)
 
 test('A: merging a newly named credential keeps the known account route, order and usage', () => {
   const cases = [
@@ -329,6 +334,7 @@ test('D: a usage flush does not report an account replaced during its enrollment
 })
 
 test('E: a refresh cannot roll usage back after the quota writer commits', async () => {
+  const advance = useFileReadCacheClock()
   const s = await standalone()
   const first = await s.consumer.refresh()
   const recordedRow = first?.rows[0]
@@ -351,6 +357,7 @@ test('E: a refresh cannot roll usage back after the quota writer commits', async
   const previous = await readVaultRoster(s.rosterPath)
   expect(usage(previous)).toBe(15)
   await writeJsonAtomic(s.rosterPath, previous)
+  advance()
 
   const lease = await acquireRefreshFileLock({
     path: s.rosterPath,

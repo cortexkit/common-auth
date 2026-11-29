@@ -23,6 +23,10 @@ import {
 } from '../../src/limits/index.js'
 import { createVaultLimitsAdapter } from '../../src/limits/vault.js'
 import type { PoolStore } from '../../src/store/index.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { observed } from '../fixtures/observed.js'
 import {
@@ -37,10 +41,12 @@ const hooks = lifetimeHooks()
 const { it, afterEach } = hooks
 const scenarios: Scenario[] = []
 afterEach(() => {
+  resetFileReadCacheClock()
   for (const s of scenarios.splice(0)) s.cleanup()
 })
 
 async function fixture(kind: 'pool' | 'vault') {
+  const advance = useFileReadCacheClock()
   const s = hooks.lifetime.manage(await scenario('envelope-loss-'))
   scenarios.push(s)
   const path = join(s.dir, 'roster.json')
@@ -86,8 +92,9 @@ async function fixture(kind: 'pool' | 'vault') {
       const roster = await readVaultRoster(path)
       await writeFile(path, JSON.stringify({ ...roster, limits: envelope }))
     }
+    advance()
   }
-  return { s, path, namespace, adapter, durable, replace }
+  return { s, path, namespace, adapter, durable, replace, advance }
 }
 
 function mark(
@@ -489,6 +496,7 @@ for (const kind of ['pool', 'vault'] as const) {
         committedRevision: fresh.snapshot.revision,
       },
     ])
+    f.advance()
     expect((await p1.read()).snapshot).toEqual(restored.snapshot)
     expect(await f.durable()).toEqual(restored.snapshot)
   })

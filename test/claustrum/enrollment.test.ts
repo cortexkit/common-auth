@@ -36,17 +36,23 @@ import {
   readClaustrumEnrollmentToken,
   validEnrollmentDisplayName,
 } from '../../src/claustrum/index.ts'
+import { readVaultRoster } from '../../src/claustrum/roster.js'
 import {
   acquireRefreshFileLock,
   LockOwnershipError,
   lockPathFor,
 } from '../../src/fs/index.ts'
 import * as privateFiles from '../../src/fs/private-files.ts'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { observed } from '../fixtures/observed.js'
 
 const hooks = lifetimeHooks()
 const { afterEach, test } = hooks
+afterEach(resetFileReadCacheClock)
 
 const CLAUSTRUM_OPENCODE_ENROLLMENT_NAME = enrollmentName(
   'test-auth',
@@ -163,6 +169,50 @@ describe('enrollmentAuthority', () => {
           ).toHaveLength(1)
       } finally {
         opens.mockRestore()
+      }
+    },
+  )
+
+  test.skipIf(process.platform === 'win32')(
+    'enrollment status probes and token reads open on every call within the roster recheck window',
+    async () => {
+      const advance = useFileReadCacheClock()
+      const paths = await fixture()
+      await seedApproved(paths)
+      const rosterPath = join(dirname(paths.tokenPath), 'roster.json')
+      const rosterProbes = spyOn(fs, 'stat')
+      const enrollmentProbes = spyOn(fs, 'lstat')
+      const opens = spyOn(fs, 'open')
+      try {
+        for (let i = 0; i < 2; i++) {
+          expect(await readVaultRoster(rosterPath)).toBeUndefined()
+          expect(
+            await readClaustrumEnrollmentStatus(
+              paths,
+              CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
+            ),
+          ).toMatchObject({ state: 'approved', tokenGeneration: 1 })
+          const before = opens.mock.calls.length
+          expect(await readClaustrumEnrollmentToken(paths.tokenPath)).toEqual({
+            token: secret,
+            token_generation: 1,
+          })
+          expect(opens.mock.calls.slice(before).map(([file]) => file)).toEqual([
+            paths.tokenPath,
+          ])
+          advance(1)
+        }
+        for (const path of [paths.tokenPath, paths.statePath])
+          expect(
+            enrollmentProbes.mock.calls.filter(([file]) => file === path),
+          ).toHaveLength(2)
+        expect(
+          rosterProbes.mock.calls.filter(([file]) => file === rosterPath),
+        ).toHaveLength(1)
+      } finally {
+        opens.mockRestore()
+        enrollmentProbes.mockRestore()
+        rosterProbes.mockRestore()
       }
     },
   )

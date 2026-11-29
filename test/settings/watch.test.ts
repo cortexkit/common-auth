@@ -24,6 +24,10 @@ import {
   watchSettings,
   watchTuiPreferences,
 } from '../../src/tui-prefs/watcher.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { observedState } from '../fixtures/observed.js'
 import { makeTempDir } from '../fixtures/scratch.js'
@@ -48,6 +52,7 @@ beforeEach(async () => {
   fired = 0
 })
 afterEach(async () => {
+  resetFileReadCacheClock()
   for (const dispose of disposers.splice(0)) dispose()
   setSettingsFsForTest()
   await rm(dir, { recursive: true, force: true })
@@ -91,6 +96,7 @@ async function changed(count: number, action: () => Promise<unknown>) {
 }
 
 test('handle.watch debounces the user file once and ignores project files', async () => {
+  const advance = useFileReadCacheClock()
   await writeFile(file, '{"x":2}')
   const project = join(dir, 'project')
   const projectFile = join(project, '.cortexkit', 'watch-test.jsonc')
@@ -105,6 +111,7 @@ test('handle.watch debounces the user file once and ignores project files', asyn
   await observedState(hooks.lifetime, () => fired >= 1)
   await sleep(250)
   expect(fired).toBe(1)
+  advance()
   expect(await settings.get('x', { host: 'pi' })).toBe(3)
   await writeFile(projectFile, '{"x":5}')
   await sleep(1_100)
@@ -128,13 +135,16 @@ test('settings native events wait 150 ms after the last event', async () => {
 })
 
 test('handle.watch notifies once on deletion and once on same-byte recreation', async () => {
+  const advance = useFileReadCacheClock()
   const text = '{"x":2}'
   await writeFile(file, text)
   const settings = handle()
   disposers.push(settings.watch(() => fired++))
   await changed(1, () => unlink(file))
+  advance()
   expect(await settings.get('x', { host: 'pi' })).toBe(1)
   await changed(2, () => writeFile(file, text))
+  advance()
   expect(await settings.get('x', { host: 'pi' })).toBe(2)
 })
 

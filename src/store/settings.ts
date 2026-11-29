@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from 'node:util'
-import { writeJsonAtomic } from '../fs/atomic-write.js'
-import { FileReadCache } from '../fs/file-read-cache.js'
+import { writeJsonAtomicTracked } from '../fs/atomic-write.js'
 import { windowsPrivateFiles } from '../fs/private-files.js'
+import {
+  createSettingsReadCache,
+  invalidateSettingsReads,
+} from '../fs/settings-read-cache.js'
 import { PoolOperationError } from './errors.js'
 import { assertNotInsideHook, runInsideHook } from './hooks.js'
 import {
@@ -121,7 +124,9 @@ function settingsRefusal(message: string): PoolOperationError {
   })
 }
 
-const settingsCache = new FileReadCache<SettingsRead>()
+const settingsCache = createSettingsReadCache<SettingsRead>({
+  shouldCache: (result) => result.status !== 'error',
+})
 
 /** Reads only the config's settings, without taking a lock or writing anything. */
 export function readPoolSettings(rt: StoreRuntime): Promise<SettingsRead> {
@@ -221,12 +226,17 @@ export async function updatePoolSettings(
         if (isDeepStrictEqual(settingsOf(config), current))
           return { settings: current, outcome: 'unchanged' }
         const info = { operation: 'updateSettings' as const, rowId: undefined }
-        await writeJsonAtomic(ctx.configPath, config, {
-          beforeRename: async () => {
-            await ctx.onStep?.('before-config-write', info)
-            await locks.assertAll()
+        await writeJsonAtomicTracked(
+          ctx.configPath,
+          config,
+          {
+            beforeRename: async () => {
+              await ctx.onStep?.('before-config-write', info)
+              await locks.assertAll()
+            },
           },
-        })
+          invalidateSettingsReads,
+        )
         progress.writes++
         await ctx.onStep?.('after-config-write', info)
         return { settings: settingsOf(config), outcome: 'updated' }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { invalidateSettingsReads } from '../fs/settings-read-cache.js'
 import { SettingsFs } from './fs.js'
 import { SettingsRefusal } from './refusal.js'
 
@@ -82,6 +83,7 @@ export async function writeSettings(
         throw error
       }
       published = true
+      invalidateSettingsReads()
     } else {
       try {
         // A hard link never replaces a file created since the locked read.
@@ -108,6 +110,7 @@ export async function writeSettings(
         throw error
       }
       published = true
+      invalidateSettingsReads()
       try {
         await SettingsFs.unlink(temp)
       } catch (error) {

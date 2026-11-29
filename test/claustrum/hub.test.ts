@@ -51,6 +51,10 @@ import {
 } from '../../src/fs/index.js'
 import * as refreshLockModule from '../../src/fs/refresh-file-lock.js'
 import * as lockModule from '../../src/fs/with-lock.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import {
   captureLogger,
@@ -152,6 +156,7 @@ function phaseTrace(label: string): PhaseTrace {
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
+  resetFileReadCacheClock()
   const errors: unknown[] = []
   try {
     for (const cleanup of cleanups.splice(0).reverse()) {
@@ -2873,6 +2878,7 @@ test('hub install: a roster whose route id is a local row here is never installe
 })
 
 test('hub faults: a failed list reaches the hub and every member once; a member commit error reaches only that member', async () => {
+  const advance = useFileReadCacheClock()
   const f = await hubFixture()
   f.members()
   await f.start()
@@ -2885,6 +2891,7 @@ test('hub faults: a failed list reaches the hub and every member once; a member 
   const path = f.hub.rosterPath('beta')
   await rm(path)
   await mkdir(path)
+  advance()
   await f.tick()
   expect(f.errors).toHaveLength(1)
   expect(f.memberErrors.alpha).toHaveLength(1)
@@ -3099,6 +3106,7 @@ function hubProcess(args: string[]) {
 }
 
 test('hub processes: two hubs in separate processes commit independently, a decline and an accept both survive the other process concurrent list, and another fingerprint keeps its own directory', async () => {
+  const advance = useFileReadCacheClock()
   const f = await hubFixture()
   const vaultPath = join(f.dir, 'vault.json')
   const goPath = join(f.dir, 'go')
@@ -3136,6 +3144,7 @@ test('hub processes: two hubs in separate processes commit independently, a decl
   f.vault.rows.push(keyRow('alpha', 'second'))
   f.vault.view = 'v2'
   expect((await concurrently(() => alpha.decline(main))).view).toBe('v2')
+  advance()
   let file = await readVaultRoster(path)
   expect(file?.view).toBe('v2')
   expect(file?.rows.map((row) => [row.credentialId, row.enabled])).toEqual([
@@ -3145,6 +3154,7 @@ test('hub processes: two hubs in separate processes commit independently, a decl
   f.vault.rows.push(keyRow('alpha', 'third'))
   f.vault.view = 'v3'
   expect((await concurrently(() => alpha.accept(main))).view).toBe('v3')
+  advance()
   file = await readVaultRoster(path)
   expect(file?.view).toBe('v3')
   expect(file?.rows.map((row) => [row.credentialId, row.enabled])).toEqual([

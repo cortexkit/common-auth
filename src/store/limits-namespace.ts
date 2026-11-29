@@ -1,4 +1,5 @@
-import { writeJsonAtomic } from '../fs/atomic-write.js'
+import { writeJsonAtomicTracked } from '../fs/atomic-write.js'
+import { invalidateSettingsReads } from '../fs/settings-read-cache.js'
 import { assertLimitsWriteAllowed, runInsideHook } from './hooks.js'
 import { notReadyError, readPool, runOperation } from './mutate.js'
 import type { StoreRuntime } from './runtime.js'
@@ -51,13 +52,18 @@ export async function updatePoolLimitsNamespace(
         rowId: undefined,
       }
       try {
-        await writeJsonAtomic(ctx.configPath, config, {
-          beforeRename: async () => {
-            await ctx.onStep?.('before-config-write', info)
-            await locks.assertAll()
-            options.beforePublish?.()
+        await writeJsonAtomicTracked(
+          ctx.configPath,
+          config,
+          {
+            beforeRename: async () => {
+              await ctx.onStep?.('before-config-write', info)
+              await locks.assertAll()
+              options.beforePublish?.()
+            },
           },
-        })
+          invalidateSettingsReads,
+        )
       } catch (error) {
         if (
           error &&
