@@ -1,5 +1,8 @@
 import { join, resolve } from 'node:path'
-import { createSettingsReadCache } from '../fs/settings-read-cache.js'
+import {
+  createSettingsReadCache,
+  invalidateSettingsReads,
+} from '../fs/settings-read-cache.js'
 import type { ChannelLogger } from '../logger/engine.js'
 import { watchSettings } from '../tui-prefs/watcher.js'
 import type { SettingDeclaration, SettingsDefinition } from './define.js'
@@ -321,7 +324,13 @@ export function openSettings<
     },
     watch(onChange) {
       if (options.separateInstall) return () => {}
-      return watchSettings(userPath, onChange, {
+      // A watcher event is the news of another writer's edit, so the read it
+      // prompts must see the file, not the last second's cached value.
+      const changed = () => {
+        invalidateSettingsReads()
+        onChange()
+      }
+      return watchSettings(userPath, changed, {
         fs: {
           stat: (path) => SettingsFs.stat(path),
           readFile: (path) => SettingsFs.readFile(path, 'utf8'),
