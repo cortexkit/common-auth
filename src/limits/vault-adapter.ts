@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   mutateVaultRoster,
-  readVaultRoster,
+  readFreshVaultRoster,
   type VaultRosterFile,
 } from '../claustrum/roster.js'
 import { EnvelopeGuard } from './envelope.js'
@@ -67,7 +67,7 @@ export async function createVaultLimitsAdapter(
     previous?: LimitsNamespace,
   ): Promise<LimitsPersistenceSnapshot> => {
     guard.assertWritable()
-    const roster = await readVaultRoster(path)
+    const roster = await readFreshVaultRoster(path)
     const { snapshot: present, replacement } = guard.decode(roster?.limits)
     if (!replacement && history.lost(present, previous)) {
       repair.schedule(() => adapter.commit([], previous))

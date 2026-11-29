@@ -1,4 +1,5 @@
 import { join, resolve } from 'node:path'
+import { LOCAL_FILE_RECHECK_MS } from '../fs/file-read-cache.js'
 import {
   createSettingsReadCache,
   invalidateSettingsReads,
@@ -32,6 +33,10 @@ export interface OpenSettingsOptions {
   readonly legacyProject?: (project: string) => LegacyProjectSource | undefined
 }
 
+/**
+ * `get()` can reuse a snapshot for up to a second. Call `read()` before a
+ * write or adoption decision to recheck the file and update `report()`.
+ */
 export interface SettingsHandle<
   S extends Readonly<Record<string, SettingDeclaration>> = Readonly<
     Record<string, SettingDeclaration>
@@ -99,6 +104,7 @@ export function openSettings<
   const createCache = () =>
     createSettingsReadCache<ReadOutcome>({
       followSymlinks: true,
+      recheckMs: LOCAL_FILE_RECHECK_MS,
       // Read SettingsFs at call time so setSettingsFsForTest reaches open handles.
       stat: (path: string) => SettingsFs.stat(path),
       lstat: (path: string) => SettingsFs.lstat(path),
@@ -131,6 +137,7 @@ export function openSettings<
 
   async function load(
     file: ReportEntry['file'],
+    checkIdentity: boolean,
     reader?: LegacyProjectSource['read'],
   ): Promise<void> {
     const currentSequence = ++sequence
@@ -196,7 +203,9 @@ export function openSettings<
     const outcome =
       process.platform === 'win32'
         ? await readFile([file.path])
-        : await cache.read([file.path], readFile)
+        : checkIdentity
+          ? await cache.readWithIdentityCheck([file.path], readFile)
+          : await cache.read([file.path], readFile)
     const key = JSON.stringify([file.kind, file.path])
     if (currentSequence <= (committedSequences.get(key) ?? 0)) return
     committedSequences.set(key, currentSequence)
@@ -249,18 +258,23 @@ export function openSettings<
     }
   }
 
-  async function readProject(project: string): Promise<void> {
+  async function readProject(
+    project: string,
+    checkIdentity: boolean,
+  ): Promise<void> {
     const path = projectPath(project)
     const currentSequence = ++sequence
-    await load({ kind: 'project', path })
+    await load({ kind: 'project', path }, checkIdentity)
     if (currentSequence <= (projectSequences.get(path) ?? 0)) return
     let selected = path
     if (projects.get(path)?.status === 'missing') {
       const source = options.legacyProject?.(project)
       if (source) {
         selected = resolve(source.path)
-        await load({ kind: 'legacy-project', path: selected }, (text) =>
-          source.read(text),
+        await load(
+          { kind: 'legacy-project', path: selected },
+          checkIdentity,
+          (text) => source.read(text),
         )
       }
     }
@@ -268,6 +282,14 @@ export function openSettings<
     if (currentSequence <= (projectSequences.get(path) ?? 0)) return
     projectSequences.set(path, currentSequence)
     projectLevels.set(path, selected)
+  }
+
+  async function read(project: string | undefined, checkIdentity: boolean) {
+    if (options.separateInstall) return
+    await Promise.all([
+      load({ kind: 'user', path: userPath }, checkIdentity),
+      ...(project === undefined ? [] : [readProject(project, checkIdentity)]),
+    ])
   }
 
   function get<K extends keyof S & string>(
@@ -285,7 +307,7 @@ export function openSettings<
     if (!Object.hasOwn(definition.settings, name)) {
       throw new TypeError(`Undeclared setting: ${name}`)
     }
-    await handle.read({ project: getOptions.project })
+    await read(getOptions.project, false)
     return resolveSetting(definition, name, getOptions, {
       user: user?.snapshot,
       project:
@@ -298,12 +320,8 @@ export function openSettings<
   }
 
   const handle: SettingsHandle<S> = {
-    async read({ project } = {}) {
-      if (options.separateInstall) return
-      await Promise.all([
-        load({ kind: 'user', path: userPath }),
-        ...(project === undefined ? [] : [readProject(project)]),
-      ])
+    read({ project } = {}) {
+      return read(project, true)
     },
     get,
     report() {

@@ -47,7 +47,6 @@ import {
   forgetPendingVaultDiscovery,
   isVaultRosterLockRefusal,
   readFreshVaultRoster,
-  readVaultRoster,
   refreshVaultRoster,
   type VaultRosterFile,
   type VaultRosterSeed,
@@ -1235,7 +1234,7 @@ export class ClaustrumDiscoveryHub {
     for (const path of candidates) {
       try {
         const modified = (await stat(path)).mtimeMs
-        const roster = await readVaultRoster(path)
+        const roster = await readFreshVaultRoster(path)
         if (roster && (!newest || modified > newest.modified))
           newest = { modified, roster }
       } catch {
@@ -1299,7 +1298,7 @@ export class ClaustrumDiscoveryHub {
     for (const entry of this.#open()) {
       let file: VaultRosterFile | undefined
       try {
-        file = await readVaultRoster(entry.path)
+        file = await readFreshVaultRoster(entry.path)
       } catch (error) {
         entry.hooks?.onError(error)
         continue

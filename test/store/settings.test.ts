@@ -83,7 +83,7 @@ describe('readSettings', () => {
   )
 
   it('observes config rename replacement, in-place rewrite and deletion', async () => {
-    const advance = useFileReadCacheClock()
+    useFileReadCacheClock()
     await s.writeConfig({ logging: { level: 'info' } })
     const store = s.open()
     expect(await store.readSettings()).toEqual({
@@ -93,13 +93,11 @@ describe('readSettings', () => {
     const replacement = `${s.configPath}.next`
     await writeFile(replacement, JSON.stringify({ logging: { level: 'warn' } }))
     await rename(replacement, s.configPath)
-    advance()
     expect(await store.readSettings()).toEqual({
       status: 'ready',
       settings: { logging: { level: 'warn' } },
     })
     await utimes(s.configPath, 123, 123)
-    advance()
     await store.readSettings()
     const before = await stat(s.configPath)
     await writeFile(
@@ -115,13 +113,11 @@ describe('readSettings', () => {
       before.mtimeMs,
     ])
     expect(after.ctimeMs).not.toBe(before.ctimeMs)
-    advance()
     expect(await store.readSettings()).toEqual({
       status: 'ready',
       settings: { logging: { level: 'info' } },
     })
     await unlink(s.configPath)
-    advance()
     expect(await store.readSettings()).toEqual({
       status: 'ready',
       settings: {},
@@ -189,9 +185,9 @@ describe('readPoolSettingsAt', () => {
 
 describe('updateSettings', () => {
   it.skipIf(process.platform === 'win32')(
-    'publishes pool settings immediately inside the reader recheck window',
+    'publishes over the current pool settings even when the read clock has not advanced',
     async () => {
-      const advance = useFileReadCacheClock()
+      useFileReadCacheClock()
       const store = s.open()
       await s.writeConfig({ marker: 'cached' })
       expect(await store.readSettings()).toEqual({
@@ -199,11 +195,6 @@ describe('updateSettings', () => {
         settings: { marker: 'cached' },
       })
       await s.writeConfig({ marker: 'external' })
-      advance(1)
-      expect(await store.readSettings()).toEqual({
-        status: 'ready',
-        settings: { marker: 'cached' },
-      })
       await store.updateSettings((settings) => {
         expect(settings.marker).toBe('external')
         settings.next = true

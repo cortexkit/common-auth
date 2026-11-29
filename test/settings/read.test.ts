@@ -101,6 +101,120 @@ function projectFile(project: string): string {
 }
 
 describe('settings reads', () => {
+  test('an explicit read reports a peer parse failure immediately and keeps the last good value', async () => {
+    useFileReadCacheClock()
+    await put(file, '{ "x": 2 }')
+    const handle = openSettings(definition, {
+      file,
+      log,
+      separateInstall: false,
+    })
+    await handle.read()
+    expect(handle.report()).toEqual([])
+
+    await writeFile(file, '{broken')
+    await handle.read()
+    expect(handle.report()).toMatchObject([{ reason: 'unparseable' }])
+    expect(await handle.get('x', getOptions)).toBe(2)
+    expect(handle.report()).toMatchObject([{ reason: 'unparseable' }])
+  })
+
+  test('an explicit read replaces the snapshot shared by get and report', async () => {
+    useFileReadCacheClock()
+    await put(file, '{ "x": 2, "routing_mode": 3 }')
+    const handle = openSettings(definition, {
+      file,
+      log,
+      separateInstall: false,
+    })
+    await handle.read()
+    expect(handle.report()).toMatchObject([{ keyPath: ['routing_mode'] }])
+
+    await writeFile(file, '{ "x": 3, "routing_mode": "b" }')
+    await handle.read()
+    expect(await handle.get('x', getOptions)).toBe(3)
+    expect(await handle.get('routing_mode', getOptions)).toBe('b')
+    expect(handle.report()).toEqual([])
+  })
+
+  test.skipIf(!cachedReads)(
+    'an explicit read restarts the window for get',
+    async () => {
+      const advance = useFileReadCacheClock()
+      const handle = openSettings(definition, {
+        file,
+        log,
+        separateInstall: false,
+      })
+      await put(file, '{ "x": 2 }')
+      await handle.read()
+      advance(900)
+      await put(file, '{ "x": 3 }')
+      await handle.read()
+      await put(file, '{ "x": 4 }')
+      advance(100)
+      expect(await handle.get('x', getOptions)).toBe(3)
+      advance(900)
+      expect(await handle.get('x', getOptions)).toBe(4)
+    },
+  )
+
+  test.skipIf(!cachedReads)(
+    'a get overlapping an explicit read cannot restore a stale report',
+    async () => {
+      useFileReadCacheClock()
+      await put(file, '{ "x": 2 }')
+      const handle = openSettings(definition, {
+        file,
+        log,
+        separateInstall: false,
+      })
+      await handle.read()
+      await put(file, '{broken')
+
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      let pause = true
+      setSettingsFsForTest({
+        stat: (async (...args: Parameters<typeof stat>) => {
+          if (pause) {
+            pause = false
+            entered.resolve()
+            await release.promise
+          }
+          return stat(...args)
+        }) as typeof stat,
+      })
+      const explicit = handle.read()
+      try {
+        await Promise.race([entered.promise, explicit])
+        expect(await handle.get('x', getOptions)).toBe(2)
+      } finally {
+        release.resolve()
+        await explicit
+      }
+      expect(handle.report()).toMatchObject([{ reason: 'unparseable' }])
+    },
+  )
+
+  test.skipIf(!cachedReads)(
+    'get alone can reuse the last value within the recheck window',
+    async () => {
+      const advance = useFileReadCacheClock()
+      await put(file, '{ "x": 2 }')
+      const handle = openSettings(definition, {
+        file,
+        log,
+        separateInstall: false,
+      })
+      expect(await handle.get('x', getOptions)).toBe(2)
+      await put(file, '{ "x": 3 }')
+      expect(await handle.get('x', getOptions)).toBe(2)
+      advance()
+      expect(await handle.get('x', getOptions)).toBe(3)
+    },
+  )
+
   test.skipIf(!cachedReads)(
     'a settings update plans against fresh bytes and invalidates other handles immediately',
     async () => {

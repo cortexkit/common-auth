@@ -8,6 +8,7 @@ import {
   projectVaultRoster,
   readVaultRoster,
   recordVaultQuota,
+  refreshVaultRoster,
   reorderVaultRoster,
   type VaultCredential,
 } from '../../src/claustrum/index.ts'
@@ -206,15 +207,17 @@ async function standalone() {
 }
 
 test('C: a watched standalone poll installs a reorder written to the roster file', async () => {
+  useFileReadCacheClock()
   const s = await standalone()
   await s.startWatching()
   const before = s.consumer.snapshot()!
   expect(before.rows.map((row) => row.accountIdentity)).toEqual(['A', 'B'])
   const initialOrder = before.rows.map((row) => row.routeId)
-  await reorderVaultRoster(s.rosterPath, initialOrder.toReversed())
-  const onDisk = await readVaultRoster(s.rosterPath)
-  expect(onDisk?.view).toBe(before.view)
-  expect(onDisk?.rows.map((row) => row.accountIdentity)).toEqual(['B', 'A'])
+  await s.pollOnce()
+  await Bun.write(
+    s.rosterPath,
+    JSON.stringify({ ...before, rows: before.rows.toReversed() }),
+  )
 
   await s.pollOnce()
 
@@ -229,6 +232,35 @@ test('C: a watched standalone poll installs a reorder written to the roster file
     ['A', 'B'],
   )
   expect(s.listCount()).toBe(1)
+})
+
+test('discovery refuses a peer-replaced roster with no view while the lease is busy', async () => {
+  useFileReadCacheClock()
+  const path = join(await tempDir(), 'roster.json')
+  const body = { version: 1, rows: [], declined: [] }
+  await writeJsonAtomic(path, { ...body, view: 'initial' })
+  expect((await readVaultRoster(path))?.view).toBe('initial')
+  const lease = await acquireRefreshFileLock({
+    name: 'claustrum-roster',
+    ttlMs: 30_000,
+    path,
+  })
+  if (!lease) throw new Error('could not hold discovery lease')
+  try {
+    await Bun.write(path, JSON.stringify(body))
+    await expect(
+      refreshVaultRoster({
+        path,
+        custody: {
+          discover: async () => {
+            throw new Error('a peer holds the discovery lease')
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ kind: 'roster-busy' })
+  } finally {
+    await lease.release()
+  }
 })
 
 test('unchanged watched polls skip full roster reads and clones after the first tick', async () => {

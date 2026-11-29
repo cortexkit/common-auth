@@ -6,7 +6,7 @@ type FileIdentity = Stats | 'absent'
 
 type Probe = (path: string) => Promise<Stats>
 
-// Plugins see another process's roster or settings changes within one second.
+// Request reads may reuse the last file identity for one second.
 export const LOCAL_FILE_RECHECK_MS = 1000
 
 let testNow: (() => number) | undefined
@@ -86,17 +86,38 @@ export class FileReadCache<T> {
     this.#generation++
   }
 
-  async read(
+  read(
     paths: readonly string[],
     read: (resolvedPaths: string[]) => Promise<T>,
+    validateHit?: (identities: readonly FileIdentity[]) => void,
+  ): Promise<T> {
+    return this.#read(paths, read, false, validateHit)
+  }
+
+  /** Recheck identity even if request reads can still reuse its current value. */
+  readWithIdentityCheck(
+    paths: readonly string[],
+    read: (resolvedPaths: string[]) => Promise<T>,
+  ): Promise<T> {
+    return this.#read(paths, read, true)
+  }
+
+  async #read(
+    paths: readonly string[],
+    read: (resolvedPaths: string[]) => Promise<T>,
+    checkIdentity: boolean,
     validateHit?: (identities: readonly FileIdentity[]) => void,
   ): Promise<T> {
     const resolvedPaths = paths.map((path) => resolve(path))
     const key = JSON.stringify(resolvedPaths)
     const now = this.#recheckMs === undefined ? undefined : this.#now()
     const trusted = this.#entries.get(key)
+    // A lookup that starts during an explicit check must not reuse the value
+    // that check is about to replace.
+    if (checkIdentity && trusted) trusted.recheckAt = undefined
     // Hit validators can depend on current file permissions, not just identity.
     if (
+      !checkIdentity &&
       !validateHit &&
       now !== undefined &&
       trusted?.recheckAt !== undefined &&

@@ -2,10 +2,11 @@ import { expect, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readVaultRoster } from '../../src/claustrum/index.js'
 import {
   mutateVaultRoster,
-  readVaultRoster,
-  readVaultRosterRow,
+  readVaultRosterForRequest,
+  readVaultRosterRowForRequest,
   type VaultRosterFile,
   type VaultRosterRow,
 } from '../../src/claustrum/roster.js'
@@ -21,6 +22,17 @@ import { cleanupDirs, tempDir } from './helpers.js'
 const { afterEach, test } = lifetimeHooks()
 afterEach(cleanupDirs)
 afterEach(resetFileReadCacheClock)
+
+const accountRow: VaultRosterRow = {
+  routeId: 'route',
+  credentialId: 'credential',
+  credentialType: 'oauth',
+  accountIdentity: 'original',
+  state: 'active',
+  label: 'Account',
+  enabled: true,
+  addedAt: 1,
+}
 
 const roster: VaultRosterFile = {
   version: 1,
@@ -77,13 +89,13 @@ test('roster row reads isolate nested data from caller mutations', async () => {
     addedAt: 1,
   }
   const path = await fixture({ ...roster, rows: [row] })
-  const value = await readVaultRosterRow(path, row.routeId)
+  const value = await readVaultRosterRowForRequest(path, row.routeId)
   if (!value) throw new Error('missing roster row')
   expect(value).toEqual(row)
   value.enabled = false
   value.aliases?.push('another-alias')
-  expect(await readVaultRosterRow(path, row.routeId)).toEqual(row)
-  expect(await readVaultRosterRow(path, 'missing')).toBeUndefined()
+  expect(await readVaultRosterRowForRequest(path, row.routeId)).toEqual(row)
+  expect(await readVaultRosterRowForRequest(path, 'missing')).toBeUndefined()
 })
 
 test('roster reads observe rewrites, deletion, absence and recreation', async () => {
@@ -129,30 +141,86 @@ test.skipIf(process.platform === 'win32')(
   },
 )
 
-test('a peer roster mutation changes the inode and is seen after the recheck interval', async () => {
-  const advance = useFileReadCacheClock()
-  const path = await fixture()
-  expect(await readVaultRoster(path)).toEqual(roster)
-  const before = await fs.stat(path)
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      fileURLToPath(
-        new URL('../fixtures/roster-replace-process.ts', import.meta.url),
-      ),
-      path,
-    ],
-    { stdout: 'pipe', stderr: 'pipe' },
+test('the public roster read sees a peer account replacement without waiting a second', async () => {
+  useFileReadCacheClock()
+  const path = await fixture({ ...roster, rows: [accountRow] })
+  expect((await readVaultRoster(path))?.rows[0]?.accountIdentity).toBe(
+    'original',
   )
-  const [exit, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stderr).text(),
-  ])
-  expect(exit, stderr).toBe(0)
+  const before = await fs.stat(path)
+  const staged = `${path}.next`
+  await fs.writeFile(
+    staged,
+    JSON.stringify({
+      ...roster,
+      rows: [{ ...accountRow, accountIdentity: 'replacement' }],
+    }),
+    { mode: 0o600 },
+  )
+  await fs.rename(staged, path)
   const after = await fs.stat(path)
   expect(after.ino).not.toBe(before.ino)
-  advance()
-  expect((await readVaultRoster(path))?.view).toBe('peer')
+  expect((await readVaultRoster(path))?.rows[0]?.accountIdentity).toBe(
+    'replacement',
+  )
+})
+
+test.skipIf(process.platform === 'win32')(
+  'a request roster read sees another process after the recheck interval',
+  async () => {
+    const advance = useFileReadCacheClock()
+    const path = await fixture()
+    expect(await readVaultRosterForRequest(path)).toEqual(roster)
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        fileURLToPath(
+          new URL('../fixtures/roster-replace-process.ts', import.meta.url),
+        ),
+        path,
+      ],
+      { stdout: 'pipe', stderr: 'pipe' },
+    )
+    const [exit, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stderr).text(),
+    ])
+    expect(exit, stderr).toBe(0)
+    expect((await readVaultRosterForRequest(path))?.view).toBe('one')
+    advance()
+    expect((await readVaultRosterForRequest(path))?.view).toBe('peer')
+  },
+)
+
+test('a custody publication refuses an account replaced before the final rename', async () => {
+  useFileReadCacheClock()
+  const original = { ...roster, rows: [accountRow] }
+  const path = await fixture(original)
+  const account = (await readVaultRoster(path))?.rows[0]?.accountIdentity
+  expect(account).toBe('original')
+  const replacement = {
+    ...original,
+    rows: [{ ...accountRow, accountIdentity: 'replacement' }],
+  }
+  const staged = `${path}.next`
+  await fs.writeFile(staged, JSON.stringify(replacement), { mode: 0o600 })
+
+  await expect(
+    mutateVaultRoster(
+      path,
+      () => ({ next: { ...original, view: 'published' }, result: undefined }),
+      {
+        beforePublish: async () => {
+          await fs.rename(staged, path)
+          if (
+            (await readVaultRoster(path))?.rows[0]?.accountIdentity !== account
+          )
+            throw new Error('the custody account was replaced')
+        },
+      },
+    ),
+  ).rejects.toThrow('the custody account was replaced')
+  expect(JSON.parse(await fs.readFile(path, 'utf8'))).toEqual(replacement)
 })
 
 test.skipIf(process.platform === 'win32')(
@@ -180,16 +248,16 @@ test.skipIf(process.platform === 'win32')(
   async () => {
     const advance = useFileReadCacheClock()
     const path = await fixture()
-    expect(await readVaultRoster(path)).toEqual(roster)
+    expect(await readVaultRosterForRequest(path)).toEqual(roster)
     const external = { ...roster, view: 'external' }
     await writeJsonAtomic(path, external)
     advance(1)
-    expect(await readVaultRoster(path)).toEqual(roster)
+    expect(await readVaultRosterForRequest(path)).toEqual(roster)
     await mutateVaultRoster(path, (current) => {
       expect(current).toEqual(external)
       return { next: { ...external, complete: false }, result: undefined }
     })
-    expect(await readVaultRoster(path)).toEqual({
+    expect(await readVaultRosterForRequest(path)).toEqual({
       ...external,
       complete: false,
     })

@@ -15,6 +15,10 @@ import {
   setSettingsMoveStepHookForTest,
 } from '../../src/settings/move.js'
 import { LockStack } from '../../src/store/refresh-lock.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 
 let root: string
 let target: string
@@ -61,6 +65,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  resetFileReadCacheClock()
   setSettingsFsForTest()
   setSettingsMoveStepHookForTest()
   for (const restore of restoreSpies) restore()
@@ -109,6 +114,44 @@ async function contents(): Promise<Record<string, unknown>> {
 }
 
 describe('settings move', () => {
+  test('an import refuses adoption when the legacy settings file becomes unusable', async () => {
+    useFileReadCacheClock()
+    const legacy = await source()
+    await fs.writeFile(legacy.path, '{"count":4}')
+    const handle = openSettings(definition, {
+      file: legacy.path,
+      separateInstall: false,
+      log: options().log,
+    })
+    await handle.read()
+    expect(await handle.get('count', { host: 'opencode' })).toBe(4)
+    expect(handle.report()).toEqual([])
+    const replacement = `${legacy.path}.next`
+    await fs.writeFile(replacement, '{broken')
+    const refusal = new Error('legacy settings became unusable')
+
+    const moved = await moveSettingsOnce(
+      options({
+        sources: [legacy],
+        map: async () => {
+          // Replace the source after the move read it, without notifying its caches.
+          await fs.rename(replacement, legacy.path)
+          await handle.read()
+          const count = await handle.get('count', { host: 'opencode' })
+          if (handle.report().some(({ reason }) => reason === 'unparseable'))
+            throw refusal
+          return {
+            entries: [{ source: 0, setting: 'count', value: count }],
+            unmapped: [],
+          }
+        },
+      }),
+    )
+    expect(moved.outcome).toBe('failed')
+    expect(moved.cause).toBe(refusal)
+    expect(await exists(target)).toBe(false)
+  })
+
   test.each([undefined, 3, 7])(
     'moves an isolated host value without sharing it (Pi value: %s)',
     async (piValue) => {

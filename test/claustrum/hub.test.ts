@@ -2397,6 +2397,7 @@ test('hub seeding: a new key starts from the older key declines and order only, 
 })
 
 test('hub seeding: the layout before fingerprints seeds a new key too, and the newest older roster wins', async () => {
+  useFileReadCacheClock()
   const old = await hubFixture()
   old.vault.rows.push(keyRow('alpha', 'second'))
   const before = old.member('alpha')
@@ -2410,13 +2411,18 @@ test('hub seeding: the layout before fingerprints seeds a new key too, and the n
   const file = await readVaultRoster(oldPath)
   if (!file) throw new Error('no old roster')
   const legacy = join(old.dir, 'rosters', 'opencode2', 'alpha.json')
-  await writeJsonAtomic(legacy, {
-    ...file,
-    rows: file.rows.map((row) => ({ ...row, enabled: row.routeId !== main })),
-    declined: [
-      { credentialId: 'apikey:alpha:main', accountIdentity: 'alpha-main' },
-    ],
-  })
+  await writeJsonAtomic(legacy, file)
+  expect((await readVaultRoster(legacy))?.declined).toEqual(file.declined)
+  await Bun.write(
+    legacy,
+    JSON.stringify({
+      ...file,
+      rows: file.rows.map((row) => ({ ...row, enabled: row.routeId !== main })),
+      declined: [
+        { credentialId: 'apikey:alpha:main', accountIdentity: 'alpha-main' },
+      ],
+    }),
+  )
   const past = new Date(Date.now() - 60_000)
   await utimes(oldPath, past, past)
   const next = await hubFixture({
@@ -2854,6 +2860,7 @@ test('hub install: another process same-view preference change is installed, and
 })
 
 test('hub install: a roster whose route id is a local row here is never installed; the hub lists and renames that route', async () => {
+  useFileReadCacheClock()
   const f = await hubFixture({ watch: true })
   f.vault.rows.push(keyRow('alpha', 'second'))
   const reserved = new Set<string>()
@@ -2866,7 +2873,13 @@ test('hub install: a roster whose route id is a local row here is never installe
   // another writer rewrites the roster under the same view.
   reserved.add(second)
   const path = f.hub.rosterPath('alpha')
-  await reorderVaultRoster(path, [second, main])
+  const file = await readVaultRoster(path)
+  if (!file) throw new Error('no roster')
+  expect(file.rows.map((row) => row.routeId)).toEqual([main, second])
+  await Bun.write(
+    path,
+    JSON.stringify({ ...file, rows: file.rows.toReversed() }),
+  )
   await f.tick()
   expect(f.vault.lists).toBe(lists + 1)
   const routes = alpha.routingRows().map((row) => row.id)

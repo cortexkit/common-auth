@@ -1,5 +1,5 @@
 import { expect } from 'bun:test'
-import { writeFile } from 'node:fs/promises'
+import { readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   mutateVaultRoster,
@@ -143,6 +143,25 @@ function nextRepair(adapter: PersistenceAdapter): Promise<void> {
 }
 
 for (const kind of ['pool', 'vault'] as const) {
+  it(`${kind}: a peer-replaced unsupported envelope is refused on the next read`, async () => {
+    const f = await fixture(kind)
+    const adapter = await f.adapter()
+    const path = kind === 'pool' ? f.s.configPath : f.path
+    const file = JSON.parse(await readFile(path, 'utf8'))
+    const key = kind === 'pool' ? 'commonAuthLimits' : 'limits'
+    const replacement = `${path}.next`
+    await writeFile(
+      replacement,
+      JSON.stringify({ ...file, [key]: { schemaVersion: 2 } }),
+      { mode: 0o600 },
+    )
+    await rename(replacement, path)
+
+    await expect(adapter.read()).rejects.toThrow(
+      'Invalid or unsupported limits namespace schema',
+    )
+  })
+
   it(`${kind}: older-writer repair retains a cause fence without clearing a different-cause mark`, async () => {
     const f = await fixture(kind)
     const adapter = await f.adapter()

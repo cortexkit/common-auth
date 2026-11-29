@@ -1,4 +1,4 @@
-import { FileReadCache, LOCAL_FILE_RECHECK_MS } from './file-read-cache.js'
+import { FileReadCache } from './file-read-cache.js'
 
 let publications = 0
 
@@ -9,20 +9,24 @@ export function invalidateSettingsReads(): void {
 
 export function createSettingsReadCache<T>(
   options?: ConstructorParameters<typeof FileReadCache<T>>[0],
-): Pick<FileReadCache<T>, 'read'> {
-  const cache = new FileReadCache<T>({
-    ...options,
-    recheckMs: LOCAL_FILE_RECHECK_MS,
-  })
+): Pick<FileReadCache<T>, 'read' | 'readWithIdentityCheck'> {
+  const cache = new FileReadCache<T>(options)
   let seen = publications
+  function invalidateAfterPublication() {
+    // A shared counter reaches every handle without keeping handles alive.
+    if (seen !== publications) {
+      seen = publications
+      cache.clear()
+    }
+  }
   return {
     read(...args) {
-      // A shared counter reaches every handle without keeping handles alive.
-      if (seen !== publications) {
-        seen = publications
-        cache.clear()
-      }
+      invalidateAfterPublication()
       return cache.read(...args)
+    },
+    readWithIdentityCheck(...args) {
+      invalidateAfterPublication()
+      return cache.readWithIdentityCheck(...args)
     },
   }
 }

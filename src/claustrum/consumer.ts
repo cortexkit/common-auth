@@ -44,7 +44,8 @@ import {
   type ReorderVaultRosterResult,
   readChangedVaultRoster,
   readVaultRoster,
-  readVaultRosterRow,
+  readVaultRosterForRequest,
+  readVaultRosterRowForRequest,
   recordVaultAccountQuota,
   recordVaultQuota,
   refreshVaultRoster,
@@ -753,8 +754,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   }
 
   /**
-   * Background cache lookup without fetching a credential. Re-read the roster
-   * so a peer's account replacement invalidates the old route immediately.
+   * Background cache lookup without fetching a credential. A peer's account
+   * replacement can take up to a second to appear in this lookup.
    * A route without a known provider account cannot join an insula entry.
    */
   async cachedInsulaQuotaForRoute(routeId: string): Promise<Q | undefined> {
@@ -806,7 +807,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
 
   async #lookupRosterAccount(routeId: string): Promise<string | undefined> {
     const path = this.#options.rosterPath
-    const row = await readVaultRosterRow(path, routeId)
+    const row = await readVaultRosterRowForRequest(path, routeId)
     return pendingVaultQuotaRow(path, row)?.accountIdentity
   }
 
@@ -866,7 +867,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     }
     const current = pendingVaultQuota(
       this.#options.rosterPath,
-      await readVaultRoster(this.#options.rosterPath),
+      await readVaultRosterForRequest(this.#options.rosterPath),
     )
     this.#assertOpen(signal)
     const observed = roster.rows.find((row) => row.routeId === routeId)
@@ -1031,7 +1032,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       )
     const current = pendingVaultQuota(
       this.#options.rosterPath,
-      await readVaultRoster(this.#options.rosterPath),
+      await readVaultRosterForRequest(this.#options.rosterPath),
     )
     this.#assertOpen(signal)
     const observed = roster.rows.find((row) => row.routeId === routeId)

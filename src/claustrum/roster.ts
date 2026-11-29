@@ -535,28 +535,42 @@ export function decodedVaultRoster(roster: VaultRosterFile): VaultRosterFile {
   return decodeRoster(JSON.parse(JSON.stringify(roster)))
 }
 
-const rosterReadCache = new FileReadCache<VaultRosterFile | undefined>({
-  followSymlinks: true,
-  recheckMs: LOCAL_FILE_RECHECK_MS,
-  shouldCache: (roster, [identity]) =>
-    (roster === undefined) === (identity === 'absent'),
-})
+function createRosterReadCache(recheckMs?: number) {
+  return new FileReadCache<VaultRosterFile | undefined>({
+    followSymlinks: true,
+    recheckMs,
+    shouldCache: (roster, [identity]) =>
+      (roster === undefined) === (identity === 'absent'),
+  })
+}
+
+const rosterReadCache = createRosterReadCache()
+const requestRosterReadCache = createRosterReadCache(LOCAL_FILE_RECHECK_MS)
 const rosterSnapshotTokens = new WeakMap<VaultRosterFile, symbol>()
 
+/** Probe file identity on every call; only reuse a snapshot of the same file. */
 export async function readVaultRoster(
   path: string,
 ): Promise<VaultRosterFile | undefined> {
-  const roster = await readVaultRosterSnapshot(path)
+  const roster = await readVaultRosterSnapshot(path, rosterReadCache)
   // Callers edit rows and nested limits data; none may own the cached objects.
   return windowsPrivateFiles ? roster : structuredClone(roster)
 }
 
-/** Pollers only need a full copy when the file cache returns a new snapshot. */
+/** Send authorization can reuse a roster seen within the past second. */
+export async function readVaultRosterForRequest(
+  path: string,
+): Promise<VaultRosterFile | undefined> {
+  const roster = await readVaultRosterSnapshot(path, requestRosterReadCache)
+  return windowsPrivateFiles ? roster : structuredClone(roster)
+}
+
+/** Probe on every poll, copying the roster only if its file changed. */
 export async function readChangedVaultRoster(
   path: string,
   previous?: symbol,
 ): Promise<{ roster: VaultRosterFile; token?: symbol } | undefined> {
-  const roster = await readVaultRosterSnapshot(path)
+  const roster = await readVaultRosterSnapshot(path, rosterReadCache)
   if (!roster) return undefined
   // Windows never shares the decoded object: each read checks private files.
   if (windowsPrivateFiles) return { roster }
@@ -568,27 +582,28 @@ export async function readChangedVaultRoster(
   if (token !== previous) return { roster: structuredClone(roster), token }
 }
 
-/** Copy only the requested row so background lookups cannot mutate the cache. */
-export async function readVaultRosterRow(
+/** Copy only the requested row for an optional quota lookup. */
+export async function readVaultRosterRowForRequest(
   path: string,
   routeId: string,
 ): Promise<VaultRosterRow | undefined> {
-  const roster = await readVaultRosterSnapshot(path)
+  const roster = await readVaultRosterSnapshot(path, requestRosterReadCache)
   const row = roster?.rows.find((entry) => entry.routeId === routeId)
   return row && structuredClone(row)
 }
 
 function readVaultRosterSnapshot(
   path: string,
+  cache: FileReadCache<VaultRosterFile | undefined>,
 ): Promise<VaultRosterFile | undefined> {
   // Windows permission, owner and ancestry checks must still run on every read.
   if (windowsPrivateFiles) return readFreshVaultRoster(path)
-  return rosterReadCache.read([path], ([resolvedPath = path]) =>
+  return cache.read([path], ([resolvedPath = path]) =>
     readFreshVaultRoster(resolvedPath),
   )
 }
 
-/** Read the bytes directly when deciding what a roster commit may replace. */
+/** Read the bytes directly when deciding whether a roster operation may proceed. */
 export async function readFreshVaultRoster(
   path: string,
 ): Promise<VaultRosterFile | undefined> {
@@ -678,7 +693,10 @@ export async function mutateVaultRoster<T>(
               },
             },
             // Other paths in the read cache may resolve through symlinks here.
-            () => rosterReadCache.clear(),
+            () => {
+              rosterReadCache.clear()
+              requestRosterReadCache.clear()
+            },
           )
         } catch (error) {
           if (
@@ -904,9 +922,8 @@ function receiptFence(
  * while the row still holds that receipt's credential (as representative or
  * alias) and account, so a slow read for a replaced account can never land on
  * its successor. Resolves false when the fence refuses the reading against the
- * latest roster seen by this process (plus its queued readings), and true once
- * the reading is queued. Another process's changes may take up to one second
- * to appear; the locked write applies the fence to fresh bytes.
+ * current roster file (plus its queued readings), and true once the reading
+ * is queued. The locked write applies the fence to fresh bytes again.
  */
 export async function recordVaultQuota(
   path: string,
@@ -926,16 +943,14 @@ export async function recordVaultQuota(
   })
 }
 
-// Check the roster this process saw within the last second before enqueueing.
-// A peer's new row may not be visible yet; a refused observation is dropped
-// and the next observation checks again. A peer's removed row may still look
-// eligible, but the locked write rechecks the current file and drops it.
+// A refusal drops the observation before it can reach the locked write.
+// Read the file now, then check again under the lock before publication.
 async function enqueueFencedVaultQuota(
   path: string,
   publication: VaultQuotaPublication,
 ): Promise<boolean> {
   if (!isQuotaObservation(publication.observation)) return false
-  const current = pendingVaultQuota(path, await readVaultRoster(path))
+  const current = pendingVaultQuota(path, await readFreshVaultRoster(path))
   if (!applyVaultQuota(current, publication).kept) return false
   return enqueueVaultQuota(path, publication)
 }
@@ -946,8 +961,8 @@ async function enqueueFencedVaultQuota(
  * lands only while the row is still bound to that exact known account, so a
  * reading taken before a replacement never reaches the successor. Unlike
  * `recordVaultQuota` it never binds an account: a row without a known account
- * is refused. Resolves false when the latest roster seen by this process does
- * not bind the row to that account, and true once the reading is queued, as
+ * is refused. Resolves false when the current roster does not bind the row
+ * to that account, and true once the reading is queued, as
  * `recordVaultQuota` does. The locked write checks the binding again.
  */
 export function recordVaultAccountQuota(
@@ -1189,7 +1204,7 @@ export async function refreshVaultRoster(options: {
     renew: true,
   })
   if (!lease) {
-    const persisted = await readVaultRoster(options.path)
+    const persisted = await readFreshVaultRoster(options.path)
     options.signal?.throwIfAborted()
     if (!persisted?.view)
       throw new ClaustrumConsumerError(

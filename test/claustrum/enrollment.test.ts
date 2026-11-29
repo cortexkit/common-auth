@@ -36,7 +36,7 @@ import {
   readClaustrumEnrollmentToken,
   validEnrollmentDisplayName,
 } from '../../src/claustrum/index.ts'
-import { readVaultRoster } from '../../src/claustrum/roster.js'
+import { readVaultRosterForRequest } from '../../src/claustrum/roster.js'
 import {
   acquireRefreshFileLock,
   LockOwnershipError,
@@ -185,7 +185,7 @@ describe('enrollmentAuthority', () => {
       const opens = spyOn(fs, 'open')
       try {
         for (let i = 0; i < 2; i++) {
-          expect(await readVaultRoster(rosterPath)).toBeUndefined()
+          expect(await readVaultRosterForRequest(rosterPath)).toBeUndefined()
           expect(
             await readClaustrumEnrollmentStatus(
               paths,
