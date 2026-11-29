@@ -74,6 +74,75 @@ describe.each(['async', 'sync'])('%s canonical file paths', (mode) => {
     )
   })
 
+  test.skipIf(process.platform === 'win32')(
+    'an absolute target follows nested directory links before climbing to their parents',
+    async () => {
+      const p = join(root, 'p')
+      const q = join(root, 'q')
+      const leaf = join(q, 'nested', 'leaf')
+      await fs.mkdir(p)
+      await fs.mkdir(leaf, { recursive: true })
+      await fs.symlink(leaf, join(p, 'leaf-link'), 'dir')
+      await fs.symlink('leaf-link/..', join(p, 'nested-link'), 'dir')
+      const target = join(q, 'settings.jsonc')
+      await fs.writeFile(target, '{}')
+      const link = join(p, 'current')
+      await fs.symlink(`${p}/nested-link/../settings.jsonc`, link, 'file')
+      expect(await canonical(link)).toBe(
+        join(await fs.realpath(q), 'settings.jsonc'),
+      )
+      expect(await canonical(join(p, 'nested-link', 'missing.jsonc'))).toBe(
+        join(await fs.realpath(join(q, 'nested')), 'missing.jsonc'),
+      )
+    },
+  )
+
+  test.skipIf(process.platform === 'win32')(
+    'parent traversal cannot skip a missing directory or a regular file',
+    async () => {
+      await fs.writeFile(join(root, 'ordinary'), '')
+      await fs.writeFile(join(root, 'settings.jsonc'), '{}')
+      for (const [entry, code] of [
+        ['absent', 'ENOENT'],
+        ['ordinary', 'ENOTDIR'],
+      ]) {
+        const link = join(root, `${entry}-link`)
+        await fs.symlink(`${entry}/../settings.jsonc`, link, 'file')
+        await expect(
+          Promise.resolve().then(() => canonical(link)),
+        ).rejects.toMatchObject({ code })
+      }
+    },
+  )
+
+  test.skipIf(process.platform === 'win32')(
+    'walked directory links and file links share the 40-hop limit',
+    async () => {
+      const parent = await fs.realpath(root)
+      await fs.mkdir(join(parent, 'actual'))
+      await fs.writeFile(join(parent, 'settings.jsonc'), '{}')
+      for (let i = 0; i < 40; i++) {
+        await fs.symlink(
+          i === 39 ? 'actual' : `hop${i + 1}`,
+          join(parent, `hop${i}`),
+          'dir',
+        )
+      }
+      const allowed = join(parent, 'allowed')
+      await fs.symlink('hop1/../settings.jsonc', allowed, 'file')
+      expect(await canonical(allowed)).toBe(join(parent, 'settings.jsonc'))
+
+      const refused = join(parent, 'refused')
+      await fs.symlink('hop0/../settings.jsonc', refused, 'file')
+      await expect(
+        Promise.resolve().then(() => canonical(refused)),
+      ).rejects.toMatchObject({
+        code: 'ELOOP',
+        path: refused,
+      })
+    },
+  )
+
   test('a dangling chain refuses instead of treating its target as a new file', async () => {
     const file = join(root, 'link')
     await fs.symlink('absent.jsonc', file, 'file')
