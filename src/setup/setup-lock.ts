@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { ensurePrivateDirectory } from '../fs/private-files.js'
 import {
   acquireRefreshFileLockAtPath,
@@ -23,13 +23,25 @@ export async function acquireSetupLock(
     wait,
   }: Pick<SetupIO, 'now'> & Required<Pick<SetupIO, 'wait'>>,
 ): Promise<RefreshFileLock> {
-  const config = resolve(configDirectory)
   // A directory link and its target must contend on the same lease.
   // A new profile may not have a directory until setup writes its config.
-  const target = await realpath(config).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return config
-    throw error
-  })
+  let target = resolve(configDirectory)
+  let directoryToResolve = target
+  const missing: string[] = []
+  for (;;) {
+    try {
+      const resolved = await realpath(directoryToResolve)
+      target =
+        missing.length === 0 ? resolved : join(resolved, ...missing.reverse())
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const parent = dirname(directoryToResolve)
+      if (parent === directoryToResolve) break
+      missing.push(basename(directoryToResolve))
+      directoryToResolve = parent
+    }
+  }
   // Store the shared profile lease in user state: the config's parent need
   // not be owned by the user or safe for private-file creation.
   const directory = join(stateHome, 'cortexkit', 'setup-locks')
