@@ -40,12 +40,15 @@ test('abandoned body failure is visible by owner name and stack, not between tes
     'Late test body failure: intentional body outlives its hook',
   )
   expect(result.output).toContain('error: owned late assertion')
-  expect(result.output).toContain('hook-overrun.fixture.ts:')
+  expect(result.output).toMatch(
+    /^\s+at .*hook-overrun\.fixture\.ts:\d+:\d+\)?$/m,
+  )
   expect(result.output).not.toContain('Unhandled error between tests')
+  expect(result.output).toContain('(pass) successor remains observable')
 })
 
 test('successor wait failure names the previous body without allowing successor setup', async () => {
-  const result = await child()
+  const result = await child({ HOOK_OVERRUN_BLOCK_SUCCESSOR: '1' })
   expect(result.code).toBe(1)
   expect(result.output).toContain(
     'error: Still waiting for previous test body: intentional body outlives its hook',
