@@ -88,7 +88,8 @@ export function mergedQuota(
   stored: unknown,
   observation: unknown,
 ): unknown {
-  const merged = runInsideCodec(() => ctx.codec.merge(stored, observation))
+  const now = ctx.now()
+  const merged = runInsideCodec(() => ctx.codec.merge(stored, observation, now))
   if (!runInsideCodec(() => ctx.codec.validate(merged)))
     throw refusal(
       'pull',

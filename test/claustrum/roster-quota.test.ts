@@ -89,39 +89,58 @@ async function fixture() {
   return path
 }
 
-test('the next real reading replaces a stored future reading in the overlay and on disk', async () => {
-  const path = await fixture()
-  const current = 1_000_000
-  const future = current + 60_000
-  const stored = mergeQuotaObservation(undefined, reading(future, 80))
-  await mutateVaultRoster(path, (roster) => ({
-    next: {
-      ...roster!,
-      rows: roster!.rows.map((row, index) =>
-        index === 0 ? { ...row, quota: stored } : row,
-      ),
-    },
-    result: undefined,
-  }))
-  const timer = manualQuotaTimer()
-  const release = retainVaultQuotaWriter(path, () => {}, timer.clock)
-  hooks.lifetime.finish(release)
-
-  await recordVaultAccountQuota(path, {
-    routeId: receipt.routeId,
-    accountIdentity: '0',
-    observation: reading(current, 30),
-  })
-
-  expect(
-    pendingVaultQuota(path, await readVaultRoster(path))?.rows[0]?.quota
-      ?.limits[0],
-  ).toMatchObject({ checkedAt: current, usedPercent: 30 })
-  await drainVaultQuota(path)
-  expect(
-    (await readVaultRoster(path))?.rows[0]?.quota?.limits[0],
-  ).toMatchObject({ checkedAt: current, usedPercent: 30 })
-})
+test.each([
+  [
+    'keeps a 10 s old reading over a 60 s old observation',
+    -10_000,
+    -60_000,
+    80,
+  ],
+  ['replaces a reading 5 min ahead of now', 300_000, 0, 30],
+  [
+    'keeps a reading 20 s ahead of now over an older observation',
+    20_000,
+    -60_000,
+    80,
+  ],
+] as const)(
+  'roster quota %s in the overlay and on disk',
+  async (_label, storedOffset, observedOffset, expectedPercent) => {
+    const path = await fixture()
+    const timer = manualQuotaTimer()
+    const release = retainVaultQuotaWriter(path, () => {}, timer.clock)
+    hooks.lifetime.finish(release)
+    const current = Date.now()
+    const storedAt = current + storedOffset
+    const observedAt = current + observedOffset
+    const stored = mergeQuotaObservation(undefined, reading(storedAt, 80))
+    await mutateVaultRoster(path, (roster) => ({
+      next: {
+        ...roster!,
+        rows: roster!.rows.map((row, index) =>
+          index === 0 ? { ...row, quota: stored } : row,
+        ),
+      },
+      result: undefined,
+    }))
+    await recordVaultAccountQuota(path, {
+      routeId: receipt.routeId,
+      accountIdentity: '0',
+      observation: reading(observedAt, 30),
+    })
+    const overlay = pendingVaultQuota(path, await readVaultRoster(path))
+    await drainVaultQuota(path)
+    const onDisk = await readVaultRoster(path)
+    const expected = {
+      checkedAt: expectedPercent === 80 ? storedAt : observedAt,
+      usedPercent: expectedPercent,
+    }
+    expect({
+      overlay: overlay?.rows[0]?.quota?.limits[0],
+      onDisk: onDisk?.rows[0]?.quota?.limits[0],
+    }).toMatchObject({ overlay: expected, onDisk: expected })
+  },
+)
 
 test('50 roster publications within the commit interval make one commit with the newest fields', async () => {
   const path = await fixture()

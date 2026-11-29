@@ -33,6 +33,20 @@ const primaryAt100 = (): QuotaMap =>
   })
 
 describe('quota merge', () => {
+  test('without a writer clock, an older observation keeps even a future-dated reading', () => {
+    const now = Date.now()
+    const future = now + 300_000
+    const stored = apply(undefined, {
+      checkedAt: future,
+      readings: [{ label: 'primary', usedPercent: 40 }],
+    })
+    const merged = apply(stored, {
+      checkedAt: now,
+      readings: [{ label: 'primary', usedPercent: 10 }],
+    })
+    expect(merged).toEqual(stored)
+  })
+
   test('an older covering observation keeps a reading and an equal one tombstones it', () => {
     let map = primaryAt100()
     map = apply(map, {

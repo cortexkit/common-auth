@@ -31,20 +31,25 @@ test('B: a future Insula reading is not current and does not block a later valid
   const mergeCurrent = (
     previous: ReturnType<typeof mergeQuotaObservation> | undefined,
     current: ReturnType<typeof readCurrent>,
+    at: number,
   ) => {
     const primary = current?.entry.usage?.primary
     return current && primary
-      ? mergeQuotaObservation(previous, {
-          checkedAt: current.context.fetchedAt,
-          readings: [{ label: 'primary', usedPercent: primary.usedPercent }],
-        })
+      ? mergeQuotaObservation(
+          previous,
+          {
+            checkedAt: current.context.fetchedAt,
+            readings: [{ label: 'primary', usedPercent: primary.usedPercent }],
+          },
+          at,
+        )
       : previous
   }
   try {
     await source.refresh(now)
     const current = readCurrent(now)
     const lookup = source.lookup('codex', 'account-B', now)
-    const stored = mergeCurrent(undefined, current)
+    const stored = mergeCurrent(undefined, current, now)
     const atSkewLimit = fetchedAt - 30_000
     expect(readCurrent(atSkewLimit)?.context.fetchedAt).toBe(fetchedAt)
     expect(
@@ -54,7 +59,11 @@ test('B: a future Insula reading is not current and does not block a later valid
     fetchedAt = later
     usedPercent = 30
     await source.refresh(later)
-    const updated = mergeCurrent(stored && reload(stored), readCurrent(later))
+    const updated = mergeCurrent(
+      stored && reload(stored),
+      readCurrent(later),
+      later,
+    )
 
     expect({
       currentAccepted: current !== undefined,
@@ -82,10 +91,14 @@ test('an already stored future Insula reading does not beat a current reading', 
     }),
   )
 
-  const updated = mergeQuotaObservation(stored, {
-    checkedAt: now,
-    readings: [{ label: 'primary', usedPercent: 30 }],
-  })
+  const updated = mergeQuotaObservation(
+    stored,
+    {
+      checkedAt: now,
+      readings: [{ label: 'primary', usedPercent: 30 }],
+    },
+    now,
+  )
 
   expect(updated.limits[0]).toEqual(reading('primary', 30, { checkedAt: now }))
 })

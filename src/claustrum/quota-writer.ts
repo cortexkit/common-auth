@@ -21,6 +21,8 @@ export type VaultQuotaPublication = {
   accountIdentity?: string
   receipt?: QuotaReceipt
   observation: QuotaObservation
+  // The publishing caller's wall clock; the commit timer is monotonic.
+  now: () => number
 }
 
 type Field = QuotaField<VaultQuotaPublication>

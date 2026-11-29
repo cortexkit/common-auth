@@ -1332,18 +1332,22 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     attempt: QuotaReceipt,
   ): Promise<boolean> {
     this.#assertOpen()
-    return recordVaultQuota(this.#options.rosterPath, {
-      routeId,
-      observation,
-      credentialId: attempt.credentialId,
-      accountIdentitySource: attempt.accountIdentitySource,
-      ...(attempt.accountIdentity !== undefined && {
-        accountIdentity: attempt.accountIdentity,
-      }),
-      ...(attempt.expectedAccountIdentity !== undefined && {
-        expectedAccountIdentity: attempt.expectedAccountIdentity,
-      }),
-    })
+    return recordVaultQuota(
+      this.#options.rosterPath,
+      {
+        routeId,
+        observation,
+        credentialId: attempt.credentialId,
+        accountIdentitySource: attempt.accountIdentitySource,
+        ...(attempt.accountIdentity !== undefined && {
+          accountIdentity: attempt.accountIdentity,
+        }),
+        ...(attempt.expectedAccountIdentity !== undefined && {
+          expectedAccountIdentity: attempt.expectedAccountIdentity,
+        }),
+      },
+      this.#options.now,
+    )
   }
 
   /**
@@ -1359,11 +1363,11 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     observation: QuotaObservation,
   ): Promise<boolean> {
     this.#assertOpen()
-    return recordVaultAccountQuota(this.#options.rosterPath, {
-      routeId,
-      accountIdentity,
-      observation,
-    })
+    return recordVaultAccountQuota(
+      this.#options.rosterPath,
+      { routeId, accountIdentity, observation },
+      this.#options.now,
+    )
   }
 
   close(): void {

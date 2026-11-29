@@ -904,6 +904,7 @@ export async function recordVaultQuota(
     routeId: string
     observation: QuotaObservation
   },
+  now: () => number = Date.now,
 ): Promise<boolean> {
   const { routeId, observation, ...receipt } = input
   return enqueueFencedVaultQuota(path, {
@@ -911,6 +912,7 @@ export async function recordVaultQuota(
     observation,
     accountIdentity: receipt.accountIdentity,
     receipt,
+    now,
   })
 }
 
@@ -943,8 +945,9 @@ export function recordVaultAccountQuota(
     accountIdentity: string
     observation: QuotaObservation
   },
+  now: () => number = Date.now,
 ): Promise<boolean> {
-  return enqueueFencedVaultQuota(path, input)
+  return enqueueFencedVaultQuota(path, { ...input, now })
 }
 
 /** Apply the same identity fence to memory overlays and durable quota batches. */
@@ -976,7 +979,7 @@ export function applyVaultRowQuota(
       ? 'hold'
       : 'refuse'
   if (fence === 'refuse') return undefined
-  const quota = mergeQuotaObservation(row.quota, input.observation)
+  const quota = mergeQuotaObservation(row.quota, input.observation, input.now())
   // Binding remembers which account this credential proved, without claiming
   // that the vault's discovery has named that account yet.
   const bound =

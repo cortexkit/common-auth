@@ -194,7 +194,7 @@ test('current insula quota skips the own poll and retains source reading time', 
     checkedAt: NOW,
     readings: [{ label: 'session', usedPercent: 90 }],
   })
-  expect(mergeQuotaObservation(merged, reading)).toEqual(merged)
+  expect(mergeQuotaObservation(merged, reading, NOW)).toEqual(merged)
 })
 
 async function lookupScenario(response: Record<string, unknown>) {
