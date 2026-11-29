@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdir, readFile, rename, rm, symlink } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import * as enrollmentClient from '@cortexkit/claustrum-client'
+import { parse } from 'jsonc-parser'
 import {
   ClaustrumEnrollmentManager,
   hostEnrollmentPaths,
@@ -227,6 +236,94 @@ describe('setup ordered process checks', () => {
     expect(events).toEqual(['start', 'end', 'start', 'end'])
   })
 
+  test.each(['before', 'after'])(
+    'setup through a real path waits for the alias holder %s profile creation',
+    async (start: string) => {
+      const { p, io, root } = await fixture([])
+      const parent = join(root, 'profiles')
+      const alias = join(root, 'profiles-link')
+      const realProfile = join(parent, 'new-profile')
+      const aliasProfile = join(alias, 'new-profile')
+      await mkdir(parent)
+      await symlink(parent, alias, 'junction')
+      expect(existsSync(aliasProfile)).toBe(false)
+
+      const holderPaused = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const contenderEntered = Promise.withResolvers<void>()
+      const contenderWaiting = Promise.withResolvers<void>()
+      const events: string[] = []
+      const pause = async () => {
+        holderPaused.resolve()
+        await release.promise
+      }
+      const args = ['--yes', '--login', '--opencode=2']
+      const holder = runSetup(
+        {
+          ...p,
+          async beforeRegister() {
+            events.push('holder enters')
+            if (start === 'before') await pause()
+          },
+          async migrate() {
+            if (start === 'after') await pause()
+            events.push('holder leaves')
+          },
+        },
+        args,
+        {
+          ...io,
+          env: { ...io.env, OPENCODE_CONFIG_DIR: aliasProfile },
+          fs: { ...io.fs, isDirectory: (file) => file === aliasProfile },
+        },
+      )
+
+      let contender: ReturnType<typeof runSetup> | undefined
+      try {
+        await Promise.race([holderPaused.promise, holder])
+        expect(events).toEqual(['holder enters'])
+        expect(existsSync(realProfile)).toBe(start === 'after')
+        contender = runSetup(
+          {
+            ...p,
+            async beforeRegister() {
+              events.push('contender enters')
+              contenderEntered.resolve()
+            },
+            async migrate() {
+              events.push('contender leaves')
+            },
+          },
+          args,
+          {
+            ...io,
+            terminal: terminal(),
+            env: { ...io.env, OPENCODE_CONFIG_DIR: realProfile },
+            fs: { ...io.fs, isDirectory: (file) => file === realProfile },
+            async wait() {
+              contenderWaiting.resolve()
+              await holder
+            },
+          },
+        )
+        await Promise.race([
+          contenderEntered.promise,
+          contenderWaiting.promise,
+          contender,
+        ])
+      } finally {
+        release.resolve()
+        await Promise.all([holder, contender])
+      }
+      expect(events).toEqual([
+        'holder enters',
+        'holder leaves',
+        'contender enters',
+        'contender leaves',
+      ])
+    },
+  )
+
   test('a held profile lock refuses setup after five seconds without writing host files', async () => {
     const events: string[] = []
     const { p, io } = await fixture(events)
@@ -394,6 +491,67 @@ describe('setup ordered process checks', () => {
     ])
     assertGuarded(events)
   })
+
+  test.each(['existing', 'missing'])(
+    'OpenCode registration preserves an external write to a previously %s config',
+    async (initial: string) => {
+      const { p, io } = await fixture([])
+      const directory = io.env.OPENCODE_CONFIG_DIR
+      const file = join(directory, 'opencode.jsonc')
+      const editorConfig = '{"model":"example/editor-model"}\n'
+      await mkdir(directory)
+      if (initial === 'existing')
+        await writeFile(file, '{"model":"example/original-model"}\n')
+
+      let registering = false
+      let snapshotExists: boolean | undefined
+      let editorWrote = false
+      p.beforeRegister = async () => {
+        registering = true
+      }
+      const fs: SetupIO['fs'] = {
+        ...io.fs,
+        exists(path) {
+          const exists = existsSync(path)
+          if (registering && path === file) snapshotExists ??= exists
+          return exists
+        },
+        readText: (path) => readFileSync(path, 'utf8'),
+      }
+      io.fence.listRunningHosts = async () => {
+        if (snapshotExists !== undefined && !editorWrote) {
+          await writeFile(file, editorConfig, {
+            flag: initial === 'existing' ? 'w' : 'wx',
+          })
+          editorWrote = true
+        }
+        return []
+      }
+
+      const completed = await runSetup(
+        p,
+        ['--yes', '--login', '--opencode=2'],
+        {
+          ...io,
+          fs,
+        },
+      ).then(
+        () => true,
+        () => false,
+      )
+
+      expect(snapshotExists).toBe(initial === 'existing')
+      expect(editorWrote).toBe(true)
+      const final = await readFile(file, 'utf8')
+      if (completed) {
+        const config = parse(final)
+        expect(config).toMatchObject({ model: 'example/editor-model' })
+        expect(config.plugins).toContain('@cortexkit/opencode-test-auth@1.2.3')
+      } else {
+        expect(final).toBe(editorConfig)
+      }
+    },
+  )
 
   test('OpenCode plus Pi checks every callback and each host registration', async () => {
     const events: string[] = []
