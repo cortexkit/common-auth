@@ -13,6 +13,7 @@ import {
   applyLimitsCommands,
   createLimitsNamespace,
   pruneLimitsNamespace,
+  timedMarkKeyId,
 } from './namespace.js'
 import type {
   LimitsPersistenceOutcome,
@@ -154,6 +155,16 @@ function schemaRegistry(): SchemaRegistry {
 
 function opId(command: { producerId: string; operationId: string }): string {
   return JSON.stringify([command.producerId, command.operationId])
+}
+
+type MarkCommand = Extract<LimitsCommand, { type: 'mark' }>
+
+function markKey(command: MarkCommand): string {
+  return timedMarkKeyId({
+    account: command.binding.account,
+    scope: command.scope,
+    window: command.window,
+  })
 }
 
 class Runtime {
@@ -354,6 +365,7 @@ class Runtime {
       const command = this.journal.get(id)?.command
       if (command?.type !== 'mark') continue
       if (command.until <= now) {
+        this.dropSupersededRetries(id, command)
         this.failed.delete(id)
         this.journal.delete(id)
       } else if (Number.isFinite(command.until)) {
@@ -362,6 +374,41 @@ class Runtime {
     }
     if (!this.failed.size) this.retryAt = this.retryDelay = undefined
     return expiry
+  }
+
+  private dropSupersededRetries(id: string, command: MarkCommand): void {
+    // A longer max-until deadline is independent evidence and must survive.
+    if (command.mergeLaw === 'max-until') return
+    const key = markKey(command)
+    let beforeWinner = true
+    // Expiry ends a single-winner mark's hold, not its evidence order. Remove
+    // the pending marks it already superseded, or deleting the expired winner
+    // alone would make an older hold active again when the journal is replayed.
+    // Journal order is future commit order: it orders overwrite marks and
+    // breaks latest-evidence ties when their evidence timestamps are equal.
+    for (const [otherId, pending] of this.journal) {
+      if (otherId === id) {
+        beforeWinner = false
+        continue
+      }
+      const other = pending.command
+      if (
+        other.type !== 'mark' ||
+        other.mergeLaw !== command.mergeLaw ||
+        markKey(other) !== key
+      ) {
+        continue
+      }
+      const superseded =
+        command.mergeLaw === 'overwrite'
+          ? beforeWinner
+          : other.evidenceAt < command.evidenceAt ||
+            (other.evidenceAt === command.evidenceAt && beforeWinner)
+      if (superseded) {
+        this.failed.delete(otherId)
+        this.journal.delete(otherId)
+      }
+    }
   }
 
   retryPublication(batch: readonly Pending[]): void {

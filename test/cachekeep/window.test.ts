@@ -126,10 +126,10 @@ describe('CacheKeepManager window gating', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
-  test('with excluded getWindow: track() captures nothing and tick() does not fire', async () => {
+  test('with excluded getWindow: track() captures and tick() does not fire', async () => {
     const { mgr, send } = makeManager(clock, { getWindow: () => excluded })
     mgr.track({ sessionKey: 'sess-1', bodyText: body('test') })
-    expect(mgr.status().tracked).toBe(0)
+    expect(mgr.status().tracked).toBe(1)
     expect(mgr.status().window).toEqual(excluded)
     clock.advance(DUE_MS)
     await mgr.tick()
@@ -171,5 +171,22 @@ describe('CacheKeepManager window gating', () => {
     clock.advance(1000)
     await mgr.tick()
     expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  test('the next warm uses the newer body tracked while the window was closed', async () => {
+    let currentWindow = included
+    const { mgr, send } = makeManager(clock, { getWindow: () => currentWindow })
+    mgr.track({ sessionKey: 'sess-1', bodyText: body('A') })
+    expect(mgr.status().tracked).toBe(1)
+
+    currentWindow = excluded
+    clock.advance(500)
+    mgr.track({ sessionKey: 'sess-1', bodyText: body('B') })
+    currentWindow = included
+    clock.advance(DUE_MS)
+    await mgr.tick()
+
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]?.[0].body).toBe(body('B', { warm: true }))
   })
 })

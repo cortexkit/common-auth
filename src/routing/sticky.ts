@@ -6,6 +6,7 @@ import {
   budgetExhaustedResetAt,
   type ProjectedLimit,
   type ProjectedQuota,
+  parseResetAt,
   projectQuota,
 } from '../quota/projection.js'
 import {
@@ -139,7 +140,7 @@ export function decideStickyBreak(input: {
     // Keep checking the other windows before deciding whether to move the pin.
     if (
       typeof limit.resetsAt === 'string' &&
-      Date.parse(limit.resetsAt) <= input.now
+      parseResetAt(limit.resetsAt) <= input.now
     ) {
       continue
     }
@@ -182,7 +183,7 @@ export function sustainableWindowWeight(
   const spendable = Math.max(0, window.remainingPercent - reservePercent)
   if (spendable <= 0) return 0
   if (!window.resetsAt) return spendable
-  const resetMs = Date.parse(window.resetsAt)
+  const resetMs = parseResetAt(window.resetsAt)
   // A lapsed reset cannot yield a spend rate: the divisor would clamp to
   // MIN_RESET_HOURS and inflate the weight about sixty-fold on stale
   // information, so the un-rate-adjusted spendable capacity is used instead.

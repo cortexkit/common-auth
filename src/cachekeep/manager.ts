@@ -380,19 +380,9 @@ export class CacheKeepManager<M = undefined> {
       return { tracked: false, reason: 'body-exceeds-max-bytes' }
     }
 
-    const window = this.getWindow?.()
-    if (
-      !plan &&
-      window &&
-      !isWithinCacheKeepWindow(window, new Date(this.now()))
-    ) {
-      this.log?.debug('cachekeep track skipped (outside window)', {
-        sessionKey,
-        startHour: window.startHour,
-        endHour: window.endHour,
-      })
-      return { tracked: false, reason: 'outside-window' }
-    }
+    // The legacy window gates sending in isDue(), not capture. A request made
+    // outside the window is still the session's latest body and must pass the
+    // same plan, byte and target caps before replacing an older capture.
 
     // Delete before re-adding so a retracked session is also the most recent
     // in insertion order.

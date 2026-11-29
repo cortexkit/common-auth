@@ -540,6 +540,83 @@ test('publication retries back off, warn once and stop retrying each mark at its
   ])
 })
 
+test('a failed publication does not revive an older hold after newer evidence expires', async () => {
+  const f = fixture()
+  const owner = await f.acquire()
+  const olderUntil = 10 * 60_000
+  const newerUntil = 2000
+  const deadlines = (snapshot: LimitsPersistenceSnapshot['snapshot']) =>
+    snapshot.marks.flatMap(({ entries }) => entries.map(({ until }) => until))
+  const activeDeadlines = () =>
+    deadlines(owner.snapshot).filter((until) => until > f.clock.now())
+
+  expect(f.durable().marks).toHaveLength(0)
+  f.state.failWrite = true
+  owner.enqueue({
+    ...f.mark(owner),
+    mergeLaw: 'latest-evidence',
+    until: olderUntil,
+  })
+  await f.clock.advance(100)
+  owner.enqueue({
+    ...f.mark(owner),
+    mergeLaw: 'latest-evidence',
+    until: newerUntil,
+  })
+  await f.clock.advance(1100)
+  expect(f.state.writes).toBe(1)
+  expect(f.durable().marks).toHaveLength(0)
+  expect(activeDeadlines()).toEqual([newerUntil])
+
+  await f.clock.advance(newerUntil + 1 - f.clock.now())
+  const activeAfterExpiry = activeDeadlines()
+  f.state.failWrite = false
+  await owner.flush()
+
+  expect({
+    activeAfterExpiry,
+    persistedOlderHold: deadlines(f.durable()).filter(
+      (until) => until === olderUntil,
+    ),
+  }).toEqual({ activeAfterExpiry: [], persistedOlderHold: [] })
+})
+
+for (const mergeLaw of ['overwrite', 'max-until'] as const) {
+  test(`${mergeLaw} retry expiry preserves its merge law's older-mark behavior`, async () => {
+    const f = fixture()
+    const owner = await f.acquire()
+    const olderUntil = 10 * 60_000
+    const newerUntil = 2000
+    const deadlines = (snapshot: LimitsPersistenceSnapshot['snapshot']) =>
+      snapshot.marks.flatMap(({ entries }) => entries.map(({ until }) => until))
+    const activeDeadlines = () =>
+      deadlines(owner.snapshot).filter((until) => until > f.clock.now())
+
+    f.state.failWrite = true
+    owner.enqueue({ ...f.mark(owner), mergeLaw, until: olderUntil })
+    await f.clock.advance(100)
+    owner.enqueue({ ...f.mark(owner), mergeLaw, until: newerUntil })
+    await f.clock.advance(1100)
+    await f.clock.advance(newerUntil + 1 - f.clock.now())
+    const activeAfterExpiry = activeDeadlines()
+    f.state.failWrite = false
+    await owner.flush()
+
+    // Single-winner laws expire the winner without reviving losers; max-until
+    // keeps a longer deadline because it is independent evidence.
+    const expectedOlder = mergeLaw === 'max-until' ? [olderUntil] : []
+    expect({
+      activeAfterExpiry,
+      persistedOlderHold: deadlines(f.durable()).filter(
+        (until) => until === olderUntil,
+      ),
+    }).toEqual({
+      activeAfterExpiry: expectedOlder,
+      persistedOlderHold: expectedOlder,
+    })
+  })
+}
+
 test('active reader excludes A within 1000 ms plus latency, stops after 5 s idle, and reloads on resume', async () => {
   const f = fixture(),
     writer = await f.acquire(),

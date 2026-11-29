@@ -13,10 +13,11 @@
 // Like the rest of this module it reads no clock: `now` is a parameter.
 
 import { ALL_SCOPE, type QuotaCredits } from './map.js'
-import type {
-  ProjectedLimit,
-  ProjectedQuota,
-  QuotaGroup,
+import {
+  type ProjectedLimit,
+  type ProjectedQuota,
+  parseResetAt,
+  type QuotaGroup,
 } from './projection.js'
 
 /** A reading older than this is marked with its age. */
@@ -143,7 +144,7 @@ function resetDetails(
   checkedAt: number,
   now: number,
 ): { resetIn?: string; resetSinceReading: boolean } {
-  const at = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt)
+  const at = resetsAt === undefined ? Number.NaN : parseResetAt(resetsAt)
   return {
     ...(Number.isFinite(at) && at > now
       ? { resetIn: shortSpan(at - now) }

@@ -188,7 +188,7 @@ export interface ExhaustionReset {
 const zoneLessReset =
   /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/i
 
-function parseResetAt(value: string): number {
+export function parseResetAt(value: string): number {
   // Provider reset times without an offset are UTC, like zone-less
   // Retry-After dates. The machine's time zone must not affect exhaustion.
   const text = value.trim()

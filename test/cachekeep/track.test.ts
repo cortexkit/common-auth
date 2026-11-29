@@ -136,7 +136,7 @@ describe('CacheKeepManager.track', () => {
     expect(sessions(capped)).toEqual(['newer'])
   })
 
-  test('sustain leaves the configured clock window in control of capture and warming', async () => {
+  test('sustain leaves the configured clock window in control of warming only', async () => {
     let window: { startHour: number; endHour: number } | undefined
     const { mgr, send } = makeManager(clock, {
       getSustain: () => true,
@@ -150,9 +150,15 @@ describe('CacheKeepManager.track', () => {
     }
 
     expect(
-      mgr.track({ sessionKey: 'blocked-by-window', bodyText: body('new') }),
-    ).toEqual({ tracked: false, reason: 'outside-window' })
-    expect(sessions(mgr)).toEqual(['captured-before-window'])
+      mgr.track({
+        sessionKey: 'captured-outside-window',
+        bodyText: body('new'),
+      }),
+    ).toEqual({ tracked: true })
+    expect(sessions(mgr)).toEqual([
+      'captured-before-window',
+      'captured-outside-window',
+    ])
 
     clock.advance(TTL_MS - LEAD_MS + 1)
     await mgr.tick()

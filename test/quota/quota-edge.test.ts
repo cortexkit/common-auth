@@ -3,8 +3,9 @@ import {
   budgetExhaustedResetAt,
   futureResetAt,
   projectQuota,
+  quotaWindowParts,
 } from '../../src/quota/index.js'
-import { quotaMap, spentBudget } from './helpers.js'
+import { quotaMap, reading, spentBudget } from './helpers.js'
 
 describe('quota edge cases', () => {
   test('projects remaining budget percent from used percent alone', () => {
@@ -40,5 +41,22 @@ describe('quota edge cases', () => {
       undefined,
       undefined,
     ])
+  })
+
+  test('formats a zone-less reset as UTC', () => {
+    const now = Date.parse('2026-11-29T11:00:00Z')
+    const projected = projectQuota(
+      quotaMap([
+        reading('primary', 50, {
+          windowMinutes: 300,
+          resetsAt: '2026-11-29T12:00:00',
+        }),
+      ]),
+    )
+
+    expect(quotaWindowParts(projected, { now }).windows[0]).toMatchObject({
+      resetIn: '1h',
+      resetSinceReading: false,
+    })
   })
 })

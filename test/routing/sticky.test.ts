@@ -164,6 +164,16 @@ describe('sustainableWindowWeight', () => {
     ).toBe(30)
   })
 
+  test('reads a zone-less reset as UTC when weighting capacity', () => {
+    const at = Date.parse('2026-11-29T11:00:00Z')
+    const reset = '2026-11-29T12:00:00'
+    const weight = (resetsAt: string) =>
+      sustainableWindowWeight({ remainingPercent: 40, resetsAt }, 0, at)
+
+    expect(weight(`${reset}Z`)).toBe(40)
+    expect(weight(reset)).toBe(40)
+  })
+
   test('returns zero at the reserve threshold', () => {
     expect(sustainableWindowWeight({ remainingPercent: 10 }, 10, now)).toBe(0)
   })
@@ -207,6 +217,17 @@ describe('decideStickyBreak', () => {
       action: 'migrate',
       window: { scope: 'all', label: 'secondary' },
     })
+  })
+
+  test('retains a pin after a reset timestamp with no offset has passed in UTC', () => {
+    const now = Date.parse('2026-11-29T13:00:00Z')
+    const reset = '2026-11-29T12:00:00'
+    const action = (resetsAt: string) =>
+      decideStickyBreak({ quota: quota(0, now, resetsAt), status: 503, now })
+        .action
+
+    expect(action(`${reset}Z`)).toBe('retain')
+    expect(action(reset)).toBe('retain')
   })
 
   test.each([
