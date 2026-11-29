@@ -157,6 +157,9 @@ export type CacheKeepTrackResult =
       tracked: false
       reason:
         | 'body-exceeds-max-bytes'
+        // No longer returned: a request outside the clock window is captured,
+        // and only its warms wait for the window. Kept so existing callers that
+        // compare against it still compile.
         | 'outside-window'
         | 'unsupported'
         | 'session-ended'
@@ -260,8 +263,9 @@ function positive(value: number | undefined, fallback: number): number {
  * cache lifetime ends (`cacheExpiresAt`, set by its capture or its last
  * successful warm), whatever else holds, because replaying a history whose
  * cache has expired rebuilds a cold cache instead of keeping a warm one
- * alive; the clock window gates capture and warming (targets captured earlier
- * survive outside it until their lifetime ends); idle caps prune a target its
+ * alive; the clock window gates warming only (a request made outside it still
+ * replaces the session's capture, and that capture warms once the window
+ * reopens if its lifetime has not ended); idle caps prune a target its
  * session stopped using (`sustain` lifts only the main-session idle cap, not
  * the lifetime); the target-count and byte caps evict the least recently
  * touched target; a per-target warm cap retires short-lived sessions; and a

@@ -761,7 +761,7 @@ The cachekeep and dump rows come from openai-auth `main` at b7ceb56 (`packages/o
 | cachekeep | A main session idle past maxIdleWarmMs is pruned | openai cachekeep | prunes targets past maxIdleWarmMs from last real request |
 | cachekeep | Sustain is read at runtime and lifts main idle pruning only while on | openai cachekeep | sustain toggles main idle pruning at runtime without recreating the manager |
 | cachekeep | Sustain leaves the target-count and byte caps evicting | openai cachekeep | sustain bypasses idle pruning but leaves maxTargets and maxBytes eviction active |
-| cachekeep | Sustain leaves the clock window gating capture and warming | openai cachekeep | sustain leaves the configured clock window in control of capture and warming |
+| cachekeep | Sustain leaves the clock window gating warming | openai cachekeep | sustain leaves the configured clock window in control of warming only |
 | cachekeep | The target-count cap (default 32) evicts the least recently touched | openai cachekeep | caps Map size at default maxTargets (32) |
 | cachekeep | The byte cap (default 8 MiB) refuses an oversized body and evicts by recency | openai cachekeep | caps total bytes at default maxBytes |
 | cachekeep | An oversized body is refused without evicting unrelated targets | openai cachekeep | rejects an oversized body without evicting unrelated targets |
@@ -791,7 +791,8 @@ The cachekeep and dump rows come from openai-auth `main` at b7ceb56 (`packages/o
 | cachekeep | An overnight window includes hours from its start through midnight to before its end | openai cachekeep | overnight wrap (22-6): inside hours |
 | cachekeep | An overnight window excludes the daytime hours | openai cachekeep | overnight wrap (22-6): outside hours |
 | cachekeep | Without a window the manager captures and warms at any hour | openai cachekeep | without getWindow: behavior is identical to the pre-window manager (unchanged legacy path) |
-| cachekeep | Outside the window nothing is captured or warmed | openai cachekeep | with excluded getWindow: track() captures nothing and tick() does not fire |
+| cachekeep | Outside the window a request is captured but not warmed | new (neither copy) | with excluded getWindow: track() captures and tick() does not fire |
+| cachekeep | A request made while the window is closed replaces the older capture and warms when it reopens | new (neither copy) | the next warm uses the newer body tracked while the window was closed |
 | cachekeep | Inside the window capture and warming proceed | openai cachekeep | with included getWindow: track() captures and tick() fires normally |
 | cachekeep | A tick outside the window creates nothing and sends nothing | openai cachekeep | tick() before any capture with excluded window: no targets created, fetch not called |
 | cachekeep | Targets captured inside the window survive outside it and warm when it reopens | openai cachekeep | changing getWindow at runtime affects only subsequent track/tick calls (existing targets survive outside-window) |
