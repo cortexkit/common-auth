@@ -904,7 +904,7 @@ function replayStagedAdd(
 
 function checkStrictIdentity(
   rt: StoreRuntime,
-  operation: 'add' | 'replace',
+  operation: 'add' | 'replace' | 'rotate',
   id: string,
   identity: string | undefined,
 ): void {
@@ -1140,9 +1140,10 @@ export async function addRow(
                 'id-exists',
                 `row ${id} already holds a credential`,
               )
-            // Completing a credential-less row keeps its epoch, identity and
-            // quota; when stamps are required those belong to no proved
-            // credential, so the row must be replaced instead.
+            // Completing an ordinary credential-less row keeps its epoch,
+            // identity and quota; a corrupt row taking a different secret
+            // starts a new epoch below. When stamps are required those records
+            // belong to no proved credential, so the row must be replaced.
             requireBound('add', existing)
             if (existing.type !== credential.type)
               throw refusal(
@@ -1165,8 +1166,41 @@ export async function addRow(
                 credentialEpoch: 1,
                 needsFirstReading: credential.type === 'oauth',
               })
+            let credentialEpoch = existing.credentialEpoch ?? 1
+            const legacyCredentialChanged =
+              tx.rosterRow(id)?.corrupt === true &&
+              credential.type === 'oauth' &&
+              tx.stateAccount(id)?.refresh !== credential.refresh
+            let replacementBinding: CredentialBinding | undefined
+            if (legacyCredentialChanged) {
+              // A corrupt row hides its credential, so compare the incoming
+              // secret with the state copy before overwriting it. A different
+              // secret starts a new epoch as replace does: retaining the old
+              // reading would admit it on another credential's known quota
+              // while its own quota is still unknown. Re-adding the same
+              // secret keeps both the epoch and its reading.
+              const priorEpoch = tx.entry(id)?.credentialEpoch
+              credentialEpoch =
+                (typeof priorEpoch === 'number' ? priorEpoch : 1) + 1
+              if (!isCredentialEpoch(credentialEpoch))
+                throw refusal(
+                  'add',
+                  id,
+                  'invalid-row',
+                  `row ${id}'s credential epoch cannot advance past ${Number.MAX_SAFE_INTEGER}; remove the row and add the new credential as a new row`,
+                )
+              replacementBinding = {
+                ...(existing.identity !== undefined
+                  ? { identity: existing.identity }
+                  : {}),
+              }
+              bindReplacement(tx, id, credentialEpoch, replacementBinding)
+            }
             const prepared = planRotationIn(rt, tx, id, credential, {
               clearErrors: true,
+              ...(replacementBinding !== undefined
+                ? { binding: replacementBinding }
+                : {}),
               ...(incoming !== undefined
                 ? { providerState: { kind: 'set', value: incoming } }
                 : {}),
@@ -1179,7 +1213,7 @@ export async function addRow(
               id,
               outcome: 'completed',
               credential: stored,
-              credentialEpoch: existing.credentialEpoch ?? 1,
+              credentialEpoch,
             }
           }
           // An id the pool held before starts past every epoch it held, so
@@ -1436,6 +1470,7 @@ export async function rotateRow(
     options.onFailure,
     async (locks, progress) => {
       checkInput('rotate', id, credential)
+      checkStrictIdentity(rt, 'rotate', id, input.identity)
       validateAttribution('rotate', id, options.attribution)
       const incoming =
         input.providerState === undefined

@@ -72,3 +72,20 @@ test('B: a future Insula reading is not current and does not block a later valid
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('an already stored future Insula reading does not beat a current reading', () => {
+  const future = now + HOUR
+  const stored = reload(
+    mergeQuotaObservation(undefined, {
+      checkedAt: future,
+      readings: [{ label: 'primary', usedPercent: 80 }],
+    }),
+  )
+
+  const updated = mergeQuotaObservation(stored, {
+    checkedAt: now,
+    readings: [{ label: 'primary', usedPercent: 30 }],
+  })
+
+  expect(updated.limits[0]).toEqual(reading('primary', 30, { checkedAt: now }))
+})

@@ -5,6 +5,7 @@ import type { ClaustrumConnector } from '@cortexkit/claustrum-client'
 // import makes bundlers emit a separate chunk that a running host loses when
 // its dist folder is rebuilt underneath it.
 import { SubcClient } from '@cortexkit/subc-client'
+import { MAX_QUOTA_FUTURE_MS } from '../quota/merge.js'
 import { classifyVaultFailure } from './availability.js'
 import {
   type CompatibleClaustrumClientOptions,
@@ -261,14 +262,13 @@ export function insulaUsageTransport(
 
 const MINUTE = 60_000
 const MAX_AGE = 4 * MINUTE
-const MAX_FUTURE_MS = 30_000
 
 function readingTime(entry: InsulaUsageEntry, now: number): number | undefined {
   if (typeof entry.fetchedAt !== 'string') return undefined
   const fetchedAt = Date.parse(entry.fetchedAt)
   // Insula runs on the same machine. A time far ahead is bad data, and storing
   // it could make the quota merge discard subsequent valid observations.
-  if (Number.isFinite(fetchedAt) && fetchedAt <= now + MAX_FUTURE_MS)
+  if (Number.isFinite(fetchedAt) && fetchedAt <= now + MAX_QUOTA_FUTURE_MS)
     return fetchedAt
 }
 

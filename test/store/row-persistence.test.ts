@@ -90,7 +90,7 @@ test('add clears the legacy corrupt flag only when it completes the row', async 
     await store.add({ id: 'a', credential: oauth('value-c') }),
   ).toMatchObject({
     outcome: 'completed',
-    credentialEpoch: 1,
+    credentialEpoch: 2,
   })
   expect(await readRow(store)).toMatchObject({
     candidate: true,
@@ -113,6 +113,83 @@ test('strict replace refuses an empty identity before writing', async () => {
 
   expect(await s.bytes()).toEqual(before)
   expect(await readRow(store)).toMatchObject({ candidate: true })
+})
+
+test('adding a different OAuth credential to a corrupt row does not reuse its reading', async () => {
+  const store = s.open()
+  await store.add({ id: 'a', credential: oauth('value-a') })
+  await store.recordQuota('a', { credentialEpoch: 1 }, 'old-reading')
+  expect(await readRow(store)).toMatchObject({
+    needsFirstReading: false,
+    quota: { readings: ['old-reading'] },
+  })
+
+  const config = await s.config()
+  config.accounts[0].corrupt = true
+  await s.writeConfig(config)
+  expect(await readRow(store)).toMatchObject({ candidate: false })
+
+  await store.add({ id: 'a', credential: oauth('value-b') })
+
+  const row = await readRow(store)
+  expect(row).toMatchObject({
+    candidate: true,
+    credential: { type: 'oauth', refresh: 'value-b' },
+    credentialEpoch: 2,
+    needsFirstReading: true,
+  })
+  expect(row?.needsFirstReading ? undefined : row?.quota).toBeUndefined()
+  expect(row?.quota).toBeUndefined()
+})
+
+test('adding the same OAuth credential to a corrupt row keeps its reading', async () => {
+  const store = s.open()
+  await store.add({ id: 'a', credential: oauth('value-a') })
+  await store.recordQuota('a', { credentialEpoch: 1 }, 'old-reading')
+  const config = await s.config()
+  config.accounts[0].corrupt = true
+  await s.writeConfig(config)
+
+  await store.add({ id: 'a', credential: oauth('value-a') })
+
+  expect(await readRow(store)).toMatchObject({
+    candidate: true,
+    credential: { type: 'oauth', refresh: 'value-a' },
+    credentialEpoch: 1,
+    needsFirstReading: false,
+    quota: { readings: ['old-reading'] },
+  })
+})
+
+test('strict rotate refuses an empty first identity without changing either file', async () => {
+  const store = s.open({ requireCredentialStamps: true })
+  await store.add({ id: 'a', credential: oauth('value-a') })
+  const row = await readRow(store)
+  expect(row).toMatchObject({ candidate: true })
+  expect(row?.identity).toBeUndefined()
+  const before = await s.bytes()
+
+  const result = await store
+    .rotate('a', oauth('value-b'), { identity: '' })
+    .then(
+      () => ({ outcome: 'rotated' }),
+      (error: unknown) => {
+        if (!(error instanceof PoolOperationError)) throw error
+        return { outcome: error.kind, phase: error.phase }
+      },
+    )
+  const after = await s.bytes()
+
+  expect({
+    ...result,
+    configUnchanged: after.config === before.config,
+    stateUnchanged: after.state === before.state,
+  }).toEqual({
+    outcome: 'invalid-input',
+    phase: 'before-first-write',
+    configUnchanged: true,
+    stateUnchanged: true,
+  })
 })
 
 test('strict add refuses an empty identity before writing', async () => {

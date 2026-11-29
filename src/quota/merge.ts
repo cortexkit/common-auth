@@ -26,6 +26,9 @@ import {
   type QuotaMap,
 } from './map.js'
 
+/** Clock-skew allowance shared by Insula reads and stored quota merges. */
+export const MAX_QUOTA_FUTURE_MS = 30_000
+
 export interface ObservedReading {
   /** Defaults to `all`. */
   scope?: string
@@ -227,7 +230,17 @@ export function mergeQuotaObservation(
   }
   const applies = (key: string): boolean => {
     const existing = entries.get(key)
-    return existing === undefined || at >= entryTime(existing)
+    if (existing === undefined) return true
+    const storedAt = entryTime(existing)
+    // The observation time is the writer's now. A stored reading further than
+    // the skew allowance ahead of it is bad clock data left by an older version
+    // or another writer, not a fresher observation; letting it win would hide
+    // every real reading until that future time. Inside the allowance, the
+    // usual newer-or-equal rule still applies.
+    return (
+      (existing.kind === 'reading' && storedAt > at + MAX_QUOTA_FUTURE_MS) ||
+      at >= storedAt
+    )
   }
 
   const carried = new Set<string>()
