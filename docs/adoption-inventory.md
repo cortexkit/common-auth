@@ -1030,7 +1030,7 @@ The folder rule uses only absolute values:
 | --- | --- |
 | `file` | Required user-file path, resolved to an absolute path when the handle opens. |
 | `log` | Required logger with `warn` and `info`. |
-| `separateInstall` | Required boolean, decided by the plugin. When true, disables shared-file reads and watching, and refuses updates with `settings-unavailable`. `get` returns declared defaults; it does not read legacy settings for the plugin. |
+| `separateInstall` | Required boolean, decided by the plugin. When true, disables shared-file reads and watching, and refuses updates with `settings-unavailable`. `get` returns declared defaults (or `undefined` with `fallback: false`); it does not read legacy settings for the plugin. |
 | `createMissing` | Defaults to `false`. Allows `update` to create a missing folder/file; opening or reading never creates them. |
 | `lockTimeoutMs` | Write-lock timeout; defaults to 2,000 ms. |
 | `legacyProject` | Optional `(project: string) => LegacyProjectSource \| undefined`. A source is `{ path: string, read(text: string): unknown }`. Its reader returns an object keyed by setting name, not JSONC text. |
@@ -1038,7 +1038,7 @@ The folder rule uses only absolute values:
 | handle call | parameters | returns / refusals |
 | --- | --- | --- |
 | `read` | Optional `{ project?: string }`. | `Promise<void>`. Refreshes the user file and, when supplied, that project's file. Bad files become report entries, not content errors thrown to the caller. |
-| `get` | `(name, { host: string, model?: string, project?: string })`; the second argument is `GetOptions`. | `Promise<ValueOf<...>>` for the declared setting. Refreshes files first. An undeclared name throws `TypeError`. |
+| `get` | `(name, options)` with `GetOptions` (`host`, optional `model` and `project`); pass `fallback: false` to skip the declaration default. | `Promise<ValueOf<...>>`, or `Promise<ValueOf<...> \| undefined>` with `fallback: false`. Refreshes files first. An undeclared name throws `TypeError`. |
 | `report` | No arguments. | A copied `ReportEntry[]` for the user file and selected project sources read by this handle. |
 | `update` | `(edits: readonly SettingsEdit[] \| SettingsUpdatePlan, { host: string, model?: string })`. | `Promise<UpdateResult>`: `{ outcome: 'updated' \| 'unchanged' }`, or a refusal below. Writes only the user file. |
 | `watch` | `(onChange: () => void)`. | A disposer. Watches the user file through the shared preferences watcher (`./tui-prefs`), with polling recovery. It does not watch project files. Reads remain authoritative even if an event is missed. |
@@ -1052,11 +1052,18 @@ disallowed values are skipped before resolution. Objects fill fields recursively
 from lower files and the declaration default. Lists and records replace whole
 values. Returned values are copies, so mutating them cannot change later reads.
 
+Use `get(name, { host, fallback: false })` to distinguish an explicitly
+configured empty list (`[]`) from no usable configured value (`undefined`). The
+same precedence and validation apply, including any usable `default` key from a
+file. The declaration default is not used. If the configured levels don't
+complete an object, the result is `undefined`.
+
 For a host listed in `overrides.isolatedHosts`, only an override object's own
 entry for that host counts at each level. Plain values and `default` keys are
 skipped for that host without a report if valid. With no usable host entry in
-any participating file, the declaration default applies. Other hosts keep the
-usual read rules. The option does not change writes or the JSON Schema.
+any participating file, the declaration default applies unless `fallback: false`
+was passed. Other hosts keep the usual read rules. `isolatedHosts` does not
+change writes or the JSON Schema.
 
 Only a missing new project file triggers `legacyProject`. An unreadable or
 unparseable new project file does not. The legacy source follows the same project

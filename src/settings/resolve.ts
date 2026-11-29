@@ -58,16 +58,17 @@ function valueAtLevel(
 
 /** Snapshot validation has already removed unusable values and unknown fields. */
 function resolveValue(descriptor: ValueDescriptor, levels: unknown[]): unknown {
-  if (descriptor.kind !== 'object') {
-    return levels.find((value) => value !== undefined)
-  }
+  const first = levels.find((value) => value !== undefined)
+  if (descriptor.kind !== 'object' || first === undefined) return first
 
   const result: Record<string, unknown> = {}
   for (const [key, field] of Object.entries(descriptor.fields)) {
     const candidates = levels.map((value) =>
       isJsonObject(value) && Object.hasOwn(value, key) ? value[key] : undefined,
     )
-    defineSettingsKey(result, key, resolveValue(field, candidates))
+    const resolved = resolveValue(field, candidates)
+    if (resolved === undefined) return undefined
+    defineSettingsKey(result, key, resolved)
   }
   return result
 }
@@ -79,9 +80,27 @@ export function resolveSetting<
 >(
   definition: SettingsDefinition<S>,
   name: K,
-  options: GetOptions,
+  options: GetOptions & { readonly fallback?: true },
+  snapshots?: ResolutionSnapshots,
+): ValueOf<S[K]['value']>
+export function resolveSetting<
+  S extends Readonly<Record<string, SettingDeclaration>>,
+  K extends keyof S & string,
+>(
+  definition: SettingsDefinition<S>,
+  name: K,
+  options: GetOptions & { readonly fallback?: boolean },
+  snapshots?: ResolutionSnapshots,
+): ValueOf<S[K]['value']> | undefined
+export function resolveSetting<
+  S extends Readonly<Record<string, SettingDeclaration>>,
+  K extends keyof S & string,
+>(
+  definition: SettingsDefinition<S>,
+  name: K,
+  options: GetOptions & { readonly fallback?: boolean },
   snapshots: ResolutionSnapshots = {},
-): ValueOf<S[K]['value']> {
+): ValueOf<S[K]['value']> | undefined {
   if (!Object.hasOwn(definition.settings, name)) {
     throw new TypeError(`Undeclared setting: ${name}`)
   }
@@ -91,10 +110,10 @@ export function resolveSetting<
     levels.push(valueAtLevel(declaration, name, snapshots.project, options))
   }
   levels.push(valueAtLevel(declaration, name, snapshots.user, options))
-  levels.push(declaration.default)
+  if (options.fallback !== false) levels.push(declaration.default)
 
   // Clone even a whole-list or whole-record winner so callers cannot mutate it.
-  return structuredClone(resolveValue(declaration.value, levels)) as ValueOf<
-    S[K]['value']
-  >
+  return structuredClone(resolveValue(declaration.value, levels)) as
+    | ValueOf<S[K]['value']>
+    | undefined
 }

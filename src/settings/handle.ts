@@ -35,9 +35,19 @@ export interface SettingsHandle<
   >,
 > {
   read(options?: { readonly project?: string }): Promise<void>
+  /**
+   * Resolve configured levels without the declaration default, so an explicit
+   * empty list is distinguishable from no configured value. An object that the
+   * configured levels don't complete reads as no value (`undefined`).
+   */
   get<K extends keyof S & string>(
     name: K,
-    options: GetOptions,
+    options: GetOptions & { readonly fallback: false },
+  ): Promise<ValueOf<S[K]['value']> | undefined>
+  /** Resolve the setting, filling in missing values from the declaration default. */
+  get<K extends keyof S & string>(
+    name: K,
+    options: GetOptions & { readonly fallback?: true },
   ): Promise<ValueOf<S[K]['value']>>
   report(): ReportEntry[]
   update(
@@ -257,6 +267,33 @@ export function openSettings<
     projectLevels.set(path, selected)
   }
 
+  function get<K extends keyof S & string>(
+    name: K,
+    getOptions: GetOptions & { readonly fallback: false },
+  ): Promise<ValueOf<S[K]['value']> | undefined>
+  function get<K extends keyof S & string>(
+    name: K,
+    getOptions: GetOptions & { readonly fallback?: true },
+  ): Promise<ValueOf<S[K]['value']>>
+  async function get<K extends keyof S & string>(
+    name: K,
+    getOptions: GetOptions & { readonly fallback?: boolean },
+  ): Promise<ValueOf<S[K]['value']> | undefined> {
+    if (!Object.hasOwn(definition.settings, name)) {
+      throw new TypeError(`Undeclared setting: ${name}`)
+    }
+    await handle.read({ project: getOptions.project })
+    return resolveSetting(definition, name, getOptions, {
+      user: user?.snapshot,
+      project:
+        getOptions.project === undefined
+          ? undefined
+          : projects.get(
+              projectLevels.get(projectPath(getOptions.project)) ?? '',
+            )?.snapshot,
+    })
+  }
+
   const handle: SettingsHandle<S> = {
     async read({ project } = {}) {
       if (options.separateInstall) return
@@ -265,21 +302,7 @@ export function openSettings<
         ...(project === undefined ? [] : [readProject(project)]),
       ])
     },
-    async get(name, getOptions) {
-      if (!Object.hasOwn(definition.settings, name)) {
-        throw new TypeError(`Undeclared setting: ${name}`)
-      }
-      await handle.read({ project: getOptions.project })
-      return resolveSetting(definition, name, getOptions, {
-        user: user?.snapshot,
-        project:
-          getOptions.project === undefined
-            ? undefined
-            : projects.get(
-                projectLevels.get(projectPath(getOptions.project)) ?? '',
-              )?.snapshot,
-      })
-    },
+    get,
     report() {
       return structuredClone([
         ...(user?.entries ?? []),

@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  mock,
+  test,
+} from 'bun:test'
 import {
   mkdir,
   mkdtemp,
@@ -12,7 +20,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { defineSettings } from '../../src/settings/define.js'
-import { integer } from '../../src/settings/descriptors.js'
+import { integer, list, object } from '../../src/settings/descriptors.js'
 import { SettingsFs, setSettingsFsForTest } from '../../src/settings/fs.js'
 import {
   openSettings,
@@ -43,6 +51,18 @@ const definition = defineSettings({
       hosts: 'both',
       project: 'allowed',
       overrides: { host: true, isolatedHosts: ['pi'] },
+    },
+    cache_keep_window: {
+      value: list(integer()),
+      default: [],
+      hosts: 'both',
+      overrides: { host: true },
+    },
+    profile: {
+      value: object({ left: integer(), right: integer() }),
+      default: { left: 1, right: 2 },
+      hosts: 'both',
+      project: 'allowed',
     },
     private_value: { value: integer(), default: 20, hosts: 'both' },
   },
@@ -91,6 +111,85 @@ function entry(
 
 describe('settings levels', () => {
   test.each([
+    {
+      name: 'an explicit empty host list above a malformed default',
+      text: '{ "cache_keep_window": { "default": "bad", "opencode": [] } }',
+      hasConfiguredValue: true,
+      invalidDefault: true,
+    },
+    {
+      name: 'no configured level',
+      text: undefined,
+      hasConfiguredValue: false,
+      invalidDefault: false,
+    },
+    {
+      name: 'a malformed only level',
+      text: '{ "cache_keep_window": { "default": "bad" } }',
+      hasConfiguredValue: false,
+      invalidDefault: true,
+    },
+  ])(
+    'resolves $name without the declaration default',
+    async ({ text, hasConfiguredValue, invalidDefault }) => {
+      useFileReadCacheClock()
+      if (text !== undefined) await put(file, text)
+      const handle = openSettings(definition, {
+        file,
+        log: logger(),
+        separateInstall: false,
+      })
+      const configured = handle.get('cache_keep_window', {
+        ...host,
+        fallback: false,
+      })
+      expectTypeOf(configured).toEqualTypeOf<Promise<number[] | undefined>>()
+      if (hasConfiguredValue) expect(await configured).toEqual([])
+      else expect(await configured).toBeUndefined()
+      const declared = handle.get('cache_keep_window', host)
+      expectTypeOf(declared).toEqualTypeOf<Promise<number[]>>()
+      expect(await declared).toEqual([])
+      expect(handle.report()).toEqual(
+        invalidDefault
+          ? [
+              entry(
+                'user',
+                file,
+                ['cache_keep_window', 'default'],
+                'invalid-value',
+              ),
+            ]
+          : [],
+      )
+    },
+  )
+
+  test('merges object fields without the declaration default only if complete', async () => {
+    const advance = useFileReadCacheClock()
+    await put(file, '{ "profile": { "left": 3 } }')
+    const handle = openSettings(definition, {
+      file,
+      log: logger(),
+      separateInstall: false,
+    })
+    const getOptions = { ...host, project }
+    const configured = { ...getOptions, fallback: false } as const
+    expect(await handle.get('profile', configured)).toBeUndefined()
+    expect(await handle.get('profile', getOptions)).toEqual({
+      left: 3,
+      right: 2,
+    })
+
+    await put(projectFile, '{ "profile": { "right": 4 } }')
+    advance()
+    expect(await handle.get('profile', configured)).toEqual({
+      left: 3,
+      right: 4,
+    })
+    expect(handle.report()).toEqual([])
+  })
+
+  test.each([
     ['a scalar', 3],
     ['an override default', { default: 3 }],
   ] as const)(
@@ -103,6 +202,9 @@ describe('settings levels', () => {
         separateInstall: false,
       })
       expect(await handle.get('isolated_wait', { host: 'pi' })).toBe(10)
+      expect(
+        await handle.get('isolated_wait', { host: 'pi', fallback: false }),
+      ).toBeUndefined()
       expect(await handle.get('isolated_wait', host)).toBe(3)
       expect(await handle.get('wait', { host: 'pi' })).toBe(3)
       expect(handle.report()).toEqual([])
