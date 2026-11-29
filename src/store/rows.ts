@@ -1152,10 +1152,15 @@ export async function addRow(
                 'type-mismatch',
                 `row ${id} is a ${existing.type} row`,
               )
+            const legacyCredentialChanged =
+              tx.rosterRow(id)?.corrupt === true &&
+              credential.type === 'oauth' &&
+              tx.stateAccount(id)?.refresh !== credential.refresh
             if (
               identity !== undefined &&
               existing.identity !== undefined &&
-              identity !== existing.identity
+              identity !== existing.identity &&
+              !legacyCredentialChanged
             )
               throw identityMismatch('add', id)
             // A roster row without a credential (left by another writer, or
@@ -1167,10 +1172,6 @@ export async function addRow(
                 needsFirstReading: credential.type === 'oauth',
               })
             let credentialEpoch = existing.credentialEpoch ?? 1
-            const legacyCredentialChanged =
-              tx.rosterRow(id)?.corrupt === true &&
-              credential.type === 'oauth' &&
-              tx.stateAccount(id)?.refresh !== credential.refresh
             let replacementBinding: CredentialBinding | undefined
             if (legacyCredentialChanged) {
               // A corrupt row hides its credential, so compare the incoming
@@ -1189,9 +1190,13 @@ export async function addRow(
                   'invalid-row',
                   `row ${id}'s credential epoch cannot advance past ${Number.MAX_SAFE_INTEGER}; remove the row and add the new credential as a new row`,
                 )
+              // The supplied identity describes the new secret and may name a
+              // new account. Only an omitted identity inherits the old one;
+              // the epoch change above detaches either choice from old quota.
+              const replacementIdentity = identity ?? existing.identity
               replacementBinding = {
-                ...(existing.identity !== undefined
-                  ? { identity: existing.identity }
+                ...(replacementIdentity !== undefined
+                  ? { identity: replacementIdentity }
                   : {}),
               }
               bindReplacement(tx, id, credentialEpoch, replacementBinding)

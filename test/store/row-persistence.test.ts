@@ -142,6 +142,41 @@ test('adding a different OAuth credential to a corrupt row does not reuse its re
   expect(row?.quota).toBeUndefined()
 })
 
+test('adding a different OAuth credential and identity to a corrupt row starts a new account epoch', async () => {
+  const store = s.open()
+  await store.add({
+    id: 'a',
+    credential: oauth('value-a'),
+    identity: 'account-a',
+  })
+  await store.recordQuota(
+    'a',
+    { credentialEpoch: 1, identity: 'account-a' },
+    'old-reading',
+  )
+  const config = await s.config()
+  config.accounts[0].corrupt = true
+  await s.writeConfig(config)
+
+  expect(
+    await store.add({
+      id: 'a',
+      credential: oauth('value-b'),
+      identity: 'account-b',
+    }),
+  ).toMatchObject({ outcome: 'completed', credentialEpoch: 2 })
+
+  const row = await readRow(store)
+  expect(row).toMatchObject({
+    candidate: true,
+    credential: { type: 'oauth', refresh: 'value-b' },
+    identity: 'account-b',
+    credentialEpoch: 2,
+    needsFirstReading: true,
+  })
+  expect(row?.quota).toBeUndefined()
+})
+
 test('adding the same OAuth credential to a corrupt row keeps its reading', async () => {
   const store = s.open()
   await store.add({ id: 'a', credential: oauth('value-a') })
