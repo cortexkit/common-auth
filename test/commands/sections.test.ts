@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect } from 'bun:test'
 import { appendFile } from 'node:fs/promises'
 import type { CommandDialogPayload } from '../../src/commands/index.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import {
   apply,
@@ -19,7 +23,10 @@ let m: MenuScenario
 beforeEach(async () => {
   m = await menuScenario()
 })
-afterEach(() => m.cleanup())
+afterEach(() => {
+  resetFileReadCacheClock()
+  return m.cleanup()
+})
 
 function section(payload: CommandDialogPayload, id: string) {
   const found = payload.menu.sections.find((entry) => entry.id === id)
@@ -661,6 +668,7 @@ describe('command menu sections', () => {
   })
 
   it('reports unreadable settings instead of showing saved defaults', async () => {
+    const advance = useFileReadCacheClock()
     await m.store.updateSettings((settings) => {
       settings.routing = { mode: 'sticky-balanced' }
       settings.killswitch = { enabled: true }
@@ -672,6 +680,8 @@ describe('command menu sections', () => {
     expect(section(before, 'limits').lines).toContain('Killswitch on')
 
     await appendFile(m.s.configPath, '{')
+    // Another writer's edit becomes visible once the one-second recheck is due.
+    advance()
     expect(await m.store.readSettings()).toMatchObject({
       status: 'error',
       file: 'config',
