@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdir, readFile, rename, rm, symlink } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import * as enrollmentClient from '@cortexkit/claustrum-client'
 import {
   ClaustrumEnrollmentManager,
@@ -9,6 +9,7 @@ import {
 import type { ClaustrumEnrollmentConnection } from '../../src/claustrum/index.js'
 import { runSetup } from '../../src/setup/command.js'
 import * as configWrite from '../../src/setup/config-write.js'
+import { defaultSetupFileSystem } from '../../src/setup/detect.js'
 import { ProcessFenceViolationError } from '../../src/setup/process-fence.js'
 import { acquireSetupLock } from '../../src/setup/setup-lock.js'
 import type { SetupIO } from '../../src/setup/types.js'
@@ -144,13 +145,15 @@ async function fixture(events: string[], both = false) {
       },
     },
     fs: {
-      exists: () => true,
+      ...defaultSetupFileSystem,
+      exists: (file: string) =>
+        file === p.vault.connectionFile ||
+        (file.startsWith(`${root}${sep}`) &&
+          defaultSetupFileSystem.exists(file)),
       isFile: (file: string) => file === ck || (both && file === pi),
       isExecutable: (file: string) => file === ck || (both && file === pi),
       isDirectory: (file: string) =>
         file === join(root, 'opencode') || (both && file === join(root, 'pi')),
-      readText: () => '{}',
-      realpath: (file: string) => file,
     },
   } satisfies SetupIO
   return { p, io, root, connection }
@@ -226,6 +229,59 @@ describe('setup ordered process checks', () => {
     }
     expect(events).toEqual(['start', 'end', 'start', 'end'])
   })
+
+  test.each(['beforeRegister', 'migrate'] as const)(
+    'a setup through a symlinked parent holds the new profile lock during %s',
+    async (phase) => {
+      const { p, io, root } = await fixture([])
+      const parent = join(root, 'profiles')
+      const link = join(root, 'profile-link')
+      await mkdir(parent)
+      await symlink(parent, link, 'junction')
+      const real = join(parent, 'new', 'opencode')
+      const alias = join(link, 'new', 'opencode')
+      const holderEntered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const contenderState = Promise.withResolvers<'entered' | 'waiting'>()
+      p[phase] = async () => {
+        holderEntered.resolve()
+        await release.promise
+      }
+      const args = ['--yes', '--login', '--opencode=2']
+      const holder = runSetup(p, args, {
+        ...io,
+        env: { ...io.env, OPENCODE_CONFIG_DIR: alias },
+        fs: { ...io.fs, isDirectory: (file) => file === alias },
+      })
+      let contender: typeof holder | undefined
+      try {
+        await Promise.race([holderEntered.promise, holder])
+        expect(defaultSetupFileSystem.isDirectory(real)).toBe(
+          phase === 'migrate',
+        )
+        contender = runSetup(
+          { ...p, [phase]: async () => contenderState.resolve('entered') },
+          args,
+          {
+            ...io,
+            env: { ...io.env, OPENCODE_CONFIG_DIR: real },
+            fs: { ...io.fs, isDirectory: (file) => file === real },
+            terminal: terminal(),
+            async wait() {
+              contenderState.resolve('waiting')
+              await holder
+            },
+          },
+        )
+        expect(await Promise.race([contenderState.promise, contender])).toBe(
+          'waiting',
+        )
+      } finally {
+        release.resolve()
+        await Promise.all([holder, contender])
+      }
+    },
+  )
 
   test('a held profile lock refuses setup after five seconds without writing host files', async () => {
     const events: string[] = []

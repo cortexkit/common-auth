@@ -203,6 +203,77 @@ describe('setup config edit preservation', () => {
     ])
   })
 
+  test.each(['edited', 'created'] as const)(
+    'keeps an OpenCode config %s while checking host processes before rename',
+    async (change) => {
+      const root = await profile()
+      const file = join(root, 'opencode.jsonc')
+      if (change === 'edited') await writeFile(file, '{"model":"test/old"}')
+      const checkEntered = Promise.withResolvers<void>()
+      const releaseCheck = Promise.withResolvers<void>()
+      const setup = runSetup(
+        setupPlugin(root),
+        ['--yes', '--no-claustrum', '--opencode=2'],
+        {
+          home: root,
+          cwd: root,
+          env: { PATH: '', OPENCODE_CONFIG_DIR: root, XDG_STATE_HOME: root },
+          fence: {
+            async listRunningHosts() {
+              if ((await readdir(root)).some((name) => name.endsWith('.tmp'))) {
+                checkEntered.resolve()
+                await releaseCheck.promise
+              }
+              return []
+            },
+          },
+          terminal: terminal(),
+        },
+      )
+      try {
+        expect(
+          await Promise.race([checkEntered.promise, setup]),
+        ).toBeUndefined()
+        await writeFile(file, '{"model":"test/new"}')
+      } finally {
+        releaseCheck.resolve()
+        await setup
+      }
+      expect(parse(await readFile(file, 'utf8'))).toMatchObject({
+        model: 'test/new',
+        plugins: [entry],
+      })
+      expect(
+        (await readdir(root)).filter((name) => name.endsWith('.tmp')),
+      ).toEqual([])
+    },
+  )
+
+  test('refuses registration after a second save and leaves the last save intact', async () => {
+    const root = await profile()
+    const file = join(root, 'opencode.jsonc')
+    await writeFile(file, '{"model":"test/old"}')
+    const saves = ['{"model":"test/new"}', '{"model":"test/newer"}'] as const
+    let checks = 0
+    await expect(
+      registerOpenCode(
+        planOpenCodeRegistration(setupPlugin(root), '2', {
+          home: root,
+          env: { OPENCODE_CONFIG_DIR: root },
+        }),
+        async () => {
+          const save = saves[checks++]
+          if (save !== undefined) await writeFile(file, save)
+        },
+      ),
+    ).rejects.toThrow(
+      `OpenCode config ${file} changed during setup. Run setup again.`,
+    )
+    expect(checks).toBe(2)
+    expect(await readFile(file, 'utf8')).toBe(saves[1])
+    expect(await readdir(root)).toEqual(['opencode.jsonc'])
+  })
+
   test('refuses invalid config saved during beforeRegister before writing either config', async () => {
     const root = await profile()
     const file = join(root, 'opencode.jsonc')

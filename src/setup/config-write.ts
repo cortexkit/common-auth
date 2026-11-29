@@ -6,6 +6,7 @@ import { canonicalFilePath } from '../fs/canonical-file-path.js'
 
 interface ConfigWriteOptions {
   beforeRename?: () => Promise<void>
+  expectedSource?: Buffer | null
   platform?: string
   rename?: (from: string, to: string) => Promise<void>
   now?: () => number
@@ -13,12 +14,40 @@ interface ConfigWriteOptions {
   stageName?: () => string
 }
 
+async function sourceStillCurrent(
+  file: string,
+  target: string,
+  expected: Buffer | null,
+): Promise<boolean> {
+  // The editor may have redirected a symlink while the process check was running.
+  try {
+    if ((await canonicalFilePath(file, fs)) !== target) return false
+  } catch (error) {
+    if (
+      ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(
+        (error as NodeJS.ErrnoException).code ?? '',
+      )
+    )
+      return false
+    throw error
+  }
+  try {
+    if (expected !== null) return (await fs.readFile(target)).equals(expected)
+    await fs.lstat(target)
+    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      return expected === null
+    throw error
+  }
+}
+
 /** Ordinary host config inherits Windows ACLs and preserves an existing POSIX mode. */
 export async function writeHostConfigAtomic(
   file: string,
   content: string,
   options: ConfigWriteOptions = {},
-): Promise<void> {
+): Promise<'source-changed' | undefined> {
   const windows = (options.platform ?? process.platform) === 'win32'
   let target: string
   try {
@@ -59,6 +88,11 @@ export async function writeHostConfigAtomic(
     const started = now()
     for (let attempt = 0; ; attempt++) {
       await options.beforeRename?.()
+      if (
+        options.expectedSource !== undefined &&
+        !(await sourceStillCurrent(file, target, options.expectedSource))
+      )
+        return 'source-changed'
       try {
         await (options.rename ?? fs.rename)(stage, target)
         created = false

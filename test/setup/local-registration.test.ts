@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from 'node:fs/promises'
@@ -282,7 +283,10 @@ describe('setup local registration', () => {
       JSON.stringify({ plugins: [`${pkg}@1.2.3`] }),
     )
     const lockDir = join(state, 'cortexkit', 'setup-locks')
-    const key = createHash('sha256').update(config).digest('hex').slice(0, 16)
+    const key = createHash('sha256')
+      .update(join(await realpath(parent), 'opencode'))
+      .digest('hex')
+      .slice(0, 16)
     const p = plugin()
     p.beforeRegister = async () => {
       expect(await readdir(lockDir)).toEqual([key])

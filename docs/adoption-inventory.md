@@ -208,11 +208,17 @@ effects and before atomic config publication. Failed/malformed process inspectio
 a real run; a dry run only reports active hosts or inspection failure and proceeds
 with its no-mutation plan.
 
+Before replacing an OpenCode config, setup checks that its bytes (or absence)
+still match the registration plan. If the file has changed, setup plans again
+once; if it changes again, setup leaves the latest save in place and asks the
+operator to run setup again.
+
 For a real registration, setup holds a per-profile lease through `beforeRegister`,
 registration and migration. All plugins use the same lease at
 `<state>/cortexkit/setup-locks/<key>`, where `<key>` is the first 16 hex digits of
-the SHA-256 of the config folder's real path (or its resolved path if it doesn't
-exist yet). The state directory is `XDG_STATE_HOME` if set, otherwise
+the SHA-256 of the config folder's real path. For a new profile, setup resolves
+the nearest existing ancestor and appends the missing path components. The state
+directory is `XDG_STATE_HOME` if set, otherwise
 `~/.local/state` on Linux and macOS or `%LOCALAPPDATA%` on Windows. Keeping the
 lease in user state means the config folder's parent doesn't have to be private.
 Setup waits up to five seconds for a held lease before refusing. Dry runs do not
