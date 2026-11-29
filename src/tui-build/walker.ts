@@ -4,17 +4,39 @@ export interface ImportReference {
   end: number
 }
 
-/** Locate module strings without treating comments or ordinary strings as imports. */
+interface Token {
+  text: string
+  start: number
+  end: number
+  endsCondition: boolean
+}
+
+// This tokenizer handles the grammar subset used by our TUI sources. Bun's
+// scanImports does not give us the offsets needed to rewrite module strings.
+// If a dynamic import cannot be classified as a string literal, fail the build
+// rather than guessing which module to copy.
 export function parseImports(
   code: string,
   filename: string,
 ): ImportReference[] {
-  const tokens: { text: string; start: number; end: number }[] = []
+  const tokens: Token[] = []
   let position = 0
-  const push = (start: number) =>
-    tokens.push({ text: code.slice(start, position), start, end: position })
   const scan = (templateExpression = false): void => {
     let depth = 0
+    const conditions: boolean[] = []
+    let previous: Token | undefined
+    let beforePrevious: Token | undefined
+    const push = (start: number, endsCondition = false) => {
+      const token = {
+        text: code.slice(start, position),
+        start,
+        end: position,
+        endsCondition,
+      }
+      tokens.push(token)
+      beforePrevious = previous
+      previous = token
+    }
     while (position < code.length) {
       const start = position
       const character = code.charAt(position)
@@ -63,11 +85,12 @@ export function parseImports(
         }
         continue
       }
-      // A regex body can contain import-shaped text that is not executable code.
-      const previous = tokens.at(-1)?.text
+      // After a statement condition, a slash can start a regex statement.
+      // After an ordinary call or grouped expression, it represents division.
       if (
         character === '/' &&
         (!previous ||
+          previous.endsCondition ||
           [
             '=',
             '(',
@@ -81,7 +104,7 @@ export function parseImports(
             '!',
             '&&',
             '||',
-          ].includes(previous))
+          ].includes(previous.text))
       ) {
         position++
         let inClass = false
@@ -106,20 +129,28 @@ export function parseImports(
       }
       if (character === '{') depth++
       if (character === '}') depth--
+      if (character === '(')
+        conditions.push(
+          previous !== undefined &&
+            ['if', 'while', 'for', 'with'].includes(previous.text) &&
+            beforePrevious?.text !== '.',
+        )
+      const endsCondition = character === ')' && (conditions.pop() ?? false)
       if (/[\w$]/.test(character)) {
         position++
         while (position < code.length && /[\w$]/.test(code.charAt(position)))
           position++
       } else position++
-      push(start)
+      push(start, endsCondition)
     }
   }
   scan()
   const references: ImportReference[] = []
-  const add = (token: (typeof tokens)[number]) => {
-    if (!/^["']/.test(token.text)) return
+  const add = (token: Token) => {
+    if (!/^["']/.test(token.text)) return false
     const specifier = token.text.slice(1, -1).replace(/\\(['"\\])/g, '$1')
     references.push({ specifier, start: token.start, end: token.end })
+    return true
   }
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
@@ -146,9 +177,15 @@ export function parseImports(
       ['{', '*', 'type'].includes(next.text) ||
       token.text === 'import'
     ) {
+      // Keywords such as `from` can be binding names. The source follows a
+      // `from` outside the named bindings, immediately before a module string.
+      let inBindings = false
       for (let j = i + 1; j < tokens.length; j++) {
         const candidate = tokens[j]
         if (!candidate) continue
+        if (candidate.text === '{') inBindings = true
+        if (candidate.text === '}') inBindings = false
+        if (inBindings) continue
         if (
           candidate.text === ';' ||
           candidate.text === 'import' ||
@@ -157,8 +194,10 @@ export function parseImports(
           break
         if (candidate.text === 'from') {
           const source = tokens[j + 1]
-          if (source) add(source)
-          break
+          if (source && add(source)) {
+            i = j + 1
+            break
+          }
         }
       }
     }

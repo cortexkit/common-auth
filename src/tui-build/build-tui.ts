@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import {
@@ -191,11 +191,17 @@ export async function buildTui(
     }
     return `path:${portable(relative(entryDirectory, source))}`
   }
-  const sharedOwners = new Map<string, string>()
+  const selectorSource = fileURLToPath(
+    import.meta.resolve('@cortexkit/common-auth/tui'),
+  )
+  // Keep names based on source paths. Extension conversion can still give
+  // two files the same name, and the selector is also an output at the root.
+  const outputOwners = new Map([[result.selector, selectorSource]])
   const copied = new Map<string, string>()
   const relativeImport = (from: string, to: string) => {
-    const path = relative(dirname(from), to).split('\\').join('/')
-    return path.startsWith('.') ? path : `./${path}`
+    const path = portable(relative(dirname(from), to))
+    // A leading dot in a filename is not a relative module prefix.
+    return path.startsWith('../') ? path : `./${path}`
   }
   const visit = async (source: string, shared: boolean): Promise<string> => {
     source = realpathSync(source)
@@ -212,14 +218,12 @@ export async function buildTui(
         )
     if (name.startsWith('../'))
       throw new Error(`Entry dependency escapes source directory: ${source}`)
-    if (shared) {
-      const owner = sharedOwners.get(name)
-      if (owner !== undefined)
-        throw new Error(
-          `Shared module name ${name} is claimed by both ${owner} and ${source}`,
-        )
-      sharedOwners.set(name, source)
-    }
+    const owner = outputOwners.get(name)
+    if (owner !== undefined)
+      throw new Error(
+        `${shared ? 'Shared' : 'Output'} module name ${name} is claimed by both ${owner} and ${source}`,
+      )
+    outputOwners.set(name, source)
     copied.set(source, name)
     let code = await readFile(source, 'utf8')
     if (transform && /\.[jt]sx$/.test(source))
@@ -258,9 +262,16 @@ export async function buildTui(
           `${base}.tsx`,
           `${base}.js`,
           join(base, 'index.ts'),
+          join(base, 'index.tsx'),
           join(base, 'index.js'),
         ]
-        const target = candidates.find(existsSync)
+        // The base may be a directory. Only a file can end the search, so
+        // continue to the index candidates instead of trying to read the folder.
+        const target = candidates.find(
+          (path) =>
+            existsSync(path) &&
+            statSync(path, { throwIfNoEntry: false })?.isFile(),
+        )
         if (!target)
           throw new Error(`Missing relative import in ${source}: ${specifier}`)
         specifier = relativeImport(name, await visit(target, shared))
@@ -279,7 +290,8 @@ export async function buildTui(
       )
     const output = join(destination, name)
     await mkdir(dirname(output), { recursive: true })
-    await writeFile(output, code)
+    // The filesystem may equate names that are distinct map keys.
+    await writeFile(output, code, { flag: 'wx' })
     for (const reference of parseImports(code, source)) {
       if (isBareSpecifier(reference.specifier))
         result.externals.add(reference.specifier)
@@ -289,12 +301,10 @@ export async function buildTui(
     return name
   }
   await visit(entry, false)
-  const selectorSource = fileURLToPath(
-    import.meta.resolve('@cortexkit/common-auth/tui'),
-  )
   await writeFile(
     join(destination, result.selector),
     await readFile(selectorSource),
+    { flag: 'wx' },
   )
   result.emitted.push(result.selector)
   result.sources.push(selectorSource)
