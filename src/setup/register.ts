@@ -14,7 +14,10 @@ import {
 
 import { SetupCommandError } from './command-error.js'
 import { defaultCommandRunner, runResolvedCommand } from './command-runner.js'
-import { writeHostConfigAtomic } from './config-write.js'
+import {
+  readHostConfigSnapshot,
+  writeHostConfigAtomic,
+} from './config-write.js'
 import { defaultSetupFileSystem } from './detect.js'
 import { setupPaths } from './paths.js'
 import { SetupProcessGuard } from './process-guard.js'
@@ -29,6 +32,7 @@ export interface PlannedWrite {
   path: string
   content: string
   changed: boolean
+  expectedSnapshot?: Buffer | null
   existingLocalEntries?: string[]
   existingNpmEntries?: string[]
 }
@@ -284,15 +288,18 @@ function readConfig(
 ) {
   if (!fs.exists(file)) return undefined
   let before: string
+  let diskSnapshot: Buffer | null
   try {
-    before = fs.readText(file)
+    diskSnapshot = readHostConfigSnapshot(file)
+    if (diskSnapshot === null && fs === defaultSetupFileSystem) return undefined
+    before = diskSnapshot?.toString('utf8') ?? fs.readText(file)
   } catch (cause) {
     throw new Error(
       `Unable to read OpenCode config ${file}. Make sure the file is readable, then rerun setup.`,
       { cause },
     )
   }
-  return { file, before, config: pluginConfig(before, key, file) }
+  return { file, before, diskSnapshot, config: pluginConfig(before, key, file) }
 }
 
 /** A plan reflects the files when read; if you do other work first, plan again just before writing. */
@@ -356,7 +363,12 @@ export function planOpenCodeRegistration(
       plugin.version,
       config,
     )
-    return { path: file, content, changed: !existing || content !== before }
+    return {
+      path: file,
+      content,
+      changed: !existing || content !== before,
+      expectedSnapshot: existing?.diskSnapshot ?? null,
+    }
   })
 }
 
@@ -378,6 +390,7 @@ export async function publishOpenCodeRegistration(
   for (const write of writes) {
     if (!write.changed) continue
     await writeHostConfigAtomic(write.path, write.content, {
+      expectedSnapshot: write.expectedSnapshot,
       // Only the rename publishes host-readable config; recheck on every retry.
       beforeRename: guard ? () => guard.check({ reuse: true }) : undefined,
       rename: guard

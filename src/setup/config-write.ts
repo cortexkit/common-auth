@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6,11 +7,21 @@ import { canonicalFilePath } from '../fs/canonical-file-path.js'
 
 interface ConfigWriteOptions {
   beforeRename?: () => Promise<void>
+  expectedSnapshot?: Buffer | null
   platform?: string
   rename?: (from: string, to: string) => Promise<void>
   now?: () => number
   wait?: (ms: number) => Promise<void>
   stageName?: () => string
+}
+
+export function readHostConfigSnapshot(file: string): Buffer | null {
+  try {
+    return readFileSync(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
 }
 
 /** Ordinary host config inherits Windows ACLs and preserves an existing POSIX mode. */
@@ -59,6 +70,28 @@ export async function writeHostConfigAtomic(
     const started = now()
     for (let attempt = 0; ; attempt++) {
       await options.beforeRename?.()
+      const expected = options.expectedSnapshot
+      if (expected !== undefined) {
+        let unchanged: boolean
+        try {
+          const currentTarget = await canonicalFilePath(file, fs)
+          const current = readHostConfigSnapshot(currentTarget)
+          unchanged =
+            currentTarget === target &&
+            (expected === null
+              ? current === null
+              : current?.equals(expected) === true)
+        } catch (cause) {
+          throw new Error(
+            `Unable to verify host config ${file}. Check the file, then rerun setup.`,
+            { cause },
+          )
+        }
+        if (!unchanged)
+          throw new Error(
+            `Host config ${file} changed during setup. Rerun setup.`,
+          )
+      }
       try {
         await (options.rename ?? fs.rename)(stage, target)
         created = false
