@@ -229,6 +229,50 @@ describe('settings staged writer', () => {
     await expectNoTemp()
   })
 
+  test('refuses to publish when the lock is lost during the source check', async () => {
+    const lost = new LockOwnershipError({ target, name: 'settings-write' })
+    let owned = true
+    const result = await write({
+      lock: {
+        async assertOwned() {
+          events.push('assertOwned')
+          if (!owned) throw lost
+        },
+      },
+      async sourceStillCurrent() {
+        events.push('sourceStillCurrent')
+        owned = false
+        return true
+      },
+    }).catch((error: unknown) => error)
+
+    expect(events).not.toContain('rename')
+    expect(events.slice(-4)).toEqual([
+      'assertOwned',
+      'sourceStillCurrent',
+      'assertOwned',
+      'unlink',
+    ])
+    expect(result).toBe(lost)
+    expect(await fs.readFile(target, 'utf8')).toBe(original)
+    await expectNoTemp()
+  })
+
+  test('publishes when the source is current and the lock remains owned', async () => {
+    expect(
+      await write({
+        async sourceStillCurrent() {
+          events.push('sourceStillCurrent')
+          return true
+        },
+      }),
+    ).toEqual({ outcome: 'updated' })
+    expect(events).toContain('sourceStillCurrent')
+    expect(events.at(-1)).toBe('rename')
+    expect(await fs.readFile(target, 'utf8')).toBe(edited)
+    await expectNoTemp()
+  })
+
   test.each(['EPERM', 'EACCES', 'EBUSY'])(
     'Windows rename %s refuses as settings-busy without retry',
     async (code) => {
