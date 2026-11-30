@@ -9,7 +9,7 @@ import {
   VAULT_YOUNG_OUTAGE_MS,
 } from '../../src/claustrum/index.ts'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
-import { captureLogger, family } from './helpers.ts'
+import { captureLogger, family, unknownGrants } from './helpers.ts'
 
 const { test, lifetime } = lifetimeHooks()
 const identity = {
@@ -17,6 +17,12 @@ const identity = {
   credentialType: 'oauth' as const,
   accountIdentity: 'work',
 }
+const other = {
+  credentialId: 'oauth:test:home',
+  credentialType: 'oauth' as const,
+  accountIdentity: 'home',
+}
+const REST_MS = 30_000
 const flush = async () => {
   for (let turn = 0; turn < 40; turn++) await Promise.resolve()
 }
@@ -53,6 +59,9 @@ function scenario() {
   let get: ClaustrumScopedClient['getScoped'] = async () => {
     throw unavailable
   }
+  let list: ClaustrumScopedClient['listScoped'] = async () => {
+    throw unavailable
+  }
   const answer = () => ({
     credentialId: identity.credentialId,
     accountId: identity.accountIdentity,
@@ -67,9 +76,7 @@ function scenario() {
           calls.push(now)
           return get(input)
         },
-        listScoped: async () => {
-          throw unavailable
-        },
+        listScoped: (token) => list(token),
         reportAuthFailureScoped: async () => {},
         close() {},
       },
@@ -89,6 +96,9 @@ function scenario() {
     now: () => now,
     setGet: (next: typeof get) => {
       get = next
+    },
+    setList: (next: typeof list) => {
+      list = next
     },
     pending: () => [...timers].map((timer) => timer.at - now),
     async advance(ms: number) {
@@ -122,6 +132,164 @@ function observed(pending: Promise<ClaustrumScopedAttempt>) {
   return () => result
 }
 
+test('the first silent fresh authorize records an outage at ten seconds', async () => {
+  const s = scenario()
+  s.setGet(() => new Promise(() => {}))
+  const result = observed(s.custody.authorize(identity))
+  await s.advance(9_999)
+  expect(result()).toBeUndefined()
+  await s.advance(1)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(s.calls).toEqual([0])
+  expect(s.pending()).toEqual([2_000]) // The outage scheduled an idle probe.
+})
+
+test('concurrent cold authorizes during an outage admit only one foreground attempt', async () => {
+  const s = scenario()
+  s.custody.transportLost()
+  s.setGet(() => new Promise(() => {}))
+  const first = observed(s.custody.authorize(identity))
+  const blocked = Array.from({ length: 5 }, (_, index) =>
+    observed(s.custody.authorize(index % 2 === 0 ? identity : other)),
+  )
+  await s.advance(250)
+  expect(first()).toBeUndefined()
+  expect(s.calls).toEqual([250])
+  for (const result of blocked)
+    expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+})
+
+test('a failed outage attempt rests thirty seconds before the next attempt', async () => {
+  const s = scenario()
+  s.custody.transportLost()
+  const first = observed(s.custody.authorize(identity))
+  await s.advance(10_000)
+  expect(first()).toBeDefined()
+  const calls = [...s.calls]
+  await s.advance(REST_MS - 1)
+  const resting = observed(s.custody.authorize(other))
+  await s.advance(0)
+  expect(s.calls).toEqual(calls)
+  expect(resting()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  await s.advance(1)
+  const next = observed(s.custody.authorize(identity))
+  s.setGet(async () => s.answer())
+  await s.advance(250)
+  expect(s.calls.length).toBeGreaterThan(calls.length)
+  expect(next()?.value?.accessToken).toBe('recovered-token')
+})
+
+test('an outage attempt recovers for the next cold authorize without backoff', async () => {
+  const s = scenario()
+  s.custody.transportLost()
+  s.setGet(async () => s.answer())
+  const attempt = observed(s.custody.authorize(identity))
+  await s.advance(249)
+  expect(s.calls).toEqual([])
+  await s.advance(1)
+  expect(attempt()?.value?.accessToken).toBe('recovered-token')
+  s.setGet(async () => ({
+    ...s.answer(),
+    credentialId: other.credentialId,
+    accountId: other.accountIdentity,
+  }))
+  const next = observed(s.custody.authorize(other))
+  await s.advance(0)
+  expect(next()?.value?.expectedAccountIdentity).toBe(other.accountIdentity)
+  expect(s.calls).toEqual([250, 250])
+})
+
+test('a background probe answer ends an active outage rest', async () => {
+  const s = scenario()
+  s.custody.transportLost()
+  const attempt = observed(s.custody.authorize(identity))
+  await s.advance(10_000)
+  expect(attempt()).toBeDefined()
+  const calls = [...s.calls]
+  const beforeProbe = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(s.calls).toEqual(calls)
+  expect(beforeProbe()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+  await s.advance(4_000) // The probe after 2 s and 6 s is scheduled at 14 s.
+  s.setGet(async () => s.answer())
+  const afterProbe = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(afterProbe()?.value?.accessToken).toBe('recovered-token')
+  expect(s.calls).toEqual([...calls, 14_000])
+})
+
+test('a late fresh answer clears the outage without keeping or serving its receipt', async () => {
+  const s = scenario()
+  const late =
+    Promise.withResolvers<
+      Awaited<ReturnType<ClaustrumScopedClient['getScoped']>>
+    >()
+  s.setGet(() => late.promise)
+  const result = observed(s.custody.authorize(identity))
+  await s.advance(10_000)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  late.resolve(s.answer())
+  await flush()
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(s.pending()).toEqual([])
+  s.setGet(async () => {
+    throw s.unavailable
+  })
+  const next = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(s.calls).toEqual([0, 10_000]) // A reachable vault gets an immediate fresh read.
+  expect(next()).toBeUndefined() // A discarded late receipt cannot serve this send.
+})
+
+test('a kept receipt still serves during a failed cold attempt and its rest', async () => {
+  const s = scenario()
+  s.setGet(async () => s.answer())
+  await s.custody.authorize(identity)
+  s.custody.transportLost()
+  s.setGet(async () => {
+    throw s.unavailable
+  })
+  const cold = observed(s.custody.authorize(other))
+  await s.advance(250)
+  const duringAttempt = await s.custody.authorize(identity)
+  expect(duringAttempt.fromKeptReceipt).toBe(true)
+  await s.advance(9_750)
+  expect(cold()).toBeDefined()
+  const calls = [...s.calls]
+  const duringRest = await s.custody.authorize(identity)
+  expect(duringRest.fromKeptReceipt).toBe(true)
+  expect(duringRest.accessToken).toBe('recovered-token')
+  const blocked = observed(s.custody.authorize(other))
+  await s.advance(0)
+  expect(s.calls).toEqual(calls)
+  expect(blocked()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+})
+
+test('an answered refusal from an outage attempt keeps its original error and ends the outage', async () => {
+  const s = scenario()
+  const refusal = new ClaustrumCredentialError(
+    'grant_denied',
+    'permanent',
+    'gone',
+  )
+  s.custody.transportLost()
+  s.setGet(async () => {
+    throw refusal
+  })
+  const attempt = observed(s.custody.authorize(identity))
+  await s.advance(249)
+  expect(attempt()).toBeUndefined()
+  await s.advance(1)
+  expect(attempt()?.error).toBe(refusal)
+  expect(s.pending()).toEqual([])
+  s.setGet(async () => s.answer())
+  const fresh = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(fresh()?.value?.accessToken).toBe('recovered-token')
+  expect(s.calls).toEqual([250, 250])
+})
+
 test('cold receipt wait succeeds when the vault returns after two seconds', async () => {
   const s = scenario()
   s.setGet(async () => {
@@ -141,41 +309,17 @@ test('cold receipt wait succeeds when the vault returns after two seconds', asyn
   expect(s.calls).toHaveLength(5)
 })
 
-test('cold receipt wait preserves the unreachable error at the ten second bound', async () => {
+test('cold receipt wait returns a typed unreachable error at the ten second bound', async () => {
   expect(VAULT_RECEIPT_WAIT_MS).toBe(10_000)
   const s = scenario()
   const result = observed(s.custody.authorize(identity))
   await s.advance(9_999)
   expect(result()).toBeUndefined()
   await s.advance(1)
-  expect(result()?.error).toBe(s.unavailable)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
   const calls = s.calls.length
   await s.advance(2_000)
   expect(s.calls).toHaveLength(calls)
-})
-
-test('after one wait runs out, another account in the same outage fails at once', async () => {
-  const s = scenario()
-  const other = {
-    credentialId: 'oauth:test:home',
-    credentialType: 'oauth' as const,
-    accountIdentity: 'home',
-  }
-  const first = observed(s.custody.authorize(identity))
-  await s.advance(VAULT_RECEIPT_WAIT_MS)
-  expect(first()?.error).toBe(s.unavailable)
-  const second = observed(s.custody.authorize(other))
-  await s.advance(0)
-  expect(second()?.error).toBe(s.unavailable)
-  // A vault answer ends the outage, so the next outage earns a wait again.
-  s.setGet(async () => s.answer())
-  await s.custody.authorize(identity)
-  s.setGet(async () => {
-    throw s.unavailable
-  })
-  const third = observed(s.custody.authorize(other))
-  await s.advance(VAULT_RECEIPT_WAIT_MS - 1)
-  expect(third()).toBeUndefined()
 })
 
 test('cold receipt wait stops immediately on a vault refusal', async () => {
@@ -241,12 +385,17 @@ test('expired kept receipt receives the same bounded wait as a cold account', as
   expect(result()?.value?.accessToken).toBe('recovered-token')
 })
 
-test('old outage without any successful call fails without a receipt wait', async () => {
+test('an old outage uses one bounded read rather than a backoff loop', async () => {
   expect(VAULT_YOUNG_OUTAGE_MS).toBe(60_000)
   const s = scenario()
   s.custody.transportLost()
   await s.advance(60_000)
-  await expect(s.custody.authorize(identity)).rejects.toBe(s.unavailable)
+  s.setGet(() => new Promise(() => {}))
+  const result = observed(s.custody.authorize(identity))
+  await s.advance(9_999)
+  expect(result()).toBeUndefined()
+  await s.advance(1)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
   expect(s.calls).toEqual([60_000])
 })
 
@@ -266,48 +415,40 @@ test('abort during receipt backoff clears request timers promptly', async () => 
   expect(s.pending()).toEqual([])
 })
 
-test('concurrent receipt waiters share probes but own separate receipts', async () => {
-  const s = scenario()
-  const first = observed(s.custody.authorize(identity))
-  const second = observed(s.custody.authorize(identity))
-  await s.advance(250)
-  expect(s.calls).toEqual([0, 0, 250])
-  s.setGet(async () => s.answer())
-  await s.advance(500)
-  expect(s.calls).toEqual([0, 0, 250, 750])
-  expect(first()?.value?.accessToken).toBe('recovered-token')
-  expect(second()?.value?.accessToken).toBe('recovered-token')
-  expect(first()?.value).not.toBe(second()?.value)
-  expect(s.pending()).toEqual([])
-})
-
-test('one aborted receipt waiter does not cancel another waiter', async () => {
+test('an aborted outage attempt releases its slot without starting a rest', async () => {
   const s = scenario()
   const abort = new AbortController()
   const first = observed(s.custody.authorize(identity, abort.signal))
-  const second = observed(s.custody.authorize(identity))
   await s.advance(100)
+  const second = observed(s.custody.authorize(identity))
+  await flush()
+  expect(second()?.error).toBeInstanceOf(ClaustrumUnreachableError)
   abort.abort('cancel first')
   await flush()
   expect(first()?.error).toBe('cancel first')
   s.setGet(async () => s.answer())
-  await s.advance(150)
-  expect(second()?.value?.accessToken).toBe('recovered-token')
-  expect(s.calls).toEqual([0, 0, 250])
+  const third = observed(s.custody.authorize(identity))
+  await s.advance(250)
+  expect(third()?.value?.accessToken).toBe('recovered-token')
+  expect(s.calls).toEqual([0, 350])
 })
 
-test('later receipt waiters join recovery and retain their own ten second bound', async () => {
+test('later authorizes neither join a recovery wait nor read into its rest', async () => {
   const s = scenario()
   const first = observed(s.custody.authorize(identity))
   await s.advance(100)
   const second = observed(s.custody.authorize(identity))
   await flush()
   expect(s.calls).toEqual([0])
+  expect(second()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(first()).toBeUndefined()
   await s.advance(9_900)
-  expect(first()?.error).toBe(s.unavailable)
-  expect(second()).toBeUndefined()
-  await s.advance(100)
-  expect(second()?.error).toBe(s.unavailable)
+  expect(first()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  const calls = [...s.calls]
+  const third = observed(s.custody.authorize(other))
+  await s.advance(0)
+  expect(third()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(s.calls).toEqual(calls)
 })
 
 test('abort during a stalled recovery read releases the single flight', async () => {
@@ -322,9 +463,9 @@ test('abort during a stalled recovery read releases the single flight', async ()
   expect(result()?.error).toBe('cancel stalled probe')
   expect(s.pending()).toEqual([1_750])
   s.setGet(async () => s.answer())
-  expect((await s.custody.authorize(identity)).accessToken).toBe(
-    'recovered-token',
-  )
+  const restarted = observed(s.custody.authorize(identity))
+  await s.advance(250)
+  expect(restarted()?.value?.accessToken).toBe('recovered-token')
   expect(s.pending()).toEqual([])
 })
 
@@ -350,7 +491,7 @@ test('receipt wait deadline also bounds a stalled recovery read', async () => {
   await s.advance(9_899)
   expect(result()).toBeUndefined()
   await s.advance(1)
-  expect(result()?.error).toBe(s.unavailable)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
   expect(s.calls).toEqual([0, 250])
   s.custody.close()
   expect(s.pending()).toEqual([])

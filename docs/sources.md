@@ -1190,6 +1190,14 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | claustrum | Enrollment re-proposes after a lost reply (real client) | new (neither copy) | enrollment re-proposes with the persisted secret after a restart before the request id was saved |
 | claustrum | Declined interlock over refreshes (real client) | new (neither copy) | a declined vault account stays declined across refreshes and version bumps until its account changes |
 | claustrum | View cursor ignores token refreshes (real client) | new (neither copy) | the view cursor notifies on visible changes and ignores token refreshes |
+| claustrum | The first silent `get_scoped` records an outage at the 10-second deadline | new (`test/claustrum/receipt-wait.test.ts`) | the first silent fresh authorize records an outage at ten seconds |
+| claustrum | Only one foreground attempt runs during an outage, across different accounts | new (`test/claustrum/receipt-wait.test.ts`) | concurrent cold authorizes during an outage admit only one foreground attempt |
+| claustrum | An unreachable foreground attempt triggers a 30-second rest | new (`test/claustrum/receipt-wait.test.ts`) | a failed outage attempt rests thirty seconds before the next attempt |
+| claustrum | A successful foreground attempt restores immediate fresh authorization | new (`test/claustrum/receipt-wait.test.ts`) | an outage attempt recovers for the next cold authorize without backoff |
+| claustrum | A background probe answer ends the rest early | new (`test/claustrum/receipt-wait.test.ts`) | a background probe answer ends an active outage rest |
+| claustrum | A late answer restores reachability but leaves no usable receipt | new (`test/claustrum/receipt-wait.test.ts`) | a late fresh answer clears the outage without keeping or serving its receipt |
+| claustrum | Usable kept receipts still serve during a foreground attempt and rest | new (`test/claustrum/receipt-wait.test.ts`) | a kept receipt still serves during a failed cold attempt and its rest |
+| claustrum | An answered refusal retains its error type and ends the outage | new (`test/claustrum/receipt-wait.test.ts`) | an answered refusal from an outage attempt keeps its original error and ends the outage |
 | opencode2 | Every hook, including experimental.ws.send without an adapter frame rewrite, is scoped to the adapter's provider | new (neither copy) | registers every hook scoped to the adapter provider |
 | opencode2 | model.request picks the account per session and request kind and sets its headers, with the attempt mark | new (neither copy) | model.request picks the account per session and kind and sets its headers |
 | opencode2 | A later request of the same session can switch account and is told the previous one | new (neither copy) | a later request of the same session switches account and names the previous one |

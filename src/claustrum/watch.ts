@@ -327,6 +327,7 @@ export class ScopedRosterWatch {
     if (end.kind === 'transport_lost') this.#options.onTransportLost?.()
     if (end.kind === 'unsupported') {
       // An older vault answers unknown_method: poll exactly as before.
+      this.#options.onReachable?.()
       this.#setMode('fallback', 'vault-without-watch')
       return
     }

@@ -9,7 +9,6 @@ import {
   type ClaustrumScopedClient,
   ClaustrumScopedCustody,
   ClaustrumUnreachableError,
-  classifyVaultFailure,
   connectClaustrumScopedClient,
   declineVaultRoute,
   mutateVaultRoster,
@@ -210,9 +209,9 @@ for (const code of refusals) {
     s.record.refuse = code
     await expect(s.send()).rejects.toMatchObject({ code })
     s.record.refuse = 'unavailable'
-    await expect(s.afterWait(s.send())).rejects.toMatchObject({
-      code: 'unavailable',
-    })
+    await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+      ClaustrumUnreachableError,
+    )
     expect(s.consumer.keptReceiptState()).toEqual({
       active: false,
       since: null,
@@ -227,13 +226,13 @@ test('kept OAuth receipt is bounded by expiry with a sixty second margin', async
   s.advance(HOUR - 60_001)
   await s.send()
   s.advance(1)
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
   s.advance(60_001)
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
   expect(s.consumer.keptReceiptState()).toEqual({ active: false, since: null })
 })
 
@@ -275,9 +274,9 @@ for (const change of [
     await writeFile(s.options.rosterPath, original)
     advance()
     s.record.refuse = 'unavailable'
-    await expect(s.afterWait(s.send())).rejects.toMatchObject({
-      code: 'unavailable',
-    })
+    await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+      ClaustrumUnreachableError,
+    )
   })
 }
 
@@ -289,9 +288,9 @@ test('kept receipt is dropped by a successful discovery removing the account', a
   s.daemon.credentials[ID] = s.record
   await s.consumer.refresh()
   s.record.refuse = 'unavailable'
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
 })
 
 test('kept receipt is dropped immediately on local decline', async () => {
@@ -300,9 +299,9 @@ test('kept receipt is dropped immediately on local decline', async () => {
   await s.consumer.decline(s.route)
   await s.consumer.accept(s.route)
   s.record.refuse = 'unavailable'
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
 })
 
 test('kept receipt is dropped on disconnect even without a discovery poll', async () => {
@@ -313,15 +312,10 @@ test('kept receipt is dropped on disconnect even without a discovery poll', asyn
   s.setActive(true)
   s.record.refuse = 'unavailable'
   const served = s.sends.length
-  // The disconnect closed the custody, so this send reconnects. Whether that
-  // reconnect has landed decides which unreachable error arrives: the vault's
-  // own `unavailable` refusal, or a transport loss. Either way the kept
-  // receipt must not serve.
-  const error = await s.afterWait(s.send()).then(
-    () => undefined,
-    (failure: unknown) => failure,
+  // Reconnecting after a disconnect cannot bring back the kept receipt.
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
   )
-  expect(classifyVaultFailure(error)).toBe('unreachable')
   expect(s.sends.length).toBe(served)
 })
 
@@ -332,9 +326,9 @@ test('kept receipt is dropped when enrollment token disappears', async () => {
   await expect(s.send()).rejects.toBeDefined()
   await writeToken(s.dir)
   s.record.refuse = 'unavailable'
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
 })
 
 test('kept receipt is dropped when served identity changes', async () => {
@@ -343,9 +337,9 @@ test('kept receipt is dropped when served identity changes', async () => {
   s.record.served_account_id = 'another-account'
   await expect(s.send()).rejects.toMatchObject({ kind: 'identity-changed' })
   s.record.refuse = 'unavailable'
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
 })
 
 test('kept 401 stops the account without retry or report until a fresh vault serve', async () => {
@@ -371,9 +365,9 @@ test('kept 401 stops the account without retry or report until a fresh vault ser
     message: 'scoped 401 not reported',
     data: { routeId: s.route, reason: 'kept-receipt' },
   })
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
   delete s.record.refuse
   await s.consumer.refresh()
   await s.send()
@@ -450,7 +444,7 @@ test('kept receipt never reaches logs or the state directory and is not shared w
     s.afterWait(
       peer.send(s.route, async () => new Response('wrong'), { site: 'model' }),
     ),
-  ).rejects.toMatchObject({ code: 'unavailable' })
+  ).rejects.toBeInstanceOf(ClaustrumUnreachableError)
   expect(JSON.stringify(s.consumer.keptReceiptState())).not.toContain(SECRET)
   expect(JSON.stringify(s.sends)).not.toContain(SECRET)
   const logs = JSON.stringify(s.logs.records)
@@ -475,9 +469,9 @@ test('kept receipt discarded by another process decline cannot return after acce
   await expect(s.send()).rejects.toMatchObject({ kind: 'route-declined' })
   await s.consumer.accept(s.route)
   s.record.refuse = 'unavailable'
-  await expect(s.afterWait(s.send())).rejects.toMatchObject({
-    code: 'unavailable',
-  })
+  await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
 })
 
 for (const failure of [

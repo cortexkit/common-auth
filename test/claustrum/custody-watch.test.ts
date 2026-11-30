@@ -254,6 +254,8 @@ test.if(clientWatches)(
   'a vault answering unknown_method reports fallback with no retry',
   async () => {
     const s = await scenario({ watch: 'unknown_method' })
+    s.custody.transportLost()
+    expect(s.timers.pending()).toEqual([2_000])
     const watch = s.open()
     await until(() => watch.mode === 'fallback', 'fallback')
     await Bun.sleep(30)

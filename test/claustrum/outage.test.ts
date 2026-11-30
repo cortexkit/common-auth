@@ -7,6 +7,7 @@ import {
   type ClaustrumScopedAttempt,
   type ClaustrumScopedClient,
   ClaustrumScopedCustody,
+  ClaustrumUnreachableError,
   connectClaustrumScopedClient,
 } from '../../src/claustrum/index.ts'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
@@ -305,7 +306,7 @@ for (const recovered of [true, false]) {
     const unreachable = Object.assign(new Error('offline'), {
       code: 'ECONNREFUSED',
     })
-    // Use a classified vault error to verify the original unreachable error survives.
+    // The client can use a credential error to describe transport loss.
     const failure = new ClaustrumCredentialError(
       'unavailable',
       'transient',
@@ -325,6 +326,9 @@ for (const recovered of [true, false]) {
       ...identity,
       credentialId: 'oauth:test:new',
     })
+    await until(() => s.timers.pending().includes(250), 'recovery backoff')
+    s.timers.fire(250)
+    await flush()
     if (recovered) {
       expect((await fresh).fromKeptReceipt).toBeUndefined()
       expect(s.timers.pending()).toEqual([])
@@ -333,7 +337,9 @@ for (const recovered of [true, false]) {
       ).toBeUndefined()
       expect(s.calls.gets).toBe(3)
     } else {
-      await expect(exhaustReceiptWait(fresh, s.timers)).rejects.toBe(failure)
+      await expect(exhaustReceiptWait(fresh, s.timers)).rejects.toBeInstanceOf(
+        ClaustrumUnreachableError,
+      )
       expect(s.calls.gets).toBe(2)
       expect(s.timers.pending()).toEqual([2_000])
       s.setList(async () => {
@@ -504,9 +510,7 @@ test('outage probe refusal drops receipts and ends transport fallback', async ()
   s.daemon.outage = true
   await expect(
     exhaustReceiptWait(s.custody.authorize(identity), s.timers),
-  ).rejects.toMatchObject({
-    code: 'transport_error',
-  })
+  ).rejects.toBeInstanceOf(ClaustrumUnreachableError)
   expect(s.calls.gets).toBe(3)
   expect(s.custody.keptReceiptState().active).toBe(false)
 })
@@ -515,7 +519,9 @@ test('outage list failure enters fallback and any successful call cancels its pr
   const s = await scenario()
   await s.custody.authorize(identity)
   s.daemon.outage = true
-  await expect(s.custody.discover()).rejects.toBeDefined()
+  await expect(s.custody.discover()).rejects.toBeInstanceOf(
+    ClaustrumUnreachableError,
+  )
   s.setGet(() => new Promise(() => {}))
   let settled = false
   void s.custody.authorize(identity).then(() => {
