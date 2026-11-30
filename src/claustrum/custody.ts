@@ -657,6 +657,7 @@ export class ClaustrumScopedCustody {
   >()
   readonly #setTimeout: typeof setTimeout
   readonly #clearTimeout: typeof clearTimeout
+  #reachabilityGeneration = 0
   #outage?: VaultOutage
   #outageAttempt = false
   readonly #authorizing = new Set<AbortController>()
@@ -795,7 +796,9 @@ export class ClaustrumScopedCustody {
 
   /** Any vault answer ends transport fallback, even when it refuses access. */
   reachable(): void {
-    if (this.#closed || !this.#outage) return
+    if (this.#closed) return
+    this.#reachabilityGeneration++
+    if (!this.#outage) return
     this.#outage = undefined
     if (this.#probeTimer) this.#clearTimeout(this.#probeTimer)
     this.#probeTimer = undefined
@@ -810,6 +813,11 @@ export class ClaustrumScopedCustody {
       'onReachable',
       this.#transportCallbacks.onReachable,
     )
+  }
+
+  #transportLostIfCurrent(generation: number, error: unknown): void {
+    // A vault answer after the call started is newer evidence of reachability.
+    if (generation === this.#reachabilityGeneration) this.transportLost(error)
   }
 
   #scheduleProbe(): void {
@@ -886,6 +894,7 @@ export class ClaustrumScopedCustody {
     receiptWait?: { deadline?: number },
   ): Promise<T> {
     this.#check(signal)
+    const generation = this.#reachabilityGeneration
     const deadline = receiptWait?.deadline
     let result: T
     let removeAbortListener: (() => void) | undefined
@@ -913,7 +922,7 @@ export class ClaustrumScopedCustody {
                     () => {
                       if (signal?.aborted) return
                       timedOut = new VaultReceiptDeadlineError()
-                      this.transportLost(timedOut)
+                      this.#transportLostIfCurrent(generation, timedOut)
                       reject(timedOut)
                     },
                     Math.max(0, deadline - this.#now()),
@@ -932,10 +941,10 @@ export class ClaustrumScopedCustody {
           : await pending
     } catch (error) {
       this.#check(signal)
-      // The timer recorded its loss before a late answer could clear it.
+      // The timer already considered whether to record a transport loss.
       if (timedOut) throw timedOut
       if (classifyVaultFailure(error) === 'unreachable') {
-        this.transportLost(error)
+        this.#transportLostIfCurrent(generation, error)
         throw new ClaustrumUnreachableError(
           error instanceof ClaustrumUnreachableError ? error.reason : undefined,
         )
@@ -991,7 +1000,11 @@ export class ClaustrumScopedCustody {
     try {
       inventory = await this.#call(() => this.#client.listScoped(token), signal)
     } catch (error) {
-      this.listFailed(error)
+      // The call already handled reachability; only apply the receipt drop here.
+      if (classifyVaultFailure(error) !== 'unreachable') {
+        this.#kept.clear()
+        this.#clearUsageOwnership()
+      }
       throw error
     } finally {
       if (phaseDiagnostics.hasSubscribers)
@@ -1341,10 +1354,11 @@ export class ClaustrumScopedCustody {
     if (remaining <= 0) throw error
     const budget = new AbortController()
     const wait = combineAbortSignals([signal, budget.signal])
-    let reading = false
+    let readingGeneration: number | undefined
     // One deadline covers both the backoffs and the reads they start.
     const timer = this.#setTimeout(() => {
-      if (reading && !signal.aborted) this.transportLost(error)
+      if (readingGeneration !== undefined && !signal.aborted)
+        this.#transportLostIfCurrent(readingGeneration, error)
       budget.abort(error)
     }, remaining)
     timer.unref?.()
@@ -1352,7 +1366,7 @@ export class ClaustrumScopedCustody {
       let delay = 250
       for (;;) {
         await this.#receiptBackoff(delay, wait.signal)
-        reading = true
+        readingGeneration = this.#reachabilityGeneration
         try {
           return await this.#authorizeFresh(identity, token, wait.signal)
         } catch (failure) {
@@ -1361,7 +1375,7 @@ export class ClaustrumScopedCustody {
           error = failure
           delay = Math.min(delay * 2, 1_000)
         } finally {
-          reading = false
+          readingGeneration = undefined
         }
       }
     } finally {
@@ -1770,8 +1784,20 @@ export class ClaustrumScopedCustody {
     let discovering: Promise<unknown> | undefined
     let watch: ScopedRosterWatch
     const create = (resubscribed = false): ScopedRosterWatch => {
+      const client = this.#client
+      const watchScoped = client.watchScoped
+      let watchGeneration: number
       const opened = new ScopedRosterWatch({
-        client: this.#client,
+        client: {
+          ...(typeof watchScoped === 'function' && {
+            watchScoped: (...args: Parameters<typeof watchScoped>) => {
+              // The watch doesn't expose when its confirming read starts, so
+              // use the earlier generation from when the watch opens.
+              watchGeneration = this.#reachabilityGeneration
+              return watchScoped.apply(client, args)
+            },
+          }),
+        },
         enrollmentToken: () => this.#token(),
         // Nothing observed the gap between clients, even if the view is unchanged.
         view: () => (resubscribed ? undefined : currentView()),
@@ -1788,9 +1814,9 @@ export class ClaustrumScopedCustody {
           }
         },
         onRefused: (error) => {
-          // Apply a refused watch as discover() applies a refused account
-          // listing: every kept receipt is dropped.
-          this.listFailed(error)
+          if (classifyVaultFailure(error) === 'unreachable')
+            this.#transportLostIfCurrent(watchGeneration, error)
+          else this.listFailed(error)
           options.onRefused?.(error)
         },
         onTransportLost: () => this.transportLost(),

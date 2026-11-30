@@ -1195,6 +1195,7 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | claustrum | An unreachable foreground attempt triggers a 30-second rest | new (`test/claustrum/receipt-wait.test.ts`) | a failed outage attempt rests thirty seconds before the next attempt |
 | claustrum | A successful foreground attempt restores immediate fresh authorization | new (`test/claustrum/receipt-wait.test.ts`) | an outage attempt recovers for the next cold authorize without backoff |
 | claustrum | A background probe answer ends the rest early | new (`test/claustrum/receipt-wait.test.ts`) | a background probe answer ends an active outage rest |
+| claustrum | A timed-out or unreachable vault call that began before the vault last answered cannot start an outage | new (`test/claustrum/receipt-wait.test.ts`) | a vault answer prevents a pending young-outage retry deadline from reopening the outage |
 | claustrum | A late answer restores reachability but leaves no usable receipt | new (`test/claustrum/receipt-wait.test.ts`) | a late fresh answer clears the outage without keeping or serving its receipt |
 | claustrum | Usable kept receipts still serve during a foreground attempt and rest | new (`test/claustrum/receipt-wait.test.ts`) | a kept receipt still serves during a failed cold attempt and its rest |
 | claustrum | An answered refusal retains its error type and ends the outage | new (`test/claustrum/receipt-wait.test.ts`) | an answered refusal from an outage attempt keeps its original error and ends the outage |

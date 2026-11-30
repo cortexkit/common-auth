@@ -1,10 +1,10 @@
 import { expect } from 'bun:test'
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
 import {
-  type ClaustrumScopedAttempt,
   type ClaustrumScopedClient,
   ClaustrumScopedCustody,
   ClaustrumUnreachableError,
+  type ScopedWatchEnd,
   VAULT_RECEIPT_WAIT_MS,
   VAULT_YOUNG_OUTAGE_MS,
 } from '../../src/claustrum/index.ts'
@@ -28,11 +28,19 @@ const flush = async () => {
 }
 
 function scenario(
-  callbacks: Pick<
+  options: Pick<
     ConstructorParameters<typeof ClaustrumScopedCustody>[0],
     'onTransportLost' | 'onReachable'
-  > = {},
+  > &
+    Partial<
+      Pick<ClaustrumScopedClient, 'watchScoped' | 'reportAuthFailureScoped'>
+    > = {},
 ) {
+  const {
+    watchScoped,
+    reportAuthFailureScoped = async () => {},
+    ...callbacks
+  } = options
   let now = 0
   const timers = new Set<{
     at: number
@@ -83,7 +91,8 @@ function scenario(
           return get(input)
         },
         listScoped: (token) => list(token),
-        reportAuthFailureScoped: async () => {},
+        ...(watchScoped && { watchScoped }),
+        reportAuthFailureScoped,
         close() {},
       },
       family,
@@ -127,8 +136,8 @@ function scenario(
   }
 }
 
-function observed(pending: Promise<ClaustrumScopedAttempt>) {
-  let result: { value?: ClaustrumScopedAttempt; error?: unknown } | undefined
+function observed<T>(pending: Promise<T>) {
+  let result: { value?: T; error?: unknown } | undefined
   void pending.then(
     (value) => {
       result = { value }
@@ -170,6 +179,156 @@ test('custody emits one transition callback per outage and probe recovery', asyn
     ['reachable'],
   ])
 })
+
+test('a vault answer prevents a pending young-outage retry deadline from reopening the outage', async () => {
+  const events: string[] = []
+  const s = scenario({
+    onTransportLost: () => events.push('lost'),
+    onReachable: () => events.push('reachable'),
+  })
+  const result = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(events).toEqual(['lost'])
+  s.setGet(() => new Promise(() => {}))
+  s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+  await s.advance(250)
+  expect(s.calls).toEqual([0, 250])
+  await s.advance(1_750)
+  expect(events).toEqual(['lost', 'reachable'])
+  expect(result()).toBeUndefined()
+
+  await s.advance(8_000)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(events).toEqual(['lost', 'reachable'])
+  expect(s.pending()).toEqual([])
+  expect(s.logs.records.filter((record) => record.level === 'warn')).toEqual([
+    {
+      level: 'warn',
+      message: 'serving kept vault receipt',
+      data: { reason: 'unreachable' },
+    },
+  ])
+  s.setGet(async () => s.answer())
+  const fresh = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(fresh()?.value?.fromKeptReceipt).toBeUndefined()
+  expect(fresh()?.value?.accessToken).toBe('recovered-token')
+})
+
+test('a vault answer prevents an older fresh read deadline from starting an outage', async () => {
+  const events: string[] = []
+  const s = scenario({ onTransportLost: () => events.push('lost') })
+  s.setGet(() => new Promise(() => {}))
+  s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+  const result = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(s.calls).toEqual([0])
+  expect((await s.custody.discover()).view).toBe('reachable')
+
+  await s.advance(10_000)
+  expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(events).toEqual([])
+  expect(s.pending()).toEqual([])
+})
+
+for (const read of ['authorization', 'discovery'] as const) {
+  test(`a vault answer prevents an older ${read} failure from starting an outage`, async () => {
+    const events: string[] = []
+    const s = scenario({ onTransportLost: () => events.push('lost') })
+    const stalled = Promise.withResolvers<never>()
+    let started = false
+    const stall = () => {
+      started = true
+      return stalled.promise
+    }
+    let pending: Promise<unknown>
+    if (read === 'authorization') {
+      s.setGet(stall)
+      pending = s.custody.authorize(identity)
+    } else {
+      s.setList(stall)
+      pending = s.custody.discover()
+    }
+    const failure = observed(pending)
+    await s.advance(0)
+    expect(started).toBe(true)
+
+    s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+    expect((await s.custody.discover()).view).toBe('reachable')
+    stalled.reject(s.unavailable)
+    await s.advance(0)
+
+    expect(events).toEqual([])
+    expect(failure()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+    expect(s.pending()).toEqual([])
+  })
+}
+
+test('a vault answer prevents an older 401 report failure from starting an outage', async () => {
+  const stalled = Promise.withResolvers<never>()
+  const events: string[] = []
+  let started = false
+  const s = scenario({
+    onTransportLost: () => events.push('lost'),
+    reportAuthFailureScoped: () => {
+      started = true
+      return stalled.promise
+    },
+  })
+  s.setGet(async () => s.answer())
+  const receipt = await s.custody.authorize(identity)
+  const report = observed(s.custody.reportFailure(receipt, 401, 'direct'))
+  expect(started).toBe(true)
+  s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+  expect((await s.custody.discover()).view).toBe('reachable')
+
+  stalled.reject(s.unavailable)
+  await s.advance(0)
+  expect(report()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  expect(events).toEqual([])
+  expect(s.pending()).toEqual([])
+})
+
+for (const { kind, title } of [
+  {
+    kind: 'refused',
+    title:
+      'a vault answer prevents an older watch confirmation failure from starting an outage',
+  },
+  {
+    kind: 'transport_lost',
+    title:
+      'a watch transport loss starts an outage even after a newer vault answer',
+  },
+] as const) {
+  test(title, async () => {
+    const ended = Promise.withResolvers<ScopedWatchEnd>()
+    const events: string[] = []
+    const refusals: unknown[] = []
+    let opened = false
+    const s = scenario({
+      onTransportLost: () => events.push('lost'),
+      watchScoped: () => {
+        opened = true
+        return { stop() {}, closed: ended.promise }
+      },
+    })
+    const watch = s.custody.watchRoster({
+      onView: () => {},
+      onRefused: (error) => refusals.push(error),
+    })
+    await s.advance(0)
+    expect(opened).toBe(true)
+    s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+    expect((await s.custody.discover()).view).toBe('reachable')
+
+    ended.resolve({ kind, error: s.unavailable })
+    await s.advance(0)
+    expect(watch.mode).toBe('fallback')
+    expect(refusals).toEqual(kind === 'refused' ? [s.unavailable] : [])
+    expect(events).toEqual(kind === 'refused' ? [] : ['lost'])
+  })
+}
 
 test('throwing and rejecting transport callbacks do not affect authorize', async () => {
   const s = scenario({
