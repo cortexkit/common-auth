@@ -17,7 +17,12 @@ export {
   isLostMarkerRaceError,
 } from './refresh-file-lock.js'
 export type { LockOptions, LockOwnershipDetails } from './with-lock.js'
+// isChangingLockRecord classifies the Windows lock-record errors withLock
+// retries as contention, for callers that retry acquireRefreshFileLock
+// themselves.
 export {
+  isChangingLockRecord,
+  isChangingLockRecordAtPath,
   LockContentionError,
   LockOwnershipError,
   lockPathFor,

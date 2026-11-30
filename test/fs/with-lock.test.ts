@@ -131,6 +131,26 @@ test('the fs subpath exports the try-once lock: a held lock returns null until r
   expect(publicApi.isLostMarkerRaceError({ code: 'EINVAL' })).toBe(true)
 })
 
+test.skipIf(process.platform !== 'win32')(
+  'the fs subpath classifies a sharing violation on the lock owner file as a changing record',
+  async () => {
+    const publicApi = await import('../../src/fs/index.js')
+    const record = lockPathFor(target, name)
+    const owner = new publicApi.PrivateFileError(
+      join(record, 'owner.json'),
+      'read',
+      { reason: 'io-error', win32Code: 32 },
+    )
+    expect(publicApi.isChangingLockRecord(owner, target, name)).toBe(true)
+    expect(publicApi.isChangingLockRecordAtPath(owner, record)).toBe(true)
+    const elsewhere = new publicApi.PrivateFileError(target, 'read', {
+      reason: 'io-error',
+      win32Code: 32,
+    })
+    expect(publicApi.isChangingLockRecord(elsewhere, target, name)).toBe(false)
+  },
+)
+
 test('classifies ENOENT EINVAL and ENOTDIR as lost marker races', () => {
   for (const code of ['ENOENT', 'EINVAL', 'ENOTDIR'])
     expect(isLostMarkerRaceError({ code })).toBe(true)
