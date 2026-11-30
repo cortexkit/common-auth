@@ -355,6 +355,52 @@ describe('billing reports', () => {
   })
 
   test.each([
+    [{ continued: true }, { continued: true }],
+    [
+      { continued: false, reason: 'expired' },
+      { continued: false, reason: 'expired' },
+    ],
+    // An open code passes, so a reason a plugin adds later needs no release here.
+    [
+      { continued: false, reason: 'later_reason' },
+      { continued: false, reason: 'later_reason' },
+    ],
+    // A malformed reason is dropped; readers class the bare false as unexplained.
+    [{ continued: false, reason: 'Not A Code' }, { continued: false }],
+    [{ continued: false, reason: 1 }, { continued: false }],
+  ])('sends the conversation chain fact: %p', (chain, sent) => {
+    const report = mock((_payload: unknown) => {})
+    install(() => ({ report }))
+    reportRouting({
+      ...billing,
+      cache: { ttlMs: 300_000, chain },
+    } as unknown as ReportRoutingInput)
+    expect(report.mock.calls).toEqual([
+      [{ ...minimalPayload, cache: { ttl_ms: 300_000, chain: sent } }],
+    ])
+  })
+
+  test.each(
+    [
+      { continued: true, reason: 'expired' },
+      { continued: 'false', reason: 'expired' },
+      { reason: 'expired' },
+      null,
+      [],
+    ].map((value) => [value]),
+  )('drops only a contradictory or malformed chain fact: %p', (chain) => {
+    const report = mock((_payload: unknown) => {})
+    install(() => ({ report }))
+    reportRouting({
+      ...billing,
+      cache: { ttlMs: 300_000, chain },
+    } as unknown as ReportRoutingInput)
+    expect(report.mock.calls).toEqual([
+      [{ ...minimalPayload, cache: { ttl_ms: 300_000 } }],
+    ])
+  })
+
+  test.each([
     'cost-cap',
     'count-cap',
     'deadline-missed',

@@ -1881,6 +1881,18 @@ string unchanged; only billing has the closed reason set. No other cache or
 warming members are copied. An empty sanitized cache object is omitted, and
 billing reports without cache facts are unchanged.
 
+Since 0.62.0, `cache.chain` is `{ continued: boolean, reason?: CacheChainReason }`:
+whether the request extended the session's server-side conversation chain (a
+message thread, a `previous_response_id` chain), and when it did not, why it
+was sent in full. It is sent as `chain: { continued, reason }`. `reason` is
+`first`, `expired`, `account_changed`, `request_changed`, `history_changed` or
+`not_chained` (a request kind that never chains), or any later lowercase code
+matching `^[a-z0-9_]{1,64}$`. Send a reason with every `continued: false`;
+readers class a bare `false` as unexplained. A malformed reason is dropped and
+`continued: false` kept. `continued: true` with any reason, or a non-boolean
+`continued`, drops `chain` alone; the other cache facts are kept. A plugin
+that does not track chains leaves `chain` out.
+
 **Refusal fallback.** Add `fallback` to a billing row for a physical request
 involved in refusal fallback. Every fallback row has:
 

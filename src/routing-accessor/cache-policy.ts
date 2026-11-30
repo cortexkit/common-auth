@@ -49,6 +49,29 @@ export type CacheWarmStopReason =
   | 'unsupported'
   | (string & Record<never, never>)
 
+/**
+ * Why a request was sent in full instead of extending the session's
+ * server-side conversation chain:
+ * - `first`: there was no chain to extend (first step, restart).
+ * - `expired`: the chain's lifetime passed.
+ * - `account_changed`: another login served the request.
+ * - `request_changed`: the model, system, tools or request settings differ
+ *   from the chain's start.
+ * - `history_changed`: earlier messages or the last reply differ from what
+ *   the chain holds.
+ * - `not_chained`: a request kind that never chains (title, summary,
+ *   compaction, keep-warm).
+ * Any other lowercase code is accepted too, for reasons added later.
+ */
+export type CacheChainReason =
+  | 'first'
+  | 'expired'
+  | 'account_changed'
+  | 'request_changed'
+  | 'history_changed'
+  | 'not_chained'
+  | (string & Record<never, never>)
+
 export interface CacheTouchInput {
   /** Integer epoch milliseconds when the provider answered. */
   at: number

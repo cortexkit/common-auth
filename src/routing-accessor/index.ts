@@ -7,6 +7,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  type CacheChainReason,
   type CacheWarmStopReason,
   isCacheWarmStopReason,
 } from './cache-policy.js'
@@ -18,6 +19,7 @@ const ASK_JOIN_GRACE_MS = 500
 const CAPACITY_RETRY_MS = 1_000
 
 export type {
+  CacheChainReason,
   CacheTouchInput,
   CacheWarmStoppedInput,
   CacheWarmStopReason,
@@ -319,6 +321,12 @@ export type ReportRoutingInput =
         ttlMs?: number
         implicit?: true
         warming?: { on: boolean; stopReason?: CacheWarmStopReason }
+        /**
+         * Whether this request extended the session's server-side
+         * conversation chain (a message thread, a previous_response_id
+         * chain), and, when it did not, why it was sent in full.
+         */
+        chain?: { continued: boolean; reason?: CacheChainReason }
       }
       fallback?: BillingFallbackInput
     }
@@ -404,9 +412,25 @@ function continueExhaustion(value: unknown) {
   }
 }
 
+// Readers class an unknown reason as unexplained, so a reason a plugin adds
+// later passes as long as it is a plain code.
+function billingChain(value: unknown): Record<string, unknown> | undefined {
+  if (!isObject(value) || Array.isArray(value)) return
+  const { continued, reason } = value
+  if (typeof continued !== 'boolean') return
+  // A continued request was not sent in full, so a reason contradicts it.
+  if (continued) return reason === undefined ? { continued } : undefined
+  return {
+    continued,
+    ...(typeof reason === 'string' && /^[a-z0-9_]{1,64}$/.test(reason)
+      ? { reason }
+      : {}),
+  }
+}
+
 function billingCache(value: unknown): Record<string, unknown> | undefined {
   if (!isObject(value) || Array.isArray(value)) return
-  const { ttlMs, implicit, warming } = value
+  const { ttlMs, implicit, warming, chain } = value
   const cache: Record<string, unknown> = {}
   // Conflicting lifetime claims cannot prove what the request cached.
   if (!(ttlMs !== undefined && implicit !== undefined)) {
@@ -427,6 +451,8 @@ function billingCache(value: unknown): Record<string, unknown> | undefined {
       }
     }
   }
+  const sentChain = billingChain(chain)
+  if (sentChain) cache.chain = sentChain
   return Object.keys(cache).length > 0 ? cache : undefined
 }
 
