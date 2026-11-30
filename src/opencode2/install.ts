@@ -2196,7 +2196,8 @@ async function installAuth<Q, A>(
     attempts.clear()
     pendingRetries.clear()
     fallbackGuards.clear()
-    // Retain transport ownership for callbacks the host already captured.
+    // Per-session transport state goes. `byRequest` is kept, so a callback the
+    // host already captured still finds its owned attempt and is refused.
     latestTransportOwned.clear()
     transportSeen.clear()
     listeners.clear()

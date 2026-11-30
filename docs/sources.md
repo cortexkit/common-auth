@@ -1210,6 +1210,7 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | opencode2 | Records are bounded oldest-first and a deleted session's records are dropped | new (neither copy) | records are bounded and a deleted session is forgotten |
 | opencode2 | A throwing listener is logged and never reaches the host | new (neither copy) | a throwing listener is logged and never reaches the host |
 | opencode2 | Dispose removes every hook and ends the session-deletion listener | new (neither copy) | dispose removes every hook and ends the session listener |
+| opencode2 | After dispose begins, a late owned HTTP response becomes a fixed retryable 503 and a foreign one passes unchanged | new (neither copy) | dispose refuses only owned HTTP responses even after hook deregistration |
 | opencode2 | An attempt's value from accountHeaders reaches its select, quota, limit, response, stream-event, frame, end and retry hand-backs, and never another attempt's, with HTTP and WebSocket sessions interleaved | new (neither copy) | an attempt value reaches every event of its own attempt across interleaved sessions |
 | opencode2 | Sequential attempts of one session and kind keep their own values on both transports; the retry hook's error classifier and event get the attempt it judged | new (neither copy) | two sequential attempts in one session keep their own values |
 | opencode2 | A cancelled HTTP response body ends its attempt as cancelled, with output as observed | new (neither copy) | cancelling the response ends the attempt with output as observed |
