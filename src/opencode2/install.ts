@@ -385,7 +385,7 @@ async function installAuth<Q, A>(
   >()
   let seq = 0
   let attemptOrder = 0
-  let disposed = false
+  let disposal: Promise<void> | undefined
   /** Only active hook calls are held; forgetting never leaves a session tombstone. */
   const inFlight = new Map<
     string,
@@ -399,6 +399,25 @@ async function installAuth<Q, A>(
   }
   const describe = (error: unknown) =>
     error instanceof Error ? error.message : String(error)
+
+  // Track completion without changing when the adapter is called or what it returns.
+  const adapterWork = new Set<Promise<void>>()
+  const trackAdapterWork = <T>(run: () => T): T => {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    adapterWork.add(promise)
+    const settle = () => {
+      adapterWork.delete(promise)
+      resolve()
+    }
+    try {
+      const result = run()
+      void Promise.resolve(result).then(settle, settle)
+      return result
+    } catch (error) {
+      settle()
+      throw error
+    }
+  }
 
   const retireRequest = (request: RequestToken) => {
     request.excluded.clear()
@@ -452,7 +471,10 @@ async function installAuth<Q, A>(
     run: () => Promise<T>,
   ): Promise<T> => {
     const pending = choiceWork.get(sessionID)
-    return pending ? pending.then(() => afterChoiceWork(sessionID, run)) : run()
+    // A request-side choice runs outside the queue but may enqueue its own release.
+    return pending
+      ? pending.then(() => afterChoiceWork(sessionID, run))
+      : trackAdapterWork(run)
   }
   const releaseChoice = async (next: NonNullable<PendingRetry['next']>) => {
     try {
@@ -542,7 +564,7 @@ async function installAuth<Q, A>(
 
   const deliverEnd = async (attempt: Attempt<A>, outcome: AttemptOutcome) => {
     try {
-      await adapter.onAttemptEnd?.(attempt, outcome)
+      await trackAdapterWork(() => adapter.onAttemptEnd?.(attempt, outcome))
     } catch (error) {
       warn('opencode2 auth onAttemptEnd threw; the request is unaffected', {
         attemptId: attempt.attemptId,
@@ -692,7 +714,7 @@ async function installAuth<Q, A>(
         scope,
         `${providerID} ${scope.kind} request has no account: its auth selection was revoked by session forgetting or installation disposal`,
       )
-    if (disposed) throw revoked()
+    if (disposal) throw revoked()
     let selections = inFlight.get(scope.sessionID)
     if (!selections) {
       selections = { tokens: new Set(), interruptGeneration: 0 }
@@ -807,6 +829,7 @@ async function installAuth<Q, A>(
           fallback?.route.accountId ??
           newestOf(key)?.accountId
         supersede(key)
+        if (disposal) assertActive()
         const next = retried?.next
         const sameAccount = retried?.sameAccount
         const sameRoute =
@@ -901,7 +924,9 @@ async function installAuth<Q, A>(
     if (accountId !== undefined) {
       let result: Awaited<ReturnType<typeof adapter.accountHeaders>> | undefined
       try {
-        result = await adapter.accountHeaders({ ...scope, accountId })
+        result = await trackAdapterWork(() =>
+          adapter.accountHeaders({ ...scope, accountId }),
+        )
       } catch (error) {
         if (!handoff) throw error
         assertActive()
@@ -1089,7 +1114,7 @@ async function installAuth<Q, A>(
     event?: string,
   ) => {
     const attempt = rec.attempt
-    if (!attempt) return
+    if (disposal || !attempt) return
     const verdict = adapter.inspectEvent?.(
       event === undefined
         ? { transport, data, attempt }
@@ -1230,11 +1255,9 @@ async function installAuth<Q, A>(
                 request = new Request(request, { headers: unmarked })
               }
               request =
-                (await adapter.rewriteRequest({
-                  ...account,
-                  request,
-                  attempt,
-                })) ?? request
+                (await trackAdapterWork(() =>
+                  adapter.rewriteRequest?.({ ...account, request, attempt }),
+                )) ?? request
               assertActive()
             }
             const headers = new Headers(request.headers)
@@ -1260,6 +1283,7 @@ async function installAuth<Q, A>(
     await ctx.session.hook(
       'http.response',
       async (draft) => {
+        if (disposal) return
         const rec = byRequest.get(draft.request)
         if (!rec) {
           if (ownership) return
@@ -1278,12 +1302,15 @@ async function installAuth<Q, A>(
         if (adapter.answeredBy && rec.attempt) {
           const attempt = rec.attempt
           const answered = await failing(rec, async () =>
-            adapter.answeredBy?.({
-              request: draft.request,
-              response: original,
-              attempt,
-            }),
+            trackAdapterWork(() =>
+              adapter.answeredBy?.({
+                request: draft.request,
+                response: original,
+                attempt,
+              }),
+            ),
           )
+          if (disposal) return
           if (answered) rebind(rec, answered)
         }
         const account = accountOf(rec)
@@ -1296,19 +1323,24 @@ async function installAuth<Q, A>(
           attempt,
         )
         if (quota !== undefined) noteQuota(rec, 'http', quota, original.status)
+        if (disposal) return
         if (!original.ok && adapter.limitFromResponse) {
-          const signal = await adapter.limitFromResponse({
-            status: original.status,
-            headers: original.headers,
-            body: () => original.clone().text(),
-            attempt,
-          })
+          const signal = await trackAdapterWork(() =>
+            adapter.limitFromResponse?.({
+              status: original.status,
+              headers: original.headers,
+              body: () => original.clone().text(),
+              attempt,
+            }),
+          )
+          if (disposal) return
           if (signal) noteLimit(rec, signal, 'http')
         }
         // An error response carries no output, so its status is the outcome;
         // ending here keeps the end from depending on whether the host reads
         // the error body to the end.
         if (!original.ok || !original.body) finish(rec)
+        if (disposal) return
         let response = original
         if (original.body && (adapter.inspectEvent || adapter.onAttemptEnd)) {
           let body = original.body
@@ -1325,6 +1357,7 @@ async function installAuth<Q, A>(
           }
           response = new Response(
             trackBody(body, (error) => {
+              if (disposal) return
               if (error?.reason === 'failed') rec.readFailed = true
               finish(rec, error)
             }),
@@ -1336,21 +1369,25 @@ async function installAuth<Q, A>(
           )
         }
         if (adapter.rewriteResponse) {
-          const rewritten = await adapter.rewriteResponse({
-            ...account,
-            request: draft.request,
-            response,
-            attempt,
-          })
+          const rewritten = await trackAdapterWork(() =>
+            adapter.rewriteResponse?.({
+              ...account,
+              request: draft.request,
+              response,
+              attempt,
+            }),
+          )
           response = rewritten ?? response
         }
-        if (adapter.responseRetry) {
-          const disposition = await adapter.responseRetry({
-            ...account,
-            request: draft.request,
-            response,
-            attempt,
-          })
+        if (!disposal && adapter.responseRetry) {
+          const disposition = await trackAdapterWork(() =>
+            adapter.responseRetry?.({
+              ...account,
+              request: draft.request,
+              response,
+              attempt,
+            }),
+          )
           if (disposition === 'veto') rec.hostRetry = 'veto'
         }
         if (response !== original) draft.response = response
@@ -1429,6 +1466,7 @@ async function installAuth<Q, A>(
       await ctx.session.hook(
         'experimental.ws.send',
         async (draft) => {
+          if (disposal) return
           const scope = scopeOf(draft)
           if (
             ownership &&
@@ -1436,11 +1474,13 @@ async function installAuth<Q, A>(
           )
             return
           const rec = liveOnSocket(scope.sessionID, scope.kind)
-          const frame = await rewriteFrame({
-            ...scope,
-            attempt: rec?.attempt,
-            frame: draft.frame,
-          })
+          const frame = await trackAdapterWork(() =>
+            rewriteFrame({
+              ...scope,
+              attempt: rec?.attempt,
+              frame: draft.frame,
+            }),
+          )
           if (frame !== undefined) draft.frame = frame
         },
         scoped,
@@ -1451,6 +1491,7 @@ async function installAuth<Q, A>(
     await ctx.session.hook(
       'experimental.ws.receive',
       (draft) => {
+        if (disposal) return
         const key = keyOf(draft.sessionID, draft.kind)
         if (ownership && !ownedSockets.has(key)) return
         const fallback = fallbackGuards.get(key)
@@ -1473,6 +1514,7 @@ async function installAuth<Q, A>(
     await ctx.session.hook(
       'retry',
       async (draft) => {
+        if (disposal) return
         if (ownership && latestTransportOwned.get(draft.sessionID) !== true)
           return
         const hostDecision = draft.decision
@@ -1527,6 +1569,7 @@ async function installAuth<Q, A>(
           ) {
             rec.readFailed = true
             finish(rec, { reason: 'failed', message: draft.error.message })
+            if (disposal) checkRetryActive()
           }
           if (
             afterOutput &&
@@ -1948,6 +1991,7 @@ async function installAuth<Q, A>(
   }
 
   const forgetSession = (sessionID: string) => {
+    if (disposal) return
     revokeSelections(sessionID)
     clearFallbackGuards(sessionID)
     latestTransportOwned.delete(sessionID)
@@ -2018,6 +2062,7 @@ async function installAuth<Q, A>(
         const sessionEvents: ReturnType<typeof events.subscribe> =
           events.subscribe(subscriptionOptions)
         for await (const event of sessionEvents) {
+          if (disposal) break
           if (event.type === 'session.deleted')
             forgetSession(event.data.sessionID)
           else if (
@@ -2042,6 +2087,34 @@ async function installAuth<Q, A>(
     })()
   }
 
+  const stop = async () => {
+    for (const sessionID of inFlight.keys()) revokeSelections(sessionID)
+    abort.abort()
+    for (const rec of attempts.values())
+      abandon(rec, 'the installation was disposed')
+    attempts.clear()
+    for (const key of pendingRetries.keys()) discardPending(key)
+    fallbackGuards.clear()
+    ownedSockets.clear()
+    latestTransportOwned.clear()
+    transportSeen.clear()
+    listeners.clear()
+    // Revoked choices can still enqueue releases while settling.
+    while (choiceWork.size || adapterWork.size)
+      await Promise.all([...choiceWork.values(), ...adapterWork])
+    await Promise.all(
+      registrations.map(async (registration) => {
+        try {
+          await registration.dispose()
+        } catch (error) {
+          warn('opencode2 auth hook did not dispose cleanly', {
+            error: describe(error),
+          })
+        }
+      }),
+    )
+  }
+
   return {
     on(event, listener) {
       let set = listeners.get(event)
@@ -2062,32 +2135,12 @@ async function installAuth<Q, A>(
     get size() {
       return attempts.size
     },
-    async dispose() {
-      if (disposed) return
-      disposed = true
-      for (const sessionID of inFlight.keys()) revokeSelections(sessionID)
-      abort.abort()
-      for (const rec of attempts.values())
-        abandon(rec, 'the installation was disposed')
-      attempts.clear()
-      for (const key of pendingRetries.keys()) discardPending(key)
-      fallbackGuards.clear()
-      ownedSockets.clear()
-      latestTransportOwned.clear()
-      transportSeen.clear()
-      listeners.clear()
-      await Promise.all(choiceWork.values())
-      await Promise.all(
-        registrations.map(async (registration) => {
-          try {
-            await registration.dispose()
-          } catch (error) {
-            warn('opencode2 auth hook did not dispose cleanly', {
-              error: describe(error),
-            })
-          }
-        }),
-      )
+    dispose() {
+      if (disposal) return disposal
+      const { promise, resolve, reject } = Promise.withResolvers<void>()
+      disposal = promise
+      void stop().then(resolve, reject)
+      return promise
     },
   }
 }

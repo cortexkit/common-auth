@@ -343,6 +343,127 @@ describe('installOpenCode2Auth revocation', () => {
     await installation.dispose()
   })
 
+  for (const hook of ['accountHeaders', 'rewriteRequest'] as const) {
+    test(`dispose drains an in-flight ${hook} call`, async () => {
+      const host = fakeHost()
+      const entered = deferred<void>()
+      const release = deferred<void>()
+      async function hold() {
+        entered.resolve()
+        await release.promise
+      }
+      const { adapter } = fakeAdapter(
+        undefined,
+        hook === 'accountHeaders'
+          ? {
+              accountHeaders: async () => {
+                await hold()
+                return ACCOUNT_HEADERS
+              },
+            }
+          : {
+              rewriteRequest: async () => {
+                await hold()
+                return undefined
+              },
+            },
+      )
+      const installation = await installOpenCode2Auth(host.ctx, adapter)
+      const outcome = host
+        .fire('http.request', draftFor('http.request'))
+        .catch((error: unknown) => error)
+      await entered.promise
+
+      const completed: string[] = []
+      const first = installation.dispose().then(() => completed.push('first'))
+      const second = installation.dispose().then(() => completed.push('second'))
+      try {
+        // Let disposal advance while the adapter is still suspended.
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(completed).toEqual([])
+      } finally {
+        release.resolve()
+        await Promise.all([first, second])
+      }
+      refusal(await outcome)
+    })
+  }
+
+  test('WebSocket sends arriving after disposal begins do not call the adapter', async () => {
+    const host = fakeHost()
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const frames: string[] = []
+    const { adapter } = fakeAdapter(undefined, {
+      rewriteWebSocketFrame: async ({ frame }) => {
+        frames.push(frame)
+        if (frame === 'first') {
+          entered.resolve()
+          await release.promise
+        }
+        return `rewritten ${frame}`
+      },
+    })
+    const installation = await installOpenCode2Auth(host.ctx, adapter)
+    // Keep the callback to simulate delivery by the host even after unregistering.
+    const send = host.hooks.find(
+      (hook) => hook.name === 'experimental.ws.send',
+    )!
+    const first = host.fire('experimental.ws.send', {
+      ...scopeFor(),
+      frame: 'first',
+    })
+    await entered.promise
+    const disposal = installation.dispose()
+    async function lateSend(frame: string) {
+      const draft = { ...scopeFor(), frame }
+      await send.callback(draft as never)
+      expect(draft.frame).toBe(frame)
+    }
+    try {
+      await lateSend('during disposal')
+    } finally {
+      release.resolve()
+      await Promise.all([first, disposal])
+    }
+    await lateSend('after disposal')
+    expect(frames).toEqual(['first'])
+    expect((await first).frame).toBe('rewritten first')
+  })
+
+  test('a response rewrite finishing during disposal does not start response retry', async () => {
+    const host = fakeHost()
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    let retryCalls = 0
+    const { adapter } = fakeAdapter(undefined, {
+      onAttemptEnd: () => {},
+      rewriteResponse: async () => {
+        entered.resolve()
+        await release.promise
+        return undefined
+      },
+      responseRetry: () => {
+        retryCalls++
+        return undefined
+      },
+    })
+    const installation = await installOpenCode2Auth(host.ctx, adapter)
+    const draft = await host.fire('http.request', draftFor('http.request'))
+    const response = host.fire('http.response', {
+      ...scopeFor('primary', draft.sessionID),
+      request: draft.request!,
+      response: new Response('ok'),
+    })
+    await entered.promise
+    const disposal = installation.dispose()
+    release.resolve()
+    const result = await response
+    await disposal
+    expect(retryCalls).toBe(0)
+    expect(await result.response.text()).toBe('ok')
+  })
+
   for (const checkpoint of ['attempt end', 'limit listener'] as const) {
     test(`forget while retry awaits ${checkpoint} refuses locally without remembering a retry`, async () => {
       const host = fakeHost()
