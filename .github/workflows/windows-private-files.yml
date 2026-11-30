@@ -48,6 +48,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.2'
+          # windows-11-arm image 20261123 restores the cached Bun archive
+          # without bun.exe in place; install Bun fresh there.
+          no-cache: ${{ runner.arch == 'ARM64' }}
       - name: Build the ownership timing probe
         shell: pwsh
         run: |
@@ -88,6 +91,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ matrix.runtime == 'bun-1.3.14' && '1.3.14' || '1.4.2' }}
+          # windows-11-arm image 20261123 restores the cached Bun archive
+          # without bun.exe in place; install Bun fresh there.
+          no-cache: ${{ runner.arch == 'ARM64' }}
       - name: Install locked client and build common-auth
         timeout-minutes: 8
         shell: pwsh
@@ -141,6 +147,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ matrix.bun }}
+          # windows-11-arm image 20261123 restores the cached Bun archive
+          # without bun.exe in place; install Bun fresh there.
+          no-cache: ${{ runner.arch == 'ARM64' }}
       - name: Discovery hub tests on Windows private files
         timeout-minutes: 10
         shell: pwsh
@@ -185,9 +194,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.2'
-          # On windows-11-arm this job twice restored the cached Bun archive
-          # without bun.exe in place (30 Nov 2026), so install it fresh.
-          no-cache: true
+          # windows-11-arm image 20261123 restores the cached Bun archive
+          # without bun.exe in place; install Bun fresh there.
+          no-cache: ${{ runner.arch == 'ARM64' }}
       - name: Build and install a real npm OpenCode launcher
         shell: pwsh
         run: |
@@ -236,6 +245,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.2'
+          # windows-11-arm image 20261123 restores the cached Bun archive
+          # without bun.exe in place; install Bun fresh there.
+          no-cache: ${{ runner.arch == 'ARM64' }}
       - name: Install published backend and build common-auth
         timeout-minutes: 8
         shell: pwsh
@@ -296,6 +308,9 @@ jobs:
         if: always()
         with:
           bun-version: '1.3.14'
+          # windows-11-arm image 20261123 restores the cached Bun archive
+          # without bun.exe in place; install Bun fresh there.
+          no-cache: ${{ runner.arch == 'ARM64' }}
       - name: Bun 1.3.14 native loader smoke
         id: bun1314_load
         timeout-minutes: 2
