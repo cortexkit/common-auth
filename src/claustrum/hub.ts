@@ -17,7 +17,10 @@ import { dirname, join, resolve } from 'node:path'
 import { createLogger } from '../logger/index.js'
 import type { QuotaObservation } from '../quota/index.js'
 import { combineAbortSignals } from '../util/any-signal.js'
-import { ClaustrumUnreachableError } from './availability.js'
+import {
+  type ClaustrumTransportCallbacks,
+  ClaustrumUnreachableError,
+} from './availability.js'
 import {
   type ClaustrumConsumer,
   type ClaustrumConsumerOptions,
@@ -148,7 +151,8 @@ export interface ClaustrumDiscoveryHubOptions {
  * here. The type parameter matches the consumer `member` returns; members
  * have no insula source.
  */
-export interface ClaustrumHubMemberOptions<_Q = QuotaObservation> {
+export interface ClaustrumHubMemberOptions<_Q = QuotaObservation>
+  extends ClaustrumTransportCallbacks {
   /**
    * Ids of the plugin's local pool rows; no vault route id may equal one.
    * Read on every projection and install, so it may change at any time.
@@ -581,6 +585,10 @@ export class ClaustrumDiscoveryHub {
       ...(options.onRoster && { onRoster: options.onRoster }),
       ...(options.onDiscovery && { onDiscovery: options.onDiscovery }),
       ...(options.onError && { onError: options.onError }),
+      ...(options.onTransportLost && {
+        onTransportLost: options.onTransportLost,
+      }),
+      ...(options.onReachable && { onReachable: options.onReachable }),
       logger: options.logger ?? this.#logger,
       ...(this.#options.now && { now: this.#options.now }),
     } as ClaustrumConsumerOptions<Q>
@@ -717,6 +725,12 @@ export class ClaustrumDiscoveryHub {
         tokenPath: this.#options.tokenPath,
         parseIdentity: this.#options.parseIdentity,
         requireAssertion: this.#options.requireAssertion,
+        onTransportLost: (info) => {
+          for (const entry of this.#open()) entry.hooks?.onTransportLost?.(info)
+        },
+        onReachable: () => {
+          for (const entry of this.#open()) entry.hooks?.onReachable?.()
+        },
         now: this.#options.now,
         logger: this.#logger,
         setTimeoutImpl: this.#options.setTimeoutImpl,

@@ -4,7 +4,7 @@ import {
   SocketTimeoutError,
   SubcCallError,
 } from '@cortexkit/subc-client'
-import { ClaustrumConsumerError } from './errors.js'
+import { ClaustrumConsumerError, type ClaustrumLogger } from './errors.js'
 
 export type VaultFailureClass = 'unreachable' | 'answered'
 
@@ -107,6 +107,37 @@ export class ClaustrumUnreachableError extends ClaustrumConsumerError {
     this.name = 'ClaustrumUnreachableError'
     if (reason === 'host-accessor-missing' || reason === 'host-accessor-failed')
       this.reason = reason
+  }
+}
+
+export interface ClaustrumTransportCallbacks {
+  /** Once per recorded outage, whether or not there are any kept receipts. */
+  onTransportLost?: (info: {
+    reason?: ClaustrumUnreachableError['reason']
+  }) => unknown
+  /** Once when a vault answer clears a recorded outage. */
+  onReachable?: () => unknown
+}
+
+/** Warn on callback failure without awaiting plugin work. */
+export function notifyVaultTransport<Args extends unknown[]>(
+  logger: ClaustrumLogger,
+  name: keyof ClaustrumTransportCallbacks,
+  callback: ((...args: Args) => unknown) | undefined,
+  ...args: Args
+): void {
+  if (!callback) return
+  const warn = () => {
+    try {
+      logger.warn('vault transport callback failed', { callback: name })
+    } catch {
+      // Neither a plugin callback nor its logger may replace the vault outcome.
+    }
+  }
+  try {
+    void Promise.resolve(callback(...args)).catch(warn)
+  } catch {
+    warn()
   }
 }
 

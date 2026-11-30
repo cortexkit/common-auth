@@ -139,7 +139,13 @@ function unauthorized() {
 test('send waits for a cold unreachable vault before dispatching', async () => {
   const f = await fixture()
   const timers = fakeTimers()
-  const consumer = managedConsumer({ ...f.options, ...timers })
+  const transport: unknown[] = []
+  const consumer = managedConsumer({
+    ...f.options,
+    ...timers,
+    onTransportLost: (info) => transport.push(['lost', info]),
+    onReachable: () => transport.push(['reachable']),
+  })
   const roster = await consumer.refresh()
   const get = f.client.getScoped
   let attempts = 0
@@ -159,10 +165,13 @@ test('send waits for a cold unreachable vault before dispatching', async () => {
   )
   await until(() => timers.pending().includes(250), 'receipt retry backoff')
   expect(dispatched).toBe(0)
+  const beforeRetry = [...transport]
   timers.fire(250)
   expect((await pending).status).toBe(200)
   expect(attempts).toBe(2)
   expect(dispatched).toBe(1)
+  expect(beforeRetry).toEqual([['lost', {}]])
+  expect(transport).toEqual([['lost', {}], ['reachable']])
   expect(timers.pending()).toEqual([])
 })
 

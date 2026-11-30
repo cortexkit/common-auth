@@ -3,7 +3,11 @@ import { createLogger } from '../logger/index.js'
 import type { QuotaObservation } from '../quota/index.js'
 import type { RoutingRow } from '../routing/index.js'
 import { combineAbortSignals } from '../util/any-signal.js'
-import { ClaustrumUnreachableError } from './availability.js'
+import {
+  type ClaustrumTransportCallbacks,
+  ClaustrumUnreachableError,
+  notifyVaultTransport,
+} from './availability.js'
 import {
   type ClaustrumFamily,
   type ClaustrumRosterWatch,
@@ -61,7 +65,8 @@ import type {
 } from './usage.js'
 import { SAFETY_POLL_MS, type WatchMode } from './watch.js'
 
-export interface ClaustrumConsumerOptions<Q = QuotaObservation> {
+export interface ClaustrumConsumerOptions<Q = QuotaObservation>
+  extends ClaustrumTransportCallbacks {
   /**
    * The roster file: one row per vault account (route id, credential id,
    * account identity, state, quota), plus the accounts the user declined. It
@@ -182,7 +187,7 @@ export interface HubRefreshOutcome {
 }
 
 /** What the hub may do to one member's memory. Package-internal. */
-export interface HubMemberHooks {
+export interface HubMemberHooks extends ClaustrumTransportCallbacks {
   /** Observe a hub discovery without relying on member refresh overrides. */
   discovery(promise: Promise<HubRefreshOutcome | undefined>): void
   /**
@@ -402,6 +407,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         tokenPath: this.#options.tokenPath,
         parseIdentity: this.#options.parseIdentity,
         requireAssertion: this.#options.requireAssertion,
+        onTransportLost: this.#options.onTransportLost,
+        onReachable: this.#options.onReachable,
         now: this.#options.now,
         logger: this.#logger,
         setTimeoutImpl: this.#options.setTimeoutImpl,
@@ -952,6 +959,23 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       }),
       onError: (error) => {
         if (!this.#shutdown.signal.aborted) this.#options.onError?.(error)
+      },
+      onTransportLost: (info) => {
+        if (this.#shutdown.signal.aborted) return
+        notifyVaultTransport(
+          this.#logger,
+          'onTransportLost',
+          this.#options.onTransportLost,
+          info,
+        )
+      },
+      onReachable: () => {
+        if (this.#shutdown.signal.aborted) return
+        notifyVaultTransport(
+          this.#logger,
+          'onReachable',
+          this.#options.onReachable,
+        )
       },
     }
   }

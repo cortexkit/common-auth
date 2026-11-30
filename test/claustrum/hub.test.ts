@@ -2972,6 +2972,54 @@ test('hub faults: transport loss is one outage for every member, and the first a
   expect(f.vault.closes()).toBe(0)
 })
 
+test('a shared custody hub notifies both consumers until one closes', async () => {
+  const f = await hubFixture()
+  const alphaEvents: unknown[] = []
+  const betaEvents: unknown[] = []
+  const alphaLogs = captureLogger()
+  const alpha = f.member('alpha', {
+    logger: alphaLogs.logger,
+    onTransportLost: (info) => {
+      alphaEvents.push(['lost', info])
+      throw new Error('alpha callback failure')
+    },
+    onReachable: () => alphaEvents.push(['reachable']),
+  })
+  f.member('beta', {
+    onTransportLost: (info) => betaEvents.push(['lost', info]),
+    onReachable: () => betaEvents.push(['reachable']),
+  })
+  await f.start()
+  f.vault.listFails = offline
+  await f.tick()
+  await f.tick()
+  expect(alphaEvents).toEqual([['lost', {}]])
+  expect(betaEvents).toEqual(alphaEvents)
+  expect(alphaLogs.records).toContainEqual({
+    level: 'warn',
+    message: 'vault transport callback failed',
+    data: { callback: 'onTransportLost' },
+  })
+
+  f.vault.listFails = undefined
+  f.timers.fire(2_000)
+  await until(() => betaEvents.length === 2, 'probe recovery notification')
+  expect(alphaEvents).toEqual([['lost', {}], ['reachable']])
+  expect(betaEvents).toEqual(alphaEvents)
+  await alpha.dispose()
+  f.vault.listFails = offline
+  await f.tick()
+  f.vault.listFails = undefined
+  await f.tick()
+  expect(alphaEvents).toEqual([['lost', {}], ['reachable']])
+  expect(betaEvents).toEqual([
+    ['lost', {}],
+    ['reachable'],
+    ['lost', {}],
+    ['reachable'],
+  ])
+})
+
 test('hub faults: a confirming refusal drops every kept receipt and reaches each member once, with no inactive transition', async () => {
   // Keep the receipt wait's deadline exact while the test fires fake timers.
   const f = await hubFixture({ watch: true, hub: { now: () => 1_000_000 } })

@@ -1198,6 +1198,9 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | claustrum | A late answer restores reachability but leaves no usable receipt | new (`test/claustrum/receipt-wait.test.ts`) | a late fresh answer clears the outage without keeping or serving its receipt |
 | claustrum | Usable kept receipts still serve during a foreground attempt and rest | new (`test/claustrum/receipt-wait.test.ts`) | a kept receipt still serves during a failed cold attempt and its rest |
 | claustrum | An answered refusal retains its error type and ends the outage | new (`test/claustrum/receipt-wait.test.ts`) | an answered refusal from an outage attempt keeps its original error and ends the outage |
+| claustrum | Transport observers receive one outage and recovery notification per transition | new (`test/claustrum/receipt-wait.test.ts`) | custody emits one transition callback per outage and probe recovery |
+| claustrum | Callback failures warn without replacing the vault outcome | new (`test/claustrum/receipt-wait.test.ts`) | throwing and rejecting transport callbacks do not affect authorize |
+| claustrum | Shared custody notifies open hub members independently | new (`test/claustrum/hub.test.ts`) | a shared custody hub notifies both consumers until one closes |
 | opencode2 | Every hook, including experimental.ws.send without an adapter frame rewrite, is scoped to the adapter's provider | new (neither copy) | registers every hook scoped to the adapter provider |
 | opencode2 | model.request picks the account per session and request kind and sets its headers, with the attempt mark | new (neither copy) | model.request picks the account per session and kind and sets its headers |
 | opencode2 | A later request of the same session can switch account and is told the previous one | new (neither copy) | a later request of the same session switches account and names the previous one |

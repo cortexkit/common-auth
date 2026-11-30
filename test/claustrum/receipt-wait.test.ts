@@ -27,7 +27,12 @@ const flush = async () => {
   for (let turn = 0; turn < 40; turn++) await Promise.resolve()
 }
 
-function scenario() {
+function scenario(
+  callbacks: Pick<
+    ConstructorParameters<typeof ClaustrumScopedCustody>[0],
+    'onTransportLost' | 'onReachable'
+  > = {},
+) {
   let now = 0
   const timers = new Set<{
     at: number
@@ -69,6 +74,7 @@ function scenario() {
     recordVersion: 1,
     expiresAtMs: now + 3_600_000,
   })
+  const logs = captureLogger()
   const custody = lifetime.manage(
     new ClaustrumScopedCustody({
       client: {
@@ -82,15 +88,17 @@ function scenario() {
       },
       family,
       readToken: async () => ({ token: 'ab'.repeat(32), token_generation: 1 }),
-      logger: captureLogger().logger,
+      logger: logs.logger,
       now: () => now,
       setTimeoutImpl,
       clearTimeoutImpl,
+      ...callbacks,
     }),
   )
   return {
     custody,
     calls,
+    logs,
     unavailable,
     answer,
     now: () => now,
@@ -132,15 +140,80 @@ function observed(pending: Promise<ClaustrumScopedAttempt>) {
   return () => result
 }
 
+test('custody emits one transition callback per outage and probe recovery', async () => {
+  const events: unknown[] = []
+  const s = scenario({
+    onTransportLost: (info) => events.push(['lost', info]),
+    onReachable: () => events.push(['reachable']),
+  })
+  const cold = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(cold()).toBeUndefined()
+  expect(s.custody.keptReceiptState().active).toBe(false)
+  expect(events).toEqual([['lost', {}]])
+  await s.advance(750)
+  expect(s.calls).toEqual([0, 250, 750])
+  expect(events).toEqual([['lost', {}]])
+  s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+  await s.advance(1_250)
+  expect(events).toEqual([['lost', {}], ['reachable']])
+  s.custody.reachable()
+  expect(events).toEqual([['lost', {}], ['reachable']])
+
+  s.custody.transportLost(new ClaustrumUnreachableError('host-accessor-failed'))
+  s.custody.transportLost()
+  s.custody.reachable()
+  expect(events).toEqual([
+    ['lost', {}],
+    ['reachable'],
+    ['lost', { reason: 'host-accessor-failed' }],
+    ['reachable'],
+  ])
+})
+
+test('throwing and rejecting transport callbacks do not affect authorize', async () => {
+  const s = scenario({
+    onTransportLost: () => {
+      throw new Error('plugin error with private detail')
+    },
+    onReachable: async () => {
+      throw new Error('plugin error with private detail')
+    },
+  })
+  const result = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  s.setGet(async () => s.answer())
+  await s.advance(250)
+  expect(result()?.value?.accessToken).toBe('recovered-token')
+  expect(
+    s.logs.records
+      .filter((record) => record.level === 'warn')
+      .map((record) => record.message),
+  ).toEqual([
+    'serving kept vault receipt',
+    'vault transport callback failed',
+    'vault transport callback failed',
+  ])
+  expect(
+    s.logs.records
+      .filter((record) => record.level === 'info')
+      .map((record) => record.message),
+  ).toEqual(['vault receipt serving resumed'])
+  expect(JSON.stringify(s.logs.records)).not.toContain('private detail')
+})
+
 test('the first silent fresh authorize records an outage at ten seconds', async () => {
-  const s = scenario()
+  const events: unknown[] = []
+  const s = scenario({ onTransportLost: (info) => events.push(info) })
   s.setGet(() => new Promise(() => {}))
   const result = observed(s.custody.authorize(identity))
   await s.advance(9_999)
   expect(result()).toBeUndefined()
+  expect(events).toEqual([])
   await s.advance(1)
   expect(result()?.error).toBeInstanceOf(ClaustrumUnreachableError)
   expect(s.calls).toEqual([0])
+  expect(events).toEqual([{}])
   expect(s.pending()).toEqual([2_000]) // The outage scheduled an idle probe.
 })
 

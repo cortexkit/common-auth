@@ -9,8 +9,10 @@ import {
 import { createLogger } from '../logger/index.js'
 import { combineAbortSignals } from '../util/any-signal.js'
 import {
+  type ClaustrumTransportCallbacks,
   ClaustrumUnreachableError,
   classifyVaultFailure,
+  notifyVaultTransport,
 } from './availability.js'
 import { readClaustrumEnrollmentToken } from './enrollment.js'
 import { ClaustrumConsumerError, type ClaustrumLogger } from './errors.js'
@@ -633,6 +635,7 @@ export class ClaustrumScopedCustody {
   readonly #parseIdentity?: IdentityParser
   readonly #requireAssertion: boolean
   readonly #logger: ClaustrumLogger
+  readonly #transportCallbacks: ClaustrumTransportCallbacks
   readonly #provenance = new WeakMap<
     ClaustrumScopedAttempt,
     { token: string }
@@ -671,28 +674,30 @@ export class ClaustrumScopedCustody {
   #onDrainTimeout?: (pendingOperations: number) => void
   #disposing?: Promise<void>
 
-  constructor(options: {
-    /** While hosted, only a client returned by connectVaultHost is accepted. */
-    client?: ClaustrumScopedClient
-    /** Enrollment-name prefix, required when using the default host client. */
-    pluginId?: string
-    family: ClaustrumFamilyInput
-    tokenPath?: string
-    readToken?: () => Promise<EnrollmentTokenFile>
-    parseIdentity?: IdentityParser
-    /**
-     * Issue a receipt only when the vault's served reply itself names the
-     * requested credential id and the roster's (known) account identity. For
-     * providers whose tokens are opaque, where nothing else can prove which
-     * account a token belongs to. Off by default: then an absent assertion is
-     * no claim, and the receipt says where its identity came from.
-     */
-    requireAssertion?: boolean
-    now?: () => number
-    logger?: ClaustrumLogger
-    setTimeoutImpl?: typeof setTimeout
-    clearTimeoutImpl?: typeof clearTimeout
-  }) {
+  constructor(
+    options: ClaustrumTransportCallbacks & {
+      /** While hosted, only a client returned by connectVaultHost is accepted. */
+      client?: ClaustrumScopedClient
+      /** Enrollment-name prefix, required when using the default host client. */
+      pluginId?: string
+      family: ClaustrumFamilyInput
+      tokenPath?: string
+      readToken?: () => Promise<EnrollmentTokenFile>
+      parseIdentity?: IdentityParser
+      /**
+       * Issue a receipt only when the vault's served reply itself names the
+       * requested credential id and the roster's (known) account identity. For
+       * providers whose tokens are opaque, where nothing else can prove which
+       * account a token belongs to. Off by default: then an absent assertion is
+       * no claim, and the receipt says where its identity came from.
+       */
+      requireAssertion?: boolean
+      now?: () => number
+      logger?: ClaustrumLogger
+      setTimeoutImpl?: typeof setTimeout
+      clearTimeoutImpl?: typeof clearTimeout
+    },
+  ) {
     if (hasVaultHost() && options.client && !isVaultHostClient(options.client))
       throw new ClaustrumUnreachableError()
     const tokenPath = options.tokenPath
@@ -719,6 +724,10 @@ export class ClaustrumScopedCustody {
     this.#requireAssertion = options.requireAssertion ?? false
     this.#now = options.now ?? Date.now
     this.#logger = options.logger ?? defaultLogger
+    this.#transportCallbacks = {
+      onTransportLost: options.onTransportLost,
+      onReachable: options.onReachable,
+    }
     this.#warnShutdown = shutdownWarning(this.#logger)
     this.#setTimeout = options.setTimeoutImpl ?? setTimeout
     this.#clearTimeout = options.clearTimeoutImpl ?? clearTimeout
@@ -761,15 +770,24 @@ export class ClaustrumScopedCustody {
   /** A watch losing its transport is the same outage as an unreachable read. */
   transportLost(error?: unknown): void {
     if (this.#closed || this.#outage) return
+    const unreachable = new ClaustrumUnreachableError(
+      error instanceof ClaustrumUnreachableError ? error.reason : undefined,
+    )
     this.#outage = {
       since: this.#now(),
-      error: new ClaustrumUnreachableError(
-        error instanceof ClaustrumUnreachableError ? error.reason : undefined,
-      ),
+      error: unreachable,
       restUntil: -Infinity,
     }
     this.#logger.warn('serving kept vault receipt', { reason: 'unreachable' })
     this.#scheduleProbe()
+    notifyVaultTransport(
+      this.#logger,
+      'onTransportLost',
+      this.#transportCallbacks.onTransportLost,
+      Object.freeze(
+        unreachable.reason === undefined ? {} : { reason: unreachable.reason },
+      ),
+    )
   }
 
   /** Any vault answer ends transport fallback, even when it refuses access. */
@@ -783,6 +801,11 @@ export class ClaustrumScopedCustody {
     ;(this.#logger.info ?? defaultLogger.info)(
       'vault receipt serving resumed',
       { reason: 'reachable' },
+    )
+    notifyVaultTransport(
+      this.#logger,
+      'onReachable',
+      this.#transportCallbacks.onReachable,
     )
   }
 
