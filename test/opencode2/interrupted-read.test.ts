@@ -302,7 +302,8 @@ describe('interrupted HTTP output', () => {
   })
 
   for (const cancellation of ['dispose', 'forget', 'mixed'] as const) {
-    test(`${cancellation} during the continuation check releases the result`, async () => {
+    const release = cancellation !== 'dispose'
+    test(`${cancellation} during the continuation check ${release ? 'releases' : 'discards'} the result`, async () => {
       const t = await setup()
       let entered!: () => void
       const started = new Promise<void>((resolve) => {
@@ -335,7 +336,7 @@ describe('interrupted HTTP output', () => {
           await expect(retrying).rejects.toMatchObject({ kind: 'no-account' })
         }
         await disposing
-        expect(t.dropSameAccountRetry).toHaveBeenCalledTimes(1)
+        expect(t.dropSameAccountRetry).toHaveBeenCalledTimes(release ? 1 : 0)
       } finally {
         await t.auth.dispose()
       }

@@ -1190,7 +1190,7 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | claustrum | Enrollment re-proposes after a lost reply (real client) | new (neither copy) | enrollment re-proposes with the persisted secret after a restart before the request id was saved |
 | claustrum | Declined interlock over refreshes (real client) | new (neither copy) | a declined vault account stays declined across refreshes and version bumps until its account changes |
 | claustrum | View cursor ignores token refreshes (real client) | new (neither copy) | the view cursor notifies on visible changes and ignores token refreshes |
-| opencode2 | Every hook is registered and scoped to the adapter's provider; other providers' requests are untouched | new (neither copy) | registers every recipe hook scoped to the adapter provider |
+| opencode2 | Every hook, including experimental.ws.send without an adapter frame rewrite, is scoped to the adapter's provider | new (neither copy) | registers every hook scoped to the adapter provider |
 | opencode2 | model.request picks the account per session and request kind and sets its headers, with the attempt mark | new (neither copy) | model.request picks the account per session and kind and sets its headers |
 | opencode2 | A later request of the same session can switch account and is told the previous one | new (neither copy) | a later request of the same session switches account and names the previous one |
 | opencode2 | http.request writes the account credential over the host credential, keeping the body, and removes the attempt mark | new (neither copy) | http.request writes the account credential over the host credential |
@@ -1232,7 +1232,7 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | opencode2 | A transport hook on an attempt that already went out starts a new attempt | new (neither copy) | a second send without model.request gets its own attempt |
 | opencode2 | Bare header edits still work and leave the attempt value undefined; the attempt's transport is set by the transport hook | new (neither copy) | bare header edits leave the attempt value undefined |
 | opencode2 | A throwing onAttemptEnd is logged and never reaches the host | new (neither copy) | a throwing end callback is logged and never reaches the host |
-| opencode2 | experimental.ws.send is registered, scoped to the provider, only for an adapter that rewrites frames | new (neither copy) | the send hook is registered only for an adapter that rewrites frames |
+| opencode2 | experimental.ws.send is registered and provider-scoped when the adapter rewrites frames | new (neither copy) | the send hook is provider-scoped when the adapter rewrites frames |
 | opencode2 | Every outgoing frame of the provider is rewritten, with the live attempt or none; other providers' frames are untouched | new (neither copy) | every outgoing frame is rewritten, with its attempt when one can be tied to it |
 | opencode2 | A frame rewrite returning undefined sends the frame unchanged | new (neither copy) | a rewrite returning undefined sends the frame unchanged |
 | opencode2 | Forget after account choice fences model.request before accountHeaders, header publication or a send | new (neither copy) | forget after chooseAccount refuses model.request without publishing or preparing auth |

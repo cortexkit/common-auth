@@ -66,7 +66,22 @@ export interface EventVerdict<Q> {
  */
 export type HeaderEdits = Readonly<Record<string, string | null>>
 
-export interface ChooseAccountInput extends RequestScope {
+interface AdapterHookInput {
+  /**
+   * The installer always sets this. It aborts on installation disposal, or
+   * when the HTTP request is aborted for hooks with a request signal.
+   * Optional for callers that invoke adapter hooks directly.
+   */
+  readonly signal?: AbortSignal
+}
+
+/** Cancellation context for hooks that take positional arguments. */
+interface AdapterHookContext {
+  /** Aborts on installation disposal or when the associated HTTP request aborts. */
+  readonly signal: AbortSignal
+}
+
+export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
   /** The retry hook's advance choice (which may hold), or a request's own choice. */
   readonly phase: 'retry' | 'request'
   /** Next-attempt label (first retry is 2); also carried by a consumed hold's wake. */
@@ -241,7 +256,9 @@ export interface HostError {
 }
 
 /** The known route and host error for an identity-preserving retry. */
-export interface SameAccountRetryInput extends AccountRequest {
+export interface SameAccountRetryInput
+  extends AccountRequest,
+    AdapterHookInput {
   readonly error: HostError
   /** The host's retry attempt count. */
   readonly attempt: number
@@ -272,6 +289,8 @@ export interface SameAccountRetryResult {
  * `A` is the plugin's per-attempt value (see `Attempt`).
  * `Choice` defaults to the legacy ID-only result so existing adapters' direct
  * callers still see IDs. Opt into retry directives with `ChooseAccountResult`.
+ * The installer supplies a cancellation signal on every hook input (in the
+ * trailing context for positional hooks); direct callers may omit it.
  */
 export interface OpenCode2AuthAdapter<
   Q = unknown,
@@ -316,9 +335,9 @@ export interface OpenCode2AuthAdapter<
   /**
    * Releases a kept retry choice that will not be used: no retry, a changed
    * model or agent, a user interrupt, a non-shutdown terminal event for a retry
-   * without an output pin, session forgetting/deletion, disposal, record
-   * eviction or a targeted hold's wake re-check. A hold releases the refused
-   * account's choice.
+   * that isn't pinned to the account that started producing output, session
+   * forgetting/deletion, record eviction or a targeted hold's wake re-check.
+   * A hold releases the refused account's choice.
    * Called once with the original choose input plus its returned accountId,
    * never for a used choice. Awaited before any later chooseAccount for the
    * same session; errors are logged and swallowed. A model/agent change
@@ -340,7 +359,7 @@ export interface OpenCode2AuthAdapter<
    * attempt's `data`, handed back on everything that belongs to the attempt.
    */
   accountHeaders(
-    input: AccountRequest,
+    input: AccountRequest & AdapterHookInput,
   ):
     | Promise<HeaderEdits | AccountHeadersResult<A>>
     | HeaderEdits
@@ -352,10 +371,11 @@ export interface OpenCode2AuthAdapter<
    * than changing `model.request`.
    */
   rewriteRequest?(
-    input: AccountRequest & {
-      readonly request: Request
-      readonly attempt: Attempt<A>
-    },
+    input: AccountRequest &
+      AdapterHookInput & {
+        readonly request: Request
+        readonly attempt: Attempt<A>
+      },
   ): Promise<Request | undefined> | Request | undefined
   /**
    * Optional response rewrite (body stream, status). It receives the
@@ -363,11 +383,12 @@ export interface OpenCode2AuthAdapter<
    * detection always sees the provider's own events.
    */
   rewriteResponse?(
-    input: AccountRequest & {
-      readonly request: Request
-      readonly response: Response
-      readonly attempt: Attempt<A>
-    },
+    input: AccountRequest &
+      AdapterHookInput & {
+        readonly request: Request
+        readonly response: Response
+        readonly attempt: Attempt<A>
+      },
   ): Promise<Response | undefined> | Response | undefined
   /**
    * Optional retry policy for the final HTTP response. Runs immediately after
@@ -380,11 +401,12 @@ export interface OpenCode2AuthAdapter<
    * including an earlier veto.
    */
   responseRetry?(
-    input: AccountRequest & {
-      readonly request: Request
-      readonly response: Response
-      readonly attempt: Attempt<A>
-    },
+    input: AccountRequest &
+      AdapterHookInput & {
+        readonly request: Request
+        readonly response: Response
+        readonly attempt: Attempt<A>
+      },
   ): Promise<'leave' | 'veto' | undefined> | 'leave' | 'veto' | undefined
   /**
    * Optional. For an adapter whose own sender can move a request to another
@@ -400,21 +422,24 @@ export interface OpenCode2AuthAdapter<
    * never reaches the installer: the adapter accounts for it itself.
    * Throwing ends the attempt as `failed` and fails the response hook.
    */
-  answeredBy?(input: {
-    readonly request: Request
-    readonly response: Response
-    readonly attempt: Attempt<A>
-  }): Promise<ResponseAccount<A> | undefined> | ResponseAccount<A> | undefined
+  answeredBy?(
+    input: AdapterHookInput & {
+      readonly request: Request
+      readonly response: Response
+      readonly attempt: Attempt<A>
+    },
+  ): Promise<ResponseAccount<A> | undefined> | ResponseAccount<A> | undefined
   /**
    * Optional WebSocket URL rewrite. With `gateOnPlaceholder`, runs only for
    * handshakes whose prepared credential belongs to this plugin's login.
    * Return `undefined` to keep the URL.
    */
   rewriteHandshakeURL?(
-    input: AccountRequest & {
-      readonly url: string
-      readonly attempt: Attempt<A>
-    },
+    input: AccountRequest &
+      AdapterHookInput & {
+        readonly url: string
+        readonly attempt: Attempt<A>
+      },
   ): string | undefined
   /**
    * Optional rewrite of each outgoing WebSocket frame of this provider,
@@ -453,38 +478,44 @@ export interface OpenCode2AuthAdapter<
    * handshake, including frames after that socket's attempt has ended.
    */
   rewriteWebSocketFrame?(
-    input: RequestScope & {
-      readonly attempt: Attempt<A> | undefined
-      readonly frame: string
-    },
+    input: RequestScope &
+      AdapterHookInput & {
+        readonly attempt: Attempt<A> | undefined
+        readonly frame: string
+      },
   ): Promise<string | undefined> | string | undefined
   /** Quota carried in HTTP response headers. */
   quotaFromHeaders?(
     headers: Headers,
     status: number,
     attempt: Attempt<A>,
+    context?: AdapterHookContext,
   ): Q | undefined
   /**
    * Recognises an account-level refusal from an HTTP response before its
    * body is streamed. `body()` reads a copy, so the host still gets the body.
    */
-  limitFromResponse?(input: {
-    readonly status: number
-    readonly headers: Headers
-    readonly body: () => Promise<string>
-    readonly attempt: Attempt<A>
-  }): Promise<LimitSignal | undefined> | LimitSignal | undefined
+  limitFromResponse?(
+    input: AdapterHookInput & {
+      readonly status: number
+      readonly headers: Headers
+      readonly body: () => Promise<string>
+      readonly attempt: Attempt<A>
+    },
+  ): Promise<LimitSignal | undefined> | LimitSignal | undefined
   /**
    * Inspects one server-sent event (`data` payload) or one WebSocket frame.
    * Detects output, quota, refusals and the end of the response inside the
    * stream.
    */
-  inspectEvent?(input: {
-    readonly transport: Transport
-    readonly data: string
-    readonly event?: string
-    readonly attempt: Attempt<A>
-  }): EventVerdict<Q> | undefined
+  inspectEvent?(
+    input: AdapterHookInput & {
+      readonly transport: Transport
+      readonly data: string
+      readonly event?: string
+      readonly attempt: Attempt<A>
+    },
+  ): EventVerdict<Q> | undefined
   /**
    * Recognises an account-level refusal from the error the host hands the
    * retry hook, for refusals no other hook saw. `attempt` is the attempt
@@ -493,6 +524,7 @@ export interface OpenCode2AuthAdapter<
   limitFromError?(
     error: HostError,
     attempt: Attempt<A>,
+    context?: AdapterHookContext,
   ): LimitSignal | undefined
   /**
    * Optional recovery on the same route before account failover is considered.
@@ -533,7 +565,7 @@ export interface OpenCode2AuthAdapter<
    * Releases a returned same-account recovery that will not be sent: a rejected
    * account ID, selection revocation, changed model/agent, a user interrupt,
    * a non-shutdown terminal event for a retry without an output pin,
-   * forgetting/deletion, disposal or eviction. Receives the original callback
+   * forgetting/deletion or eviction. Receives the original callback
    * input and returned accountId, once, never for a consumed recovery.
    * Awaited before later selection for the session; errors are logged and swallowed.
    * A callback that declines or throws must clean up its own uncommitted state.
@@ -553,6 +585,7 @@ export interface OpenCode2AuthAdapter<
   onAttemptEnd?(
     attempt: Attempt<A>,
     outcome: AttemptOutcome,
+    context?: AdapterHookContext,
   ): Promise<void> | void
 }
 
@@ -727,6 +760,12 @@ export interface OpenCode2AuthInstallation<Q, A = unknown> {
   forgetSession(sessionID: string): void
   /** Number of attempts held. */
   readonly size: number
-  /** Removes every hook, revokes in-flight auth and stops listening for session events. */
+  /**
+   * Aborts hook signals, abandons open attempts and waits up to two seconds
+   * for adapter work before removing hooks. Late owned HTTP responses are
+   * refused. Only onAttemptEnd is called during disposal, once per open
+   * attempt with an aborted signal. Plugins must release any reserved choices
+   * in their own dispose; the installer does not call the drop hooks here.
+   */
   dispose(): Promise<void>
 }

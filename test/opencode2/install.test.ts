@@ -99,7 +99,7 @@ function retryDraft(decision: { retry: boolean; delay?: number }) {
 }
 
 describe('installOpenCode2Auth', () => {
-  test('registers every recipe hook scoped to the adapter provider', async () => {
+  test('registers every hook scoped to the adapter provider', async () => {
     const host = fakeHost()
     const { adapter, choices } = fakeAdapter()
     await installOpenCode2Auth(host.ctx, adapter)
@@ -108,6 +108,7 @@ describe('installOpenCode2Auth', () => {
       ['http.request', PROVIDER],
       ['http.response', PROVIDER],
       ['experimental.ws.handshake', PROVIDER],
+      ['experimental.ws.send', PROVIDER],
       ['experimental.ws.receive', PROVIDER],
       ['retry', PROVIDER],
     ])

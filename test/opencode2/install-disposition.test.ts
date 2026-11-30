@@ -531,6 +531,7 @@ describe('OpenCode 2 wait then reselect', () => {
         account = 'B'
         expect((await fx.send()).headers.get('x-account')).toBe('B')
         expect(fx.choices.at(-1)).toEqual({
+          signal: expect.any(AbortSignal),
           sessionID,
           providerID: PROVIDER,
           kind: 'primary',

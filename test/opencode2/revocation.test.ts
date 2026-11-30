@@ -389,7 +389,7 @@ describe('installOpenCode2Auth revocation', () => {
     })
   }
 
-  test('WebSocket sends arriving after disposal begins do not call the adapter', async () => {
+  test('owned WebSocket sends are refused during and after disposal without calling the adapter', async () => {
     const host = fakeHost()
     const entered = deferred<void>()
     const release = deferred<void>()
@@ -405,19 +405,29 @@ describe('installOpenCode2Auth revocation', () => {
       },
     })
     const installation = await installOpenCode2Auth(host.ctx, adapter)
+    await host.fire(
+      'experimental.ws.handshake',
+      draftFor('experimental.ws.handshake'),
+    )
     // Keep the callback to simulate delivery by the host even after unregistering.
     const send = host.hooks.find(
       (hook) => hook.name === 'experimental.ws.send',
     )!
-    const first = host.fire('experimental.ws.send', {
-      ...scopeFor(),
-      frame: 'first',
-    })
+    const first = host
+      .fire('experimental.ws.send', {
+        ...scopeFor('primary', 'ses_revoked'),
+        frame: 'first',
+      })
+      .catch((error: unknown) => error)
     await entered.promise
     const disposal = installation.dispose()
     async function lateSend(frame: string) {
-      const draft = { ...scopeFor(), frame }
-      await send.callback(draft as never)
+      const draft = { ...scopeFor('primary', 'ses_revoked'), frame }
+      refusal(
+        await Promise.resolve(send.callback(draft as never)).catch(
+          (error: unknown) => error,
+        ),
+      )
       expect(draft.frame).toBe(frame)
     }
     try {
@@ -427,8 +437,11 @@ describe('installOpenCode2Auth revocation', () => {
       await Promise.all([first, disposal])
     }
     await lateSend('after disposal')
+    const unknown = { ...scopeFor(), frame: 'unowned' }
+    await send.callback(unknown as never)
+    expect(unknown.frame).toBe('unowned')
     expect(frames).toEqual(['first'])
-    expect((await first).frame).toBe('rewritten first')
+    refusal(await first)
   })
 
   test('a response rewrite finishing during disposal does not start response retry', async () => {
@@ -461,7 +474,8 @@ describe('installOpenCode2Auth revocation', () => {
     const result = await response
     await disposal
     expect(retryCalls).toBe(0)
-    expect(await result.response.text()).toBe('ok')
+    expect(result.response.status).toBe(503)
+    expect(result.response.headers.get('retry-after')).toBe('0')
   })
 
   for (const checkpoint of ['attempt end', 'limit listener'] as const) {

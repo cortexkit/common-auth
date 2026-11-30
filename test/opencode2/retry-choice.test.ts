@@ -81,6 +81,7 @@ async function setup(options: { maxRecords?: number } = {}) {
 }
 
 const retryInput: ChooseAccountInput = {
+  signal: expect.any(AbortSignal),
   // Retry choices carry the hostAttempt from the host's retry draft.
   hostAttempt: 1,
   providerID: PROVIDER,
@@ -134,6 +135,7 @@ describe('committed retry choice', () => {
     await s.request()
     expect(s.choices).toEqual([
       {
+        signal: expect.any(AbortSignal),
         providerID: PROVIDER,
         modelID: 'mock-model',
         sessionID: 'ses_1',
@@ -143,6 +145,7 @@ describe('committed retry choice', () => {
       },
       retryInput,
       {
+        signal: expect.any(AbortSignal),
         providerID: PROVIDER,
         modelID: 'mock-model',
         sessionID: 'ses_1',
@@ -197,6 +200,7 @@ describe('committed retry choice', () => {
       expect(s.drops).toEqual([{ ...retryInput, accountId: 'B' }])
       expect(s.choices).toHaveLength(3)
       expect(s.choices[2]).toEqual({
+        signal: expect.any(AbortSignal),
         providerID: PROVIDER,
         modelID: scope.model.id,
         sessionID: 'ses_1',
@@ -241,7 +245,6 @@ describe('committed retry choice', () => {
   for (const cleanup of [
     'forgetSession',
     'session.deleted',
-    'dispose',
     'eviction',
   ] as const) {
     test(`${cleanup} drops an unused choice exactly once`, async () => {
@@ -251,15 +254,22 @@ describe('committed retry choice', () => {
       if (cleanup === 'forgetSession') s.installation.forgetSession('ses_1')
       else if (cleanup === 'session.deleted')
         await s.host.publish('session.deleted', { sessionID: 'ses_1' })
-      else if (cleanup === 'dispose') await s.installation.dispose()
       else await s.request(scopeFor('primary', 'ses_other'))
       // Reuse of the forgotten id must wait for cleanup, even though forgetting is synchronous.
-      if (cleanup !== 'dispose') await s.request()
+      await s.request()
       expect(s.drops).toEqual([{ ...retryInput, accountId: 'B' }])
       await s.installation.dispose()
       expect(s.drops).toHaveLength(1)
     })
   }
+
+  test('dispose leaves an unused choice for the plugin to release', async () => {
+    const s = await setup()
+    s.answer('B')
+    expect((await s.retry()).decision).toEqual({ retry: true, delay: 0 })
+    await s.installation.dispose()
+    expect(s.drops).toEqual([])
+  })
 
   test('a throwing dropChoice is logged and does not break the next request', async () => {
     const s = await setup()

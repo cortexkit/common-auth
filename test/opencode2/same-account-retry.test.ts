@@ -283,7 +283,6 @@ describe('same-account recovery lifecycle', () => {
     'execution-failed',
     'forget',
     'delete',
-    'dispose',
     'model-change',
   ] as const) {
     test(`unused recovery is released once on ${cancel}`, async () => {
@@ -301,10 +300,9 @@ describe('same-account recovery lifecycle', () => {
         if (cancel === 'forget') t.auth.forgetSession('ses_1')
         if (cancel === 'delete')
           await t.host.publish('session.deleted', { sessionID: 'ses_1' })
-        if (cancel === 'dispose') await t.auth.dispose()
         if (cancel === 'model-change') await t.send(true, 'different-model')
         // Selection waits for queued cleanup after the synchronous forget API.
-        if (cancel !== 'dispose') await t.send()
+        await t.send()
         expect(t.dropSameAccountRetry).toHaveBeenCalledTimes(1)
         expect(t.dropSameAccountRetry.mock.calls[0]?.[0]).toMatchObject({
           accountId: 'A',
@@ -318,6 +316,17 @@ describe('same-account recovery lifecycle', () => {
       expect(t.dropSameAccountRetry).toHaveBeenCalledTimes(1)
     })
   }
+
+  test('dispose leaves unused recovery state for the plugin to release', async () => {
+    const t = await setup()
+    t.retrySameAccount.mockImplementation(({ accountId }) => ({ accountId }))
+    await t.send(false)
+    await t.send()
+    expect((await t.retry()).decision).toEqual({ retry: true, delay: 0 })
+    await t.auth.dispose()
+    expect(t.dropSameAccountRetry).not.toHaveBeenCalled()
+    expect(t.dropChoice).not.toHaveBeenCalled()
+  })
 
   test('foreign traffic during recovery rejects and releases its result', async () => {
     const t = await setup()

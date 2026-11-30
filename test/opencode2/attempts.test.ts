@@ -1113,7 +1113,7 @@ describe('installOpenCode2Auth answeredBy', () => {
 })
 
 describe('installOpenCode2Auth WebSocket frame rewrite', () => {
-  test('the send hook is registered only for an adapter that rewrites frames', async () => {
+  test('the send hook is provider-scoped when the adapter rewrites frames', async () => {
     const host = fakeHost()
     const { adapter } = fakeAdapter(undefined, {
       rewriteWebSocketFrame: ({ frame }) => frame,
