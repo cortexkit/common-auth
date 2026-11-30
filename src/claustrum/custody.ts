@@ -438,7 +438,10 @@ export const KEPT_RECEIPT_MARGIN_MS = 60_000
 export const VAULT_RECEIPT_WAIT_MS = 10_000
 /** Only the first minute of each observed outage earns a request-path wait. */
 export const VAULT_YOUNG_OUTAGE_MS = 60_000
-/** A 30-second rest, chosen by Ufuk, keeps failed recovery from stalling every cold turn. */
+/**
+ * After a failed outage attempt, cold reads fail at once for this long, so a
+ * vault that stays down costs turns no wait. Any vault answer ends it early.
+ */
 const VAULT_OUTAGE_REST_MS = 30_000
 
 function invalidMaterial(): ClaustrumConsumerError {
