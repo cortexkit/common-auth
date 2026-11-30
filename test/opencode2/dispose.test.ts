@@ -261,6 +261,51 @@ test('dispose cancels a wrapped provider body without waiting for it', async () 
   }
 })
 
+test('dispose cancels a provider body through the response returned by a pending rewrite', async () => {
+  const host = fakeHost()
+  const entered = Promise.withResolvers<Response>()
+  const resume = Promise.withResolvers<void>()
+  const { adapter } = fakeAdapter(undefined, {
+    async rewriteResponse({ response }) {
+      const rewritten = new Response(
+        response.body!.pipeThrough(new TransformStream()),
+      )
+      entered.resolve(response)
+      await resume.promise
+      return rewritten
+    },
+  })
+  const info = mock(() => {})
+  const warn = mock(() => {})
+  const auth = await installOpenCode2Auth(host.ctx, adapter, {
+    ...GATE,
+    logger: { info, warn },
+  })
+  const owned = await host.fire('http.request', request())
+  const { response, cancel, finishCancellation } = openProviderResponse()
+  const result = host.fire('http.response', { ...owned, response })
+
+  try {
+    const wrapped = await within(entered.promise, 500)
+    expect(wrapped.body?.locked).toBe(true)
+    const disposal = auth.dispose()
+    resume.resolve()
+    const published = await within(result, 500)
+    expect(published.response.status).toBe(503)
+    expect(await within(published.response.text(), 500)).toBe(
+      'The authentication installation has closed.',
+    )
+    await within(disposal, 500)
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(info).not.toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
+  } finally {
+    resume.resolve()
+    finishCancellation()
+    await auth.dispose()
+  }
+})
+
 test('dispose leaves an already published provider body for the host to cancel', async () => {
   const host = fakeHost()
   const { adapter } = fakeAdapter()

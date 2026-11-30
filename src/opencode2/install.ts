@@ -1348,12 +1348,13 @@ async function installAuth<Q, A>(
           return
         }
         const signal = rec.signal
+        const original = draft.response
+        let response = original
         let wrappedBody: ReadableStream<Uint8Array> | undefined
         try {
           if (disposal) return
           if (fallbackGuards.get(rec.key)?.httpAttemptId === rec.id)
             fallbackGuards.delete(rec.key)
-          const original = draft.response
           if (adapter.answeredBy && rec.attempt) {
             const attempt = rec.attempt
             const answered = await failing(rec, async () =>
@@ -1401,7 +1402,6 @@ async function installAuth<Q, A>(
           // the error body to the end.
           if (!original.ok || !original.body) finish(rec)
           if (disposal) return
-          let response = original
           if (original.body && (adapter.inspectEvent || adapter.onAttemptEnd)) {
             let body = original.body
             if (adapter.inspectEvent) {
@@ -1436,8 +1436,8 @@ async function installAuth<Q, A>(
                 signal,
               }),
             )
-            if (disposal) return
             response = rewritten ?? response
+            if (disposal) return
           }
           if (adapter.responseRetry) {
             const disposition = await trackAdapterWork(() =>
@@ -1457,8 +1457,13 @@ async function installAuth<Q, A>(
           if (!disposal) throw error
         } finally {
           if (disposal) {
-            // A wrapped response has already locked the provider's body.
-            const discardedBody = wrappedBody ?? draft.response.body
+            // Cancel the outermost unlocked body so cancellation can reach
+            // the provider through any pipes the installer or rewriter added.
+            const discardedBody = [
+              response.body,
+              wrappedBody,
+              original.body,
+            ].find((body) => body && !body.locked)
             draft.response = new Response(
               'The authentication installation has closed.',
               {
