@@ -1,5 +1,5 @@
 import { expect } from 'bun:test'
-import { readFile } from 'node:fs/promises'
+import { readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   ClaustrumConsumerError,
@@ -15,7 +15,12 @@ import {
   type VaultRosterFile,
   vaultRoutingRows,
 } from '../../src/claustrum/index.ts'
+import { readVaultRosterForRequest } from '../../src/claustrum/roster.js'
 import { acquireRefreshFileLock } from '../../src/fs/index.js'
+import {
+  resetFileReadCacheClock,
+  useFileReadCacheClock,
+} from '../fixtures/file-read-cache-clock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { cleanupDirs, deferred, tempDir } from './helpers.ts'
 
@@ -23,6 +28,7 @@ const hooks = lifetimeHooks()
 const { afterEach, test } = hooks
 
 afterEach(cleanupDirs)
+afterEach(resetFileReadCacheClock)
 
 function credential(name: string): VaultCredential {
   return {
@@ -76,6 +82,38 @@ async function fixture() {
 
 const routeIds = (roster: VaultRosterFile | undefined) =>
   roster?.rows.map((row) => row.routeId)
+
+test('a reorder refuses a stale expected order after an external roster replacement', async () => {
+  useFileReadCacheClock()
+  const f = await fixture()
+  const expectedOrder = routeIds(await readVaultRosterForRequest(f.path)) ?? []
+  expect(expectedOrder).toEqual([f.a, f.b, f.c])
+
+  const replacement = { ...f.roster, rows: [...f.roster.rows].reverse() }
+  const bytes = JSON.stringify(replacement)
+  const staged = `${f.path}.next`
+  await writeFile(staged, bytes, { mode: 0o600 })
+  await rename(staged, f.path)
+  if (process.platform !== 'win32')
+    expect(routeIds(await readVaultRosterForRequest(f.path))).toEqual(
+      expectedOrder,
+    )
+
+  expect(
+    await reorderVaultRoster(f.path, [f.b, f.c, f.a], { expectedOrder }),
+  ).toEqual({ ids: [f.c, f.b, f.a], outcome: 'conflict' })
+  expect(await readFile(f.path, 'utf8')).toBe(bytes)
+})
+
+test('a reorder writes when the expected order matches the current roster', async () => {
+  const f = await fixture()
+  expect(
+    await reorderVaultRoster(f.path, [f.b, f.c, f.a], {
+      expectedOrder: [f.a, f.b, f.c],
+    }),
+  ).toEqual({ ids: [f.b, f.c, f.a], outcome: 'reordered' })
+  expect(routeIds(await readVaultRoster(f.path))).toEqual([f.b, f.c, f.a])
+})
 
 test('a reorder sets the routing order and a later discovery keeps it, appending new accounts sorted by id', async () => {
   const f = await fixture()

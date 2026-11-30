@@ -36,6 +36,7 @@ import type {
   MenuKnob,
 } from './model.js'
 import {
+  ACTION_CHANGED,
   CommandError,
   projectFailure,
   type ResolvedItem,
@@ -127,13 +128,16 @@ export interface VaultRoutingOrder {
    */
   rows: readonly { id: string; label: string }[]
   /**
-   * Sets the order. `ids` are route ids, every one exactly once. Wire it to
-   * `ClaustrumConsumer.reorder` or `reorderVaultRoster`, which refuse any
-   * other list without writing.
+   * Sets the order. `ids` are route ids, every one exactly once. Forward the
+   * shown `expectedOrder` to `ClaustrumConsumer.reorder` or `reorderVaultRoster`
+   * so they can refuse a concurrent change without writing.
    */
-  reorder(ids: readonly string[]): Promise<{
+  reorder(
+    ids: readonly string[],
+    options?: { expectedOrder?: readonly string[] },
+  ): Promise<{
     ids: readonly string[]
-    outcome: 'reordered' | 'unchanged'
+    outcome: 'reordered' | 'unchanged' | 'conflict'
   }>
 }
 
@@ -614,9 +618,10 @@ function quotaSection(
 async function reorderVault(
   vault: VaultRoutingOrder,
   order: readonly string[],
+  expectedOrder: readonly string[],
 ): ReturnType<VaultRoutingOrder['reorder']> {
   try {
-    return await vault.reorder(order)
+    return await vault.reorder(order, { expectedOrder })
   } catch (error) {
     if (
       error instanceof Error &&
@@ -776,11 +781,12 @@ function routingSection(
         // Convert typed labels once; the writer only ever receives route ids.
         const result =
           snap.vault && vault
-            ? await reorderVault(snap.vault, vault.resolve(entries))
+            ? await reorderVault(snap.vault, vault.resolve(entries), ids)
             : await store.reorder(entries, {
                 ...locks,
                 expectedRows: poolRoster,
               })
+        if (result.outcome === 'conflict') return ACTION_CHANGED
         return result.outcome === 'unchanged'
           ? 'The order is unchanged.'
           : `Order set to ${result.ids.map(nameOf).join(', ')}.`

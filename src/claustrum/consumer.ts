@@ -41,6 +41,7 @@ import {
   forgetPendingVaultDiscovery,
   type ProjectionOptions,
   type QuotaReceipt,
+  type ReorderVaultRosterOptions,
   type ReorderVaultRosterResult,
   readChangedVaultRoster,
   readVaultRoster,
@@ -1310,9 +1311,14 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
    */
   async reorder(
     routeIds: readonly string[],
+    options?: ReorderVaultRosterOptions,
   ): Promise<ReorderVaultRosterResult> {
     this.#assertOpen()
-    const result = await reorderVaultRoster(this.#options.rosterPath, routeIds)
+    const result = await reorderVaultRoster(
+      this.#options.rosterPath,
+      routeIds,
+      options,
+    )
     this.#roster = pendingVaultQuota(
       this.#options.rosterPath,
       await readVaultRoster(this.#options.rosterPath),

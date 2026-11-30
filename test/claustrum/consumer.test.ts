@@ -12,6 +12,7 @@ import {
   DEFAULT_CONNECT_TIMEOUT_MS,
   declineVaultRoute,
   readVaultRoster,
+  reorderVaultRoster,
   type VaultRosterFile,
 } from '../../src/claustrum/index.ts'
 import { acquireRefreshFileLock } from '../../src/fs/index.js'
@@ -310,6 +311,23 @@ test('a reorder reaches the next routing decision in this process without contac
   // The next discovery keeps the new order.
   await f.consumer.refresh()
   expect(f.consumer.routingRows().map((row) => row.id)).toEqual([work, named])
+})
+
+test('a consumer reorder with a stale expected order refreshes routing without overwriting a peer', async () => {
+  const f = await fixture()
+  const roster = await f.consumer.refresh()
+  const named = f.route(roster, 'oauth:test')
+  const work = f.route(roster, 'oauth:test:work')
+  const expectedOrder = f.consumer.routingRows().map((row) => row.id)
+  const before = f.counts()
+  await reorderVaultRoster(f.options.rosterPath, [work, named])
+
+  expect(await f.consumer.reorder([named, work], { expectedOrder })).toEqual({
+    ids: [work, named],
+    outcome: 'conflict',
+  })
+  expect(f.consumer.routingRows().map((row) => row.id)).toEqual([work, named])
+  expect(f.counts()).toEqual(before)
 })
 
 test('a disabled route is refused even before the next metadata poll', async () => {

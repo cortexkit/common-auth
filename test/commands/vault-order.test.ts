@@ -84,7 +84,7 @@ async function vaultRoster(
         id: row.routeId,
         label: row.label,
       })) ?? [],
-    reorder: (next) => reorderVaultRoster(path, next),
+    reorder: (next, options) => reorderVaultRoster(path, next, options),
   })
   const onDisk = async () =>
     (await readVaultRoster(path))?.rows.map((row) => row.routeId)
@@ -161,6 +161,37 @@ describe('routing set order in vault mode', () => {
       v.id('charlie'),
       v.id('alpha'),
     ])
+  })
+
+  it('refreshes the vault order menu if a peer reorders just before the write', async () => {
+    const v = await vaultRoster(['alpha', 'bravo', 'charlie'])
+    let peerBytes = ''
+    const menu = m.menu({
+      routing: {
+        vaultOrder: async () => {
+          const order = await v.order()
+          return {
+            ...order,
+            reorder: async (next, options) => {
+              await reorderVaultRoster(v.path, [
+                v.id('charlie'),
+                v.id('bravo'),
+                v.id('alpha'),
+              ])
+              peerBytes = await readFile(v.path, 'utf8')
+              return order.reorder(next, options)
+            },
+          }
+        },
+      },
+    })
+
+    const result = await setOrder(menu, 'bravo, charlie, alpha')
+    expect(result).toMatchObject({ ok: false, code: 'changed' })
+    expect(section(result, 'routing').lines).toContain(
+      'Vault account order: charlie, bravo, alpha',
+    )
+    expect(await readFile(v.path, 'utf8')).toBe(peerBytes)
   })
 
   it('does not apply typed vault labels to different accounts after the labels change', async () => {

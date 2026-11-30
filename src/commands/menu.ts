@@ -30,6 +30,7 @@ import type {
   PluginSection,
 } from './model.js'
 import {
+  ACTION_CHANGED,
   type ApplyOutcome,
   applyResult,
   confirmationOf,
@@ -219,12 +220,6 @@ function findAction(
       : section.content.items?.find((item) => item.id === request.itemId)
           ?.actions
   return actions?.find((action) => action.id === request.actionId)
-}
-
-const ACTION_CHANGED: ApplyOutcome = {
-  ok: false,
-  code: 'changed',
-  text: 'That selection changed. Choose again from the refreshed menu.',
 }
 
 export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
