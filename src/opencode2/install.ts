@@ -1348,6 +1348,7 @@ async function installAuth<Q, A>(
           return
         }
         const signal = rec.signal
+        let wrappedBody: ReadableStream<Uint8Array> | undefined
         try {
           if (disposal) return
           if (fallbackGuards.get(rec.key)?.httpAttemptId === rec.id)
@@ -1414,18 +1415,16 @@ async function installAuth<Q, A>(
                 ),
               )
             }
-            response = new Response(
-              trackBody(body, (error) => {
-                if (disposal) return
-                if (error?.reason === 'failed') rec.readFailed = true
-                finish(rec, error)
-              }),
-              {
-                status: original.status,
-                statusText: original.statusText,
-                headers: original.headers,
-              },
-            )
+            wrappedBody = trackBody(body, (error) => {
+              if (disposal) return
+              if (error?.reason === 'failed') rec.readFailed = true
+              finish(rec, error)
+            })
+            response = new Response(wrappedBody, {
+              status: original.status,
+              statusText: original.statusText,
+              headers: original.headers,
+            })
           }
           if (adapter.rewriteResponse) {
             const rewritten = await trackAdapterWork(() =>
@@ -1458,6 +1457,8 @@ async function installAuth<Q, A>(
           if (!disposal) throw error
         } finally {
           if (disposal) {
+            // A wrapped response has already locked the provider's body.
+            const discardedBody = wrappedBody ?? draft.response.body
             draft.response = new Response(
               'The authentication installation has closed.',
               {
@@ -1468,6 +1469,14 @@ async function installAuth<Q, A>(
                 },
               },
             )
+            void discardedBody?.cancel().catch((error: unknown) => {
+              try {
+                logger?.info?.(
+                  'opencode2 auth could not cancel a discarded response body',
+                  { error: error instanceof Error ? error.name : typeof error },
+                )
+              } catch {}
+            })
           }
         }
       },

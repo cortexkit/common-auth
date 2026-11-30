@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, mock, test } from 'bun:test'
 import { hasUnsafeWording } from '../../src/limits/wording.js'
 import {
   type AttemptOutcome,
@@ -188,6 +188,132 @@ test('dispose refuses only owned HTTP responses even after hook deregistration',
   } finally {
     await replacement.dispose()
   }
+})
+
+function openProviderResponse() {
+  const cancellation = Promise.withResolvers<void>()
+  const cancel = mock(() => cancellation.promise)
+  const body = new ReadableStream<Uint8Array>({ cancel })
+  const response = new Response(body, {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+  return { response, cancel, finishCancellation: cancellation.resolve }
+}
+
+test('dispose cancels a late owned provider body without waiting for it', async () => {
+  const host = fakeHost()
+  const { adapter } = fakeAdapter()
+  const auth = await installOpenCode2Auth(host.ctx, adapter, GATE)
+  const retiredResponse = host.hooks.find(
+    (hook) => hook.name === 'http.response',
+  )!
+  const owned = await host.fire('http.request', request())
+  const { response, cancel, finishCancellation } = openProviderResponse()
+  const draft = { ...owned, response }
+
+  try {
+    await auth.dispose()
+    await within(Promise.resolve(retiredResponse.callback(draft as never)), 500)
+    expect(draft.response.status).toBe(503)
+    expect(await within(draft.response.text(), 500)).toBe(
+      'The authentication installation has closed.',
+    )
+    expect(cancel).toHaveBeenCalledTimes(1)
+  } finally {
+    finishCancellation()
+  }
+})
+
+test('dispose cancels a wrapped provider body without waiting for it', async () => {
+  const host = fakeHost()
+  const entered = Promise.withResolvers<Response>()
+  const resume = Promise.withResolvers<void>()
+  const { adapter } = fakeAdapter(undefined, {
+    async rewriteResponse({ response }) {
+      entered.resolve(response)
+      await resume.promise
+      return undefined
+    },
+  })
+  const auth = await installOpenCode2Auth(host.ctx, adapter, GATE)
+  const owned = await host.fire('http.request', request())
+  const { response, cancel, finishCancellation } = openProviderResponse()
+  const draft = { ...owned, response }
+  const result = host.fire('http.response', draft)
+
+  try {
+    const wrapped = await within(entered.promise, 500)
+    expect(wrapped.body).not.toBe(response.body)
+    expect(response.body?.locked).toBe(true)
+    const disposal = auth.dispose()
+    resume.resolve()
+    const published = await within(result, 500)
+    expect(published.response.status).toBe(503)
+    expect(await within(published.response.text(), 500)).toBe(
+      'The authentication installation has closed.',
+    )
+    expect(cancel).toHaveBeenCalledTimes(1)
+    await within(disposal, 500)
+  } finally {
+    resume.resolve()
+    finishCancellation()
+    await auth.dispose()
+  }
+})
+
+test('dispose leaves an already published provider body for the host to cancel', async () => {
+  const host = fakeHost()
+  const { adapter } = fakeAdapter()
+  const auth = await installOpenCode2Auth(host.ctx, adapter, GATE)
+  const owned = await host.fire('http.request', request())
+  const { response, cancel, finishCancellation } = openProviderResponse()
+  const published = await host.fire('http.response', { ...owned, response })
+
+  try {
+    expect(published.response.status).toBe(200)
+    expect(published.response.body).not.toBe(response.body)
+    expect(cancel).not.toHaveBeenCalled()
+    await auth.dispose()
+    expect(cancel).not.toHaveBeenCalled()
+  } finally {
+    finishCancellation()
+    await within(published.response.body!.cancel(), 500)
+    await auth.dispose()
+  }
+  expect(cancel).toHaveBeenCalledTimes(1)
+})
+
+test('dispose logs only the kind of a provider body cancellation failure', async () => {
+  const host = fakeHost()
+  const { adapter } = fakeAdapter()
+  const logged = Promise.withResolvers<void>()
+  const info = mock(() => logged.resolve())
+  const auth = await installOpenCode2Auth(host.ctx, adapter, {
+    ...GATE,
+    logger: { warn: () => {}, info },
+  })
+  const retiredResponse = host.hooks.find(
+    (hook) => hook.name === 'http.response',
+  )!
+  const owned = await host.fire('http.request', request())
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      cancel() {
+        throw new TypeError('provider detail')
+      },
+    }),
+  )
+  const draft = { ...owned, response }
+
+  await auth.dispose()
+  await within(Promise.resolve(retiredResponse.callback(draft as never)), 500)
+  expect(draft.response.status).toBe(503)
+  await within(logged.promise, 500)
+  expect(info).toHaveBeenCalledTimes(1)
+  expect(info).toHaveBeenCalledWith(
+    'opencode2 auth could not cancel a discarded response body',
+    { error: 'TypeError' },
+  )
 })
 
 test('every adapter hook gets a signal, composed with the HTTP request signal where available', async () => {
