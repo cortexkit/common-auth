@@ -117,6 +117,8 @@ export interface ClaustrumTransportCallbacks {
   }) => unknown
   /** Once when a vault answer clears a recorded outage. */
   onReachable?: () => unknown
+  /** Once per custody, on its first vault answer, even without an outage. */
+  onFirstAnswer?: () => unknown
 }
 
 /** Warn on callback failure without awaiting plugin work. */

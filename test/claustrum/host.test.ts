@@ -294,12 +294,15 @@ describe('Thalamus host vault', () => {
   )
 
   test('accessor installed after a failed connection is looked up on the next connect', async () => {
-    const hosted = consumer()
+    const onFirstAnswer = mock(() => {})
+    const hosted = consumer({ onFirstAnswer })
     await expect(hosted.refresh()).rejects.toBeInstanceOf(
       ClaustrumUnreachableError,
     )
+    expect(onFirstAnswer).not.toHaveBeenCalled()
     globals[symbol] = () => client()
     expect((await hosted.refresh())?.rows).toHaveLength(1)
+    expect(onFirstAnswer).toHaveBeenCalledTimes(1)
   })
 
   test.each([
@@ -401,6 +404,50 @@ describe('Thalamus host vault', () => {
     const kept = await direct.authorize(identity)
     expect(kept.fromKeptReceipt).toBe(true)
     expect(kept.accessToken).toBe('host-access')
+  })
+
+  test('the first hosted vault answer counts even when its receipt cannot assert identity', async () => {
+    const host = client()
+    const getScoped = host.getScoped
+    host.getScoped = mock(async (input) => ({
+      ...(await getScoped(input)),
+      accountId: '',
+    }))
+    globals[symbol] = () => host
+    const events: string[] = []
+    const direct = custody({
+      ...fakeTimers(),
+      requireAssertion: true,
+      onFirstAnswer: () => events.push('first answer'),
+      onTransportLost: () => events.push('lost'),
+      onReachable: () => events.push('reachable'),
+    })
+
+    await expect(
+      direct.authorize({ ...identity, accountIdentity: undefined }),
+    ).rejects.toMatchObject({ kind: 'identity-unasserted' })
+    expect(host.getScoped).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+
+    await expect(direct.authorize(identity)).rejects.toMatchObject({
+      kind: 'identity-unasserted',
+    })
+    expect(host.getScoped).toHaveBeenCalledTimes(1)
+    expect(events).toEqual(['first answer'])
+    await direct.discover()
+    expect(events).toEqual(['first answer'])
+
+    const listScoped = host.listScoped
+    host.listScoped = async () => {
+      throw { code: 'connection_closed' }
+    }
+    await expect(direct.discover()).rejects.toBeInstanceOf(
+      ClaustrumUnreachableError,
+    )
+    expect(events).toEqual(['first answer', 'lost'])
+    host.listScoped = listScoped
+    await direct.discover()
+    expect(events).toEqual(['first answer', 'lost', 'reachable'])
   })
 
   test('plain out-of-share refusal becomes ClaustrumCredentialError and drops the kept receipt', async () => {

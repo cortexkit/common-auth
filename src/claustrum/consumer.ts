@@ -409,6 +409,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         requireAssertion: this.#options.requireAssertion,
         onTransportLost: this.#options.onTransportLost,
         onReachable: this.#options.onReachable,
+        onFirstAnswer: this.#options.onFirstAnswer,
         now: this.#options.now,
         logger: this.#logger,
         setTimeoutImpl: this.#options.setTimeoutImpl,
@@ -975,6 +976,14 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           this.#logger,
           'onReachable',
           this.#options.onReachable,
+        )
+      },
+      onFirstAnswer: () => {
+        if (this.#shutdown.signal.aborted) return
+        notifyVaultTransport(
+          this.#logger,
+          'onFirstAnswer',
+          this.#options.onFirstAnswer,
         )
       },
     }
