@@ -121,8 +121,19 @@ try {
   $child = Start-Process -FilePath $exe -Credential $credential -LoadUserProfile -WorkingDirectory $public -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $public 'probe.ps1') + '"')) -PassThru -RedirectStandardOutput (Join-Path $public 'stdout.txt') -RedirectStandardError (Join-Path $public 'stderr.txt')
   # Holding the handle before exit makes ExitCode observable for credentialed children.
   $null = $child.Handle
+  $arm64 = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
+  # ARM64 deny probes took 21.9 to 23.5 s under the warmed account, and two hit
+  # 30 s. The delay inside the child is not yet isolated. Give ARM64 headroom;
+  # the same probes on x64 finished in under 2.1 s.
+  $childTimeoutMs = if ($arm64) { 60000 } else { 30000 }
   Progress 'waiting for credentialed child'
-  if (-not $child.WaitForExit(30000)) { $child.Kill(); $child.WaitForExit(5000) | Out-Null; throw 'Second-user probe timed out' }
+  if (-not $child.WaitForExit($childTimeoutMs)) {
+    $failure = "Second-user probe timed out after $childTimeoutMs ms"
+    try { $child.Kill(); $child.WaitForExit(5000) | Out-Null }
+    catch { $failure += "; could not terminate child: $($_.Exception.Message)" }
+    Progress $failure
+    throw $failure
+  }
   $child.WaitForExit()
   Progress "credentialed child exit: $($child.ExitCode)"
   $resultExists = [IO.File]::Exists((Join-Path $public 'result.json'))
@@ -135,6 +146,16 @@ try {
   if ($request.action -eq 'config-user' -and ($result.sid -ne $user.SID.Value -or -not $result.standardUser)) { throw 'Standard config identity failed' }
   $result | ConvertTo-Json -Depth 10 -Compress
 } finally {
+  if ($request.action -eq 'deny') {
+    # Forward the child's timing even if it timed out before returning results.
+    $childStderr = Join-Path $public 'stderr.txt'
+    if ([IO.File]::Exists($childStderr)) {
+      try {
+        $stderr = [IO.File]::ReadAllText($childStderr).Trim()
+        if ($stderr) { Progress "second-user stderr: $stderr" }
+      } catch { Progress "could not read second-user stderr: $($_.Exception.Message)" }
+    }
+  }
   Progress 'public control cleanup'
   # The copied runtime's image can stay mapped for a moment after the
   # credentialed process exits (seen on windows-11-arm with Bun 1.3.14), so a

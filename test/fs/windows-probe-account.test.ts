@@ -14,7 +14,7 @@ const steps = workflow.split(/\n(?= {6}- )/)
 const step = (id: string) =>
   steps.find((text) => text.includes(`id: ${id}\n`)) ?? ''
 
-test('Windows denial probes reuse one warmed job account without increasing probe budgets', () => {
+test('Windows denial probes reuse one warmed job account and keep x64 probe budgets', () => {
   expect(workflow.match(/id: probe_account/g)).toHaveLength(1)
   expect(workflow.indexOf('id: probe_account')).toBeLessThan(
     workflow.indexOf('id: node_acl'),
@@ -26,7 +26,7 @@ test('Windows denial probes reuse one warmed job account without increasing prob
   expect(inspector).not.toMatch(/New-LocalUser|Remove-LocalUser/)
   expect(inspector).toContain('$env:COMMON_AUTH_PROBE_USER')
   expect(inspector).toContain('$env:COMMON_AUTH_PROBE_SID')
-  expect(inspector).toContain('WaitForExit(30000)')
+  expect(inspector).toContain('else { 30000 }')
   expect(harness).toContain('const timeout = 45_000')
   expect(probe).toContain("throw 'Public read positive control failed'")
   expect(probe.indexOf('Public read positive control failed')).toBeLessThan(

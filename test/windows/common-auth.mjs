@@ -54,9 +54,13 @@ const nativeTest = runner.test
 const registerTest = nativeTest
 const after = process.versions.bun ? runner.afterAll : runner.after
 let registeredTests = 0
-function test(name, options, body) {
-  const budget =
+const arm64 =
+  process.env.PROCESSOR_ARCHITECTURE?.toUpperCase() === 'ARM64' ||
+  process.env.PROCESSOR_ARCHITEW6432?.toUpperCase() === 'ARM64'
+function test(name, { arm64Watchdog, ...options }, body) {
+  const defaultBudget =
     name.includes('second user') || name.includes('migration') ? 60_000 : 30_000
+  const budget = (arm64 && arm64Watchdog) || defaultBudget
   registeredTests++
   progress('test-registered', {
     name,
@@ -151,8 +155,20 @@ const powershell = join(
   'powershell.exe',
 )
 const timeout = 45_000
+const arm64HelperWatchdog = timeout + 15_000
+// The sharing test waits for the holder before starting the inspector. On
+// ARM64 the holder alone took 29.7 s to signal readiness.
+const arm64SharingWatchdog = 2 * timeout + 10_000
+// Leave room for inspector startup and cleanup around its 60 s ARM64 child
+// wait, then for fixture setup and independent ACL reads around the probe.
+const arm64ProbeHelperTimeout = 90_000
+const arm64ProbeWatchdog = arm64ProbeHelperTimeout + 30_000
 
 function helper(script, request) {
+  const credentialed =
+    request.action === 'deny' || request.action === 'config-user'
+  const helperTimeout =
+    arm64 && credentialed ? arm64ProbeHelperTimeout : timeout
   // pwsh's module paths are incompatible with Windows PowerShell 5.1. Let the
   // child rebuild its own default module paths instead of inheriting pwsh's.
   const env = Object.fromEntries(
@@ -199,7 +215,7 @@ function helper(script, request) {
         const timer = setTimeout(() => {
           child.kill()
           reject(new Error(`${script} timed out`))
-        }, timeout)
+        }, helperTimeout)
         child.on('error', (error) => {
           clearTimeout(timer)
           reject(error)
@@ -283,7 +299,7 @@ async function hold(path) {
 }
 
 test('real admin config parent permits write read lock and RPC publication', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   const dir = join(process.env.USERPROFILE, '.config', 'opencode')
   await mkdir(dir, { recursive: true })
@@ -355,7 +371,7 @@ test('real admin config parent permits write read lock and RPC publication', {
 })
 
 test('real standard second user config supports inherited secret migration and all writers', {
-  timeout,
+  arm64Watchdog: arm64ProbeWatchdog,
 }, async () => {
   const result = JSON.parse(
     await helper('inspect.ps1', {
@@ -379,7 +395,7 @@ test('real standard second user config supports inherited secret migration and a
 })
 
 test('runner temp and Users Modify parents refuse with writable-by-others', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   assert.ok(process.env.RUNNER_TEMP)
   const root = await privateRoot()
@@ -401,7 +417,7 @@ test('runner temp and Users Modify parents refuse with writable-by-others', {
 })
 
 test('Administrators-owned inherited legacy file migrates in place without changing ownership', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   const dir = join(process.env.USERPROFILE, '.config', 'opencode')
   await mkdir(dir, { recursive: true })
@@ -438,7 +454,7 @@ test('Administrators-owned inherited legacy file migrates in place without chang
 })
 
 test('real writers have independently inspected ACLs and deny a standard second user', {
-  timeout,
+  arm64Watchdog: arm64ProbeWatchdog,
 }, async () => {
   const root = await privateRoot()
   let lease
@@ -622,7 +638,7 @@ test('real writers have independently inspected ACLs and deny a standard second 
 })
 
 test('sharing violation released within retry budget publishes complete replacement', {
-  timeout,
+  arm64Watchdog: arm64SharingWatchdog,
 }, async () => {
   const root = await privateRoot()
   try {
@@ -666,7 +682,7 @@ test('sharing violation released within retry budget publishes complete replacem
 })
 
 test('sharing violation beyond retry budget keeps the complete old destination', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   const root = await privateRoot()
   try {
@@ -711,7 +727,7 @@ test('sharing violation beyond retry budget keeps the complete old destination',
 })
 
 test('unsafe private parent refuses before any secret file is written', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   const root = await privateRoot()
   try {
@@ -728,7 +744,7 @@ test('unsafe private parent refuses before any secret file is written', {
 })
 
 test('foreign grant on a port token is a typed refusal not discovery fallback', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   const root = await privateRoot()
   try {
@@ -751,7 +767,7 @@ test('foreign grant on a port token is a typed refusal not discovery fallback', 
 })
 
 test('dedicated sidebar migration repairs owned objects without rewriting siblings', {
-  timeout,
+  arm64Watchdog: arm64ProbeWatchdog,
 }, async () => {
   const root = await privateRoot()
   try {
@@ -961,7 +977,7 @@ test('acquisition retries access-denied lock creates while the holder releases',
 })
 
 test('lease release refuses persistent code 5 on a wrong-ACL marker owner without stale eviction', {
-  timeout,
+  arm64Watchdog: arm64HelperWatchdog,
 }, async () => {
   const root = await privateRoot()
   const path = join(root, 'state.json')
