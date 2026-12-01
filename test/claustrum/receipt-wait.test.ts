@@ -525,6 +525,64 @@ test('an older timed-out authorize keeps a newer kept receipt for the same accou
   expect(later()?.value?.fromKeptReceipt).toBe(true)
 })
 
+test('a late fresh read does not replace a newer kept record version', async () => {
+  const s = scenario()
+  const olderAnswer = {
+    ...s.answer(),
+    material: 'older-token',
+    recordVersion: 1,
+  }
+  const stalled = Promise.withResolvers<typeof olderAnswer>()
+  s.setGet(() => stalled.promise)
+  const older = s.custody.authorize(identity)
+  await s.advance(0)
+  expect(s.calls).toEqual([0])
+
+  s.setGet(async () => ({
+    ...s.answer(),
+    material: 'newer-token',
+    recordVersion: 2,
+  }))
+  const newer = await s.custody.authorize(identity)
+  expect(newer.accessToken).toBe('newer-token')
+  expect(newer.recordVersion).toBe(2)
+
+  stalled.resolve(olderAnswer)
+  const late = await older
+  expect(late.accessToken).toBe('older-token')
+  expect(late.recordVersion).toBe(1)
+
+  s.custody.transportLost()
+  s.setGet(async () => {
+    throw s.unavailable
+  })
+  const kept = await s.custody.authorize(identity)
+  expect(kept.fromKeptReceipt).toBe(true)
+  expect(kept.accessToken).toBe('newer-token')
+  expect(kept.recordVersion).toBe(2)
+})
+
+test('a fresh read at the same record version replaces the kept receipt', async () => {
+  const s = scenario()
+  s.setGet(async () => s.answer())
+  const initial = await s.custody.authorize(identity)
+  expect(initial.expiresAtMs).toBe(3_600_000)
+
+  await s.advance(1_000)
+  const refreshed = await s.custody.authorize(identity)
+  expect(refreshed.recordVersion).toBe(initial.recordVersion)
+  expect(refreshed.expiresAtMs).toBe(3_601_000)
+
+  s.custody.transportLost()
+  s.setGet(async () => {
+    throw s.unavailable
+  })
+  const kept = await s.custody.authorize(identity)
+  expect(kept.fromKeptReceipt).toBe(true)
+  expect(kept.recordVersion).toBe(initial.recordVersion)
+  expect(kept.expiresAtMs).toBe(3_601_000)
+})
+
 test('a pending attempt from an ended outage does not block the next outage attempt', async () => {
   let reachable = 0
   const s = scenario({ onReachable: () => reachable++ })
