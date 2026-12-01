@@ -1276,6 +1276,206 @@ describe('askRoutingUntilCapacity', () => {
   )
 })
 
+describe('askRoutingUntilCapacity selection waits', () => {
+  type CapacitySleep = NonNullable<
+    Parameters<typeof askRoutingUntilCapacity>[1]['sleep']
+  >
+  const reset = 1_750_000_060_000
+  const selection = { account_id: candidate.accountId }
+  const unavailable = (retryAfterSecs?: unknown) => ({
+    refused: {
+      code: 'account_selection_refused',
+      routing_code: 'account_selection_unavailable',
+      ...(retryAfterSecs === undefined
+        ? {}
+        : { retry_after_secs: retryAfterSecs }),
+    },
+  })
+  const waiting = { ...input, waitsForSelection: true }
+
+  test('decodes the unavailable refusal members for any opted-in ask', async () => {
+    answerWith(unavailable(4))
+    expect(await askRouting({ ...input, refusals: true })).toEqual({
+      refused: {
+        code: 'account_selection_refused',
+        routingCode: 'account_selection_unavailable',
+        retryAfterSecs: 4,
+      },
+    })
+  })
+
+  test('sends waits_for_selection only from the helper and only when requested', async () => {
+    const accountFor = mock(
+      async (_request: Record<string, unknown>): Promise<unknown> => selection,
+    )
+    install(() => ({ accountFor }))
+
+    await askRoutingUntilCapacity(input, {})
+    await askRouting({ ...waiting, refusals: true })
+    await askRoutingUntilCapacity({ ...waiting, waitsForSelection: false }, {})
+    await askRoutingUntilCapacity(
+      // A continue ask holds an account, so the flag never reaches the wire.
+      { ...continueAsk, waitsForSelection: true } as unknown as typeof input,
+      {},
+    )
+    for (const [request] of accountFor.mock.calls) {
+      expect(request).not.toHaveProperty('waits_for_selection')
+    }
+
+    accountFor.mockClear()
+    await askRoutingUntilCapacity({ ...waiting, requestId: 'first-ask' }, {})
+    expect(accountFor.mock.calls[0]?.[0]).toStrictEqual({
+      provider: input.provider,
+      modelId: input.modelId,
+      request_id: 'first-ask',
+      refusals: true,
+      waits_for_capacity: true,
+      waits_for_selection: true,
+      candidates: candidateView,
+    })
+  })
+
+  test.each([
+    ['the advised delay', 4, 4000],
+    ['a delay below one second at one second', 0.25, 1000],
+    ['a zero delay at one second', 0, 1000],
+    ['a delay above thirty seconds at thirty seconds', 120, 30_000],
+    ['a missing delay as one second', undefined, 1000],
+    ['a negative delay as one second', -5, 1000],
+    ['a non-numeric delay as one second', '4', 1000],
+  ] as const)(
+    're-asks with the same id after %s and returns the account',
+    async (_, retryAfterSecs, waitMs) => {
+      const { signal } = new AbortController()
+      const accountFor = mock(
+        async (_request: Record<string, unknown>): Promise<unknown> =>
+          selection,
+      )
+      accountFor.mockImplementationOnce(async () => unavailable(retryAfterSecs))
+      install(() => ({ accountFor }))
+      const sleep = mock<CapacitySleep>(async () => {})
+
+      expect(
+        await askRoutingUntilCapacity(waiting, {
+          now: () => reset,
+          signal,
+          sleep,
+        }),
+      ).toEqual({ candidate })
+      expect(sleep.mock.calls).toEqual([
+        [waitMs, signal, { reason: 'selection' }],
+      ])
+      const ids = accountFor.mock.calls.map(([request]) => request.request_id)
+      expect(ids).toHaveLength(2)
+      expect(ids[0]).toBeString()
+      expect(ids[1]).toBe(ids[0])
+      for (const [request] of accountFor.mock.calls) {
+        expect(request).toHaveProperty('waits_for_selection', true)
+      }
+    },
+  )
+
+  test.each([
+    [
+      'another refusal',
+      { refused: { code: 'account_selection_final' } },
+      { refused: { code: 'account_selection_final' } },
+    ],
+    [
+      'a refusal with another routing code',
+      {
+        refused: {
+          code: 'account_selection_refused',
+          routing_code: 'no_route',
+          retry_after_secs: 3,
+        },
+      },
+      {
+        refused: {
+          code: 'account_selection_refused',
+          routingCode: 'no_route',
+          retryAfterSecs: 3,
+        },
+      },
+    ],
+    ['a missing answer', undefined, undefined],
+  ] as const)('stops a selection wait on %s', async (_, answer, expected) => {
+    const accountFor = mock(async (): Promise<unknown> => answer)
+    accountFor.mockImplementationOnce(async () => unavailable(2))
+    install(() => ({ accountFor }))
+    const sleep = mock<CapacitySleep>(async () => {})
+
+    expect(
+      await askRoutingUntilCapacity(waiting, { now: () => reset, sleep }),
+    ).toEqual(expected)
+    expect(sleep.mock.calls).toEqual([
+      [2000, undefined, { reason: 'selection' }],
+    ])
+    expect(accountFor).toHaveBeenCalledTimes(2)
+  })
+
+  test('returns the unavailable refusal as-is without the flag', async () => {
+    const accountFor = mock(async (): Promise<unknown> => unavailable(2))
+    install(() => ({ accountFor }))
+    const sleep = mock<CapacitySleep>(async () => {})
+
+    expect(
+      await askRoutingUntilCapacity(input, { now: () => reset, sleep }),
+    ).toEqual({
+      refused: {
+        code: 'account_selection_refused',
+        routingCode: 'account_selection_unavailable',
+        retryAfterSecs: 2,
+      },
+    })
+    expect(accountFor).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+
+  test('lets each answer decide the next wait when capacity and selection mix', async () => {
+    let now = reset - 2000
+    const accountFor = mock(async (): Promise<unknown> => selection)
+    accountFor.mockImplementationOnce(async () => unavailable(3))
+    accountFor.mockImplementationOnce(async () => ({
+      refused: { code: 'concurrency_full', resets_at_ms: now + 5000 },
+    }))
+    accountFor.mockImplementationOnce(async () => unavailable(8))
+    // A capacity refusal was already seen, so silence is retried as before.
+    accountFor.mockImplementationOnce(async () => undefined)
+    install(() => ({ accountFor }))
+    const sleep = mock<CapacitySleep>(async (ms) => {
+      now += ms
+    })
+
+    expect(
+      await askRoutingUntilCapacity(waiting, { now: () => now, sleep }),
+    ).toEqual({ candidate })
+    expect(sleep.mock.calls).toEqual([
+      [3000, undefined, { reason: 'selection' }],
+      [5000, undefined, { reason: 'capacity' }],
+      [8000, undefined, { reason: 'selection' }],
+      [1000, undefined, { reason: 'no_answer' }],
+    ])
+    expect(accountFor).toHaveBeenCalledTimes(5)
+  })
+
+  test('throws the abort reason from a selection wait and does not re-ask', async () => {
+    const controller = new AbortController()
+    const reason = new Error('request cancelled')
+    const accountFor = mock(async (): Promise<unknown> => unavailable(30))
+    install(() => ({ accountFor }))
+    const pending = askRoutingUntilCapacity(waiting, {
+      signal: controller.signal,
+    })
+    const rejected = pending.catch((error: unknown) => error)
+    await nextTurn()
+    expect(accountFor).toHaveBeenCalledTimes(1)
+    controller.abort(reason)
+    expect(await rejected).toBe(reason)
+    expect(accountFor).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('reportRouting transient backoff', () => {
   const backoff = {
     kind: 'transient_backoff',

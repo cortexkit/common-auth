@@ -1781,7 +1781,7 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 | `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId? }`; deadline defaults to 1500 ms, above routing's normal tail so ordinary latency does not bypass routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection's `candidate` is the original eligible input object with its inferred type | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, exhausted }` to the base input | Sends `mode`, `request_id` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid continue fields return `undefined` without calling routing |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
-| `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }` | Waits on `concurrency_full` and retries missing answers while waiting; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
+| `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
 | `reportRouting(input)` | `{ sessionId, accountId, credentialId?, outcome: 'served', headers: Record<string, string> }` or `{ sessionId, accountId, credentialId?, outcome: 'exhausted', window: '5h' \| '7d', pool?: string, resetsAt? }` or `{ sessionId, accountId, credentialId, outcome: 'credential_refused', providerCode: string }` | `void`; fire-and-forget, never awaits routing | never throws; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
 | `reportRouting(input)` (transient backoff) | `{ sessionId, accountId, credentialId?, kind: 'transient_backoff', retryAtMs, providerCode? }` | `void`; sends `{ kind: 'transient_backoff', account_id, credential_id?, retry_at_ms, provider_code? }` through the session handle | never throws; an invalid field, even an optional field if supplied, drops the report |
 | `turnNotes(sessionId)` | session id | `readonly { afterToolUseId: string, text: string }[]` in the order returned by `turn_notes()`; fresh objects | never throws; if no routing handle is available or reading it fails, returns `[]`; invalid entries are dropped |
@@ -2004,7 +2004,9 @@ message text from routing. The runner, rather than the plugin, uses the refusal'
 refusal, keep the run paused as described above.
 A missing handle, timeout, thrown or rejected call or unreadable answer
 still means the plugin keeps its own choice, even with refusals enabled, unless
-`askRoutingUntilCapacity` is already waiting on a full cap. Existing callers keep
+`askRoutingUntilCapacity` is already waiting on a full cap. With
+`waitsForSelection`, routing reports that it has no account to select as a
+refusal instead of silence (see selection waits below). Existing callers keep
 the selection-only return type; explicitly typed opt-in inputs use
 `AskRoutingInput<Candidate, true>` (or `boolean` for a dynamic flag), while its
 second type parameter defaults to `false` for existing typed inputs.
@@ -2018,8 +2020,8 @@ then re-asks with the same `requestId`. If a first ask has no valid id, the
 helper creates a UUID. A missing answer after a capacity refusal prompts another
 ask after one second, because it does not show the cap has opened. An injected
 `sleep(ms, signal, { reason })` receives the `RoutingCapacityWaitReason` value
-`capacity` after a capacity refusal or `no_answer` after a missing answer during
-the wait.
+`capacity` after a capacity refusal, `no_answer` after a missing answer during
+the wait, or `selection` during a selection wait (below).
 There is no overall cap because the wait is not a failure. Pass an `AbortSignal`
 if the host provides one; OpenCode 2's WebSocket handshake does not.
 `options.signal` takes precedence over `input.signal`.
@@ -2027,6 +2029,33 @@ The helper passes the signal to every ask and waits for the current ask or
 sleep to finish before rejecting on cancellation. It does not start another ask
 after cancellation. The default wait uses a timer that does not keep the
 process alive and is cleared on abort.
+
+**Selection waits.** When routing does not answer and the run holds no account
+yet, the plugin must not use its own login; the run waits and asks routing
+again. A first ask opts in with `waitsForSelection: true`, which
+`askRoutingUntilCapacity` sends as `waits_for_selection: true` beside
+`waits_for_capacity`. Plain `askRouting` cannot wait, so it never sends the
+flag, as with `waits_for_capacity`; a continue ask cannot set it, because its
+run already holds an account. With the flag, routing answers "no account can be
+selected right now" with
+`{ refused: { code: 'account_selection_refused', routing_code: 'account_selection_unavailable', retry_after_secs } }`
+instead of silence; without it, routing keeps answering silence. The helper
+waits `retryAfterSecs` seconds, clamped to 1–30 (one second when missing or
+invalid), then re-asks with the same `requestId`; an injected `sleep` receives
+the reason `selection`. There is no overall cap: the wait ends on a selected
+account, any other refusal, a missing answer (unless the helper is already in a
+capacity wait), or cancellation. Capacity and selection refusals can follow
+each other in the same wait; each answer decides the next one. Without the
+flag, the helper returns that refusal unchanged and sends exactly what it sent
+before.
+
+A plugin using selection waits must:
+
+- set `waitsForSelection` only on an ask for a run that holds no account yet;
+- never send on its own login while the helper waits;
+- on OpenCode 2, end the run as an account wait
+  (`provider_code: "account_selection_refused"`) if a plugin-side cap ends it,
+  never as a final or generic error, and never fall back to its own login.
 
 **Deadlines and holds.** `deadlineMs` defaults to 1500, clamps to 1–2000 ms, and
 uses 1500 for `NaN`. Routing's normal admission tail is under a second outside
