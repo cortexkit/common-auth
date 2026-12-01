@@ -2057,6 +2057,18 @@ A plugin using selection waits must:
   (`provider_code: "account_selection_refused"`) if a plugin-side cap ends it,
   never as a final or generic error, and never fall back to its own login.
 
+OpenCode 2's pre-send hooks can only throw, and a thrown error reaches the
+session error as its message alone. So a plugin that ends a selection wait
+there throws exactly `SELECTION_WAIT_ENDED_MESSAGE`, and when routing answers
+that the only usable account needs a new sign-in, exactly
+`SIGN_IN_REQUIRED_MESSAGE`. Thalamus's runner matches each whole message and
+maps it to `account_selection_refused` or `auth_required`. A plugin that really
+answers OpenCode with a response, such as one with its own loopback bridge, may
+instead return status 400 with the body
+`{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"account_selection_refused","message":"…"}}`
+(or `auth_required`). The texts are a contract with Thalamus: change
+them only after its recogniser accepts the new text.
+
 **Deadlines and holds.** `deadlineMs` defaults to 1500, clamps to 1–2000 ms, and
 uses 1500 for `NaN`. Routing's normal admission tail is under a second outside
 host starvation; the default sits above that tail so ordinary latency does not
