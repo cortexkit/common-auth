@@ -659,7 +659,7 @@ export class ClaustrumScopedCustody {
   readonly #clearTimeout: typeof clearTimeout
   #reachabilityGeneration = 0
   #outage?: VaultOutage
-  #outageAttempt = false
+  #outageAttempt?: VaultOutage
   readonly #authorizing = new Set<AbortController>()
   #probeTimer?: ReturnType<typeof setTimeout>
   #probing = false
@@ -1317,8 +1317,9 @@ export class ClaustrumScopedCustody {
     signal: AbortSignal,
   ): Promise<ClaustrumScopedAttempt> {
     const now = this.#now()
-    if (this.#outageAttempt || now < outage.restUntil) throw outage.error
-    this.#outageAttempt = true
+    if (this.#outageAttempt === outage || now < outage.restUntil)
+      throw outage.error
+    this.#outageAttempt = outage
     try {
       const youngUntil = outage.since + VAULT_YOUNG_OUTAGE_MS
       return now < youngUntil
@@ -1339,7 +1340,7 @@ export class ClaustrumScopedCustody {
         outage.restUntil = this.#now() + VAULT_OUTAGE_REST_MS
       throw error
     } finally {
-      this.#outageAttempt = false
+      if (this.#outageAttempt === outage) this.#outageAttempt = undefined
     }
   }
 
@@ -1409,12 +1410,9 @@ export class ClaustrumScopedCustody {
     routeId: string,
     error: ClaustrumUnreachableError,
   ): ClaustrumScopedAttempt {
-    // A concurrent refusal or 401 may already have discarded this entry.
-    if (
-      !kept ||
-      this.#kept.get(credentialId) !== kept ||
-      !this.#usable(kept.attempt)
-    ) {
+    // Only discard this call's snapshot; a concurrent call may have replaced it.
+    if (!kept || this.#kept.get(credentialId) !== kept) throw error
+    if (!this.#usable(kept.attempt)) {
       this.forget(credentialId)
       throw error
     }
@@ -1579,21 +1577,19 @@ export class ClaustrumScopedCustody {
         'no-receipt',
         'Claustrum failure report requires an original dispatch receipt',
       )
+    // Drop the rejected record version so it cannot serve during a later
+    // outage, even if the vault report fails or is skipped.
+    const kept = this.#kept.get(attempt.credentialId)
+    if (kept && kept.attempt.recordVersion === attempt.recordVersion)
+      this.forget(attempt.credentialId)
     const keptRoute = this.#keptAttempts.get(attempt)
     if (keptRoute !== undefined) {
-      this.forget(attempt.credentialId)
       this.#logger.debug('scoped 401 not reported', {
         routeId: keptRoute,
         reason: 'kept-receipt',
       })
       return
     }
-    // The provider rejected this token, so it must not come back as a kept
-    // receipt during a later outage. Drop it before reporting, so a report that
-    // fails because the vault is unreachable still drops it.
-    const kept = this.#kept.get(attempt.credentialId)
-    if (kept && kept.attempt.recordVersion === attempt.recordVersion)
-      this.forget(attempt.credentialId)
     const pending = this.#reports.get(attempt)
     if (pending) return pending
     const report = this.#call(() =>

@@ -498,6 +498,101 @@ test('a kept receipt still serves during a failed cold attempt and its rest', as
   expect(blocked()?.error).toBeInstanceOf(ClaustrumUnreachableError)
 })
 
+test('an older timed-out authorize keeps a newer kept receipt for the same account', async () => {
+  const s = scenario()
+  let stallFirst = true
+  s.setGet(() => {
+    if (stallFirst) {
+      stallFirst = false
+      return new Promise(() => {})
+    }
+    return Promise.resolve(s.answer())
+  })
+  const older = observed(s.custody.authorize(identity))
+  await s.advance(1_000)
+  const newer = await s.custody.authorize(identity)
+  expect(newer.accessToken).toBe('recovered-token')
+  expect(newer.fromKeptReceipt).not.toBe(true)
+  await s.advance(9_000)
+  expect(older()?.error).toBeInstanceOf(ClaustrumUnreachableError)
+  s.custody.transportLost()
+  s.setGet(async () => {
+    throw s.unavailable
+  })
+  const later = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  // The newer receipt is still usable, so the outage serves it at once.
+  expect(later()?.value?.fromKeptReceipt).toBe(true)
+})
+
+test('a pending attempt from an ended outage does not block the next outage attempt', async () => {
+  let reachable = 0
+  const s = scenario({ onReachable: () => reachable++ })
+  s.custody.transportLost()
+  s.setGet(() => new Promise(() => {}))
+  const stale = observed(s.custody.authorize(identity))
+  await s.advance(250)
+  expect(s.calls).toEqual([250])
+  s.setList(async () => ({ view: 'reachable', rows: [], ...unknownGrants }))
+  await s.advance(1_750) // The idle probe answers and ends the first outage.
+  expect(reachable).toBe(1)
+  expect(stale()).toBeUndefined()
+  s.custody.transportLost()
+  s.setGet(async () => ({
+    ...s.answer(),
+    credentialId: other.credentialId,
+    accountId: other.accountIdentity,
+  }))
+  const next = observed(s.custody.authorize(other))
+  await s.advance(250)
+  expect(stale()).toBeUndefined()
+  // The stale attempt belongs to the ended outage; the new outage gets its own try.
+  expect(next()?.error).toBeUndefined()
+  expect(next()?.value?.expectedAccountIdentity).toBe(other.accountIdentity)
+})
+
+test('a late kept-receipt 401 does not discard a newer record version', async () => {
+  let reports = 0
+  const s = scenario({
+    reportAuthFailureScoped: async () => {
+      reports++
+    },
+  })
+  s.setGet(async () => s.answer())
+  await s.custody.authorize(identity)
+  s.custody.transportLost()
+  const sent = await s.custody.authorize(identity)
+  expect(sent.fromKeptReceipt).toBe(true)
+  expect(sent.recordVersion).toBe(1)
+
+  s.custody.reachable()
+  s.setGet(async () => ({
+    ...s.answer(),
+    material: 'newer-token',
+    recordVersion: 2,
+  }))
+  const fresh = await s.custody.authorize(identity)
+  expect(fresh.recordVersion).toBe(2)
+  expect(fresh.fromKeptReceipt).toBeUndefined()
+  await s.custody.reportFailure(sent, 401, 'direct')
+  expect(reports).toBe(0)
+  expect(s.logs.records).toContainEqual({
+    level: 'debug',
+    message: 'scoped 401 not reported',
+    data: { routeId: 'vault', reason: 'kept-receipt' },
+  })
+
+  s.custody.transportLost()
+  s.setGet(async () => {
+    throw s.unavailable
+  })
+  const later = observed(s.custody.authorize(identity))
+  await s.advance(0)
+  expect(later()?.value?.fromKeptReceipt).toBe(true)
+  expect(later()?.value?.recordVersion).toBe(2)
+  expect(later()?.value?.accessToken).toBe('newer-token')
+})
+
 test('an answered refusal from an outage attempt keeps its original error and ends the outage', async () => {
   const s = scenario()
   const refusal = new ClaustrumCredentialError(
