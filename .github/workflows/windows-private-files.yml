@@ -56,7 +56,14 @@ jobs:
         run: |
           node --version
           bun --version
+          # Bun's install on a Windows runner has failed to link a cached
+          # package ("failed to link package: ... ENOENT") before any test
+          # ran. Retry once; a second failure is reported as a real one.
           bun install --frozen-lockfile
+          if ($LASTEXITCODE) {
+            Write-Host '::warning::bun install failed; retrying once'
+            bun install --frozen-lockfile
+          }
           if ($LASTEXITCODE) { throw 'Install failed' }
           bun run build
           if ($LASTEXITCODE) { throw 'Build failed' }
@@ -100,7 +107,14 @@ jobs:
         run: |
           node --version
           bun --version
+          # Bun's install on a Windows runner has failed to link a cached
+          # package ("failed to link package: ... ENOENT") before any test
+          # ran. Retry once; a second failure is reported as a real one.
           bun install --frozen-lockfile
+          if ($LASTEXITCODE) {
+            Write-Host '::warning::bun install failed; retrying once'
+            bun install --frozen-lockfile
+          }
           if ($LASTEXITCODE) { throw 'Install failed' }
           bun run build
           if ($LASTEXITCODE) { throw 'Build failed' }
@@ -155,7 +169,14 @@ jobs:
         shell: pwsh
         run: |
           bun --version
+          # Bun's install on a Windows runner has failed to link a cached
+          # package ("failed to link package: ... ENOENT") before any test
+          # ran. Retry once; a second failure is reported as a real one.
           bun install --frozen-lockfile
+          if ($LASTEXITCODE) {
+            Write-Host '::warning::bun install failed; retrying once'
+            bun install --frozen-lockfile
+          }
           if ($LASTEXITCODE) { throw 'Install failed' }
           bun test test/claustrum/hub.test.ts test/limits/registry-races.test.ts
           if ($LASTEXITCODE) { throw 'Discovery hub tests failed' }
@@ -200,7 +221,14 @@ jobs:
       - name: Build and install a real npm OpenCode launcher
         shell: pwsh
         run: |
+          # Bun's install on a Windows runner has failed to link a cached
+          # package ("failed to link package: ... ENOENT") before any test
+          # ran. Retry once; a second failure is reported as a real one.
           bun install --frozen-lockfile
+          if ($LASTEXITCODE) {
+            Write-Host '::warning::bun install failed; retrying once'
+            bun install --frozen-lockfile
+          }
           if ($LASTEXITCODE) { throw 'Install failed' }
           bun run build
           if ($LASTEXITCODE) { throw 'Build failed' }
@@ -252,7 +280,14 @@ jobs:
         timeout-minutes: 8
         shell: pwsh
         run: |
+          # Bun's install on a Windows runner has failed to link a cached
+          # package ("failed to link package: ... ENOENT") before any test
+          # ran. Retry once; a second failure is reported as a real one.
           bun install --frozen-lockfile
+          if ($LASTEXITCODE) {
+            Write-Host '::warning::bun install failed; retrying once'
+            bun install --frozen-lockfile
+          }
           if ($LASTEXITCODE) { throw 'Install failed' }
           bun run build
           if ($LASTEXITCODE) { throw 'Build failed' }
