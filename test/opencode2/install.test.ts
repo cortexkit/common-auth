@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import {
   ATTEMPT_HEADER,
+  type ChooseAccountResult,
   installOpenCode2Auth,
+  type OpenCode2AuthAdapter,
   OpenCode2AuthError,
   type OpenCode2HookContext,
   placeholderSecret,
@@ -540,10 +542,12 @@ describe('installOpenCode2Auth', () => {
         installation.accountFor(scope.sessionID, scope.kind),
       ).toBeUndefined()
       expect(host.subscribedTypes).toEqual([
-        'session.deleted',
-        'session.execution.succeeded',
-        'session.execution.failed',
-        'session.execution.interrupted',
+        ['session.deleted'],
+        [
+          'session.execution.succeeded',
+          'session.execution.failed',
+          'session.execution.interrupted',
+        ],
       ])
     } finally {
       await installation.dispose()
@@ -576,12 +580,107 @@ describe('installOpenCode2Auth', () => {
       adapter,
     )
     await host.publish('noop', {})
-    expect(host.activeSubscriptions).toBe(1)
+    // One subscription for session deletion, one for run endings.
+    expect(host.subscriptions).toBe(2)
+    expect(host.activeSubscriptions).toBe(2)
     await installation.dispose()
     await host.publish('noop', {})
     expect(host.hooks.every((hook) => hook.disposed)).toBe(true)
     expect(host.activeSubscriptions).toBe(0)
     await host.fire('model.request', { ...scopeFor(), headers: {} })
     expect(choices).toEqual([])
+  })
+})
+
+describe('installOpenCode2Auth session event subscriptions', () => {
+  const RUN_ENDINGS = [
+    'session.execution.succeeded',
+    'session.execution.failed',
+    'session.execution.interrupted',
+  ]
+
+  /**
+   * Installs over a host that refuses `refuse`, with an adapter that holds
+   * every retry on the same account, then holds one retry for `ses_1`. Both a
+   * session deletion and a user interrupt release that hold through
+   * `dropChoice`, so `drops` shows whether either listener still works.
+   */
+  async function heldRetry(refuse: readonly string[]) {
+    const host = fakeHost({ refuse })
+    const warnings: string[] = []
+    const drops: string[] = []
+    const adapter: OpenCode2AuthAdapter<
+      TestQuota,
+      unknown,
+      ChooseAccountResult
+    > = {
+      ...fakeAdapter().adapter,
+      chooseAccount: (input) =>
+        input.phase === 'retry' ? { hold: { delayMs: 920_000 } } : 'A',
+      dropChoice: (input) => {
+        drops.push(input.accountId)
+      },
+      limitFromError: () => ({ reason: 'usage_limit_reached' }),
+    }
+    const installation = await installOpenCode2Auth(host.ctx, adapter, {
+      logger: { warn: (message) => warnings.push(message) },
+    })
+    await host.fire('model.request', { ...scopeFor(), headers: {} })
+    const retry = await host.fire('retry', {
+      ...scopeFor(),
+      error: { type: 'provider.unknown', message: 'usage_limit_reached' },
+      attempt: 1,
+      decision: { retry: true, delay: 5 },
+    })
+    expect(retry.decision).toEqual({ retry: true, delay: 920_000 })
+    return { host, installation, warnings, drops }
+  }
+
+  test('a refused run-ending subscription leaves session deletion cleanup working', async () => {
+    const t = await heldRetry(['session.execution.interrupted'])
+    try {
+      expect(t.installation.accountFor('ses_1', 'primary')).toBe('A')
+      await t.host.publish('session.deleted', { sessionID: 'ses_1' })
+      expect(t.installation.accountFor('ses_1', 'primary')).toBeUndefined()
+      expect(t.drops).toEqual(['A'])
+      expect(t.warnings).toEqual([
+        'opencode2 auth stopped listening for session run endings',
+      ])
+    } finally {
+      await t.installation.dispose()
+    }
+  })
+
+  test('a refused deletion subscription leaves run-ending handling working', async () => {
+    const t = await heldRetry(['session.deleted'])
+    try {
+      await t.host.publish('session.execution.interrupted', {
+        sessionID: 'ses_1',
+        reason: 'user',
+      })
+      expect(t.drops).toEqual(['A'])
+      expect(t.warnings).toEqual([
+        'opencode2 auth stopped listening for session deletion',
+      ])
+    } finally {
+      await t.installation.dispose()
+    }
+  })
+
+  test('dispose releases both subscriptions without warning', async () => {
+    const t = await heldRetry([])
+    expect(t.host.subscribedTypes).toEqual([['session.deleted'], RUN_ENDINGS])
+    expect(t.host.activeSubscriptions).toBe(2)
+    await t.installation.dispose()
+    await t.host.publish('noop', {})
+    expect(t.host.activeSubscriptions).toBe(0)
+    expect(t.warnings).toEqual([])
+    // Nothing reaches a disposed installation, from either subscription.
+    await t.host.publish('session.execution.interrupted', {
+      sessionID: 'ses_1',
+      reason: 'user',
+    })
+    await t.host.publish('session.deleted', { sessionID: 'ses_1' })
+    expect(t.drops).toEqual([])
   })
 })

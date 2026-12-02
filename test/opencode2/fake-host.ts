@@ -6,20 +6,27 @@ import type {
 /**
  * A stand-in for the OpenCode 2 plugin context. Hooks run in registration
  * order and honour `providerID` scoping the way the host does; events are
- * pushed by the test.
+ * pushed by the test. Each subscription gets only the event types it asked
+ * for, as OpenCode 2.2.0+ filters at the bus. `options.refuse` makes
+ * `subscribe` throw for a request naming any of those types, like a host that
+ * does not know them.
  */
-export function fakeHost() {
+export function fakeHost(options: { refuse?: readonly string[] } = {}) {
   type Hook = {
     name: string
     callback: (draft: never) => unknown
     providerID: string | undefined
     disposed: boolean
   }
+  type Subscription = {
+    types: readonly string[] | undefined
+    pending: Array<{ type: string; data: unknown }>
+    wake: (() => void) | undefined
+  }
   const hooks: Hook[] = []
-  const pending: Array<{ type: string; data: unknown }> = []
-  let wake: (() => void) | undefined
+  const live = new Set<Subscription>()
   let subscriptions = 0
-  let subscribedTypes: readonly string[] | undefined
+  const subscribedTypes: Array<readonly string[] | undefined> = []
   let activeSubscriptions = 0
   const ctx = {
     session: {
@@ -43,28 +50,44 @@ export function fakeHost() {
       },
     },
     event: {
-      subscribe(options?: { signal?: AbortSignal; types?: readonly string[] }) {
+      subscribe(subscribeOptions?: {
+        signal?: AbortSignal
+        types?: readonly string[]
+      }) {
         subscriptions += 1
-        subscribedTypes = options?.types
+        subscribedTypes.push(subscribeOptions?.types)
+        const refused = subscribeOptions?.types?.filter((type) =>
+          options.refuse?.includes(type),
+        )
+        if (refused?.length)
+          throw new Error(`unknown event type: ${refused.join(', ')}`)
+        const signal = subscribeOptions?.signal
+        const subscription: Subscription = {
+          types: subscribeOptions?.types,
+          pending: [],
+          wake: undefined,
+        }
+        live.add(subscription)
         return {
           async *[Symbol.asyncIterator]() {
             activeSubscriptions += 1
             try {
-              while (!options?.signal?.aborted) {
-                const next = pending.shift()
+              while (!signal?.aborted) {
+                const next = subscription.pending.shift()
                 if (next) {
                   yield next
                   continue
                 }
                 await new Promise<void>((resolve) => {
-                  wake = resolve
-                  options?.signal?.addEventListener('abort', () => resolve(), {
+                  subscription.wake = resolve
+                  signal?.addEventListener('abort', () => resolve(), {
                     once: true,
                   })
                 })
               }
             } finally {
               activeSubscriptions -= 1
+              live.delete(subscription)
             }
           },
         }
@@ -77,6 +100,7 @@ export function fakeHost() {
     get subscriptions() {
       return subscriptions
     },
+    /** The `types` each `subscribe` call asked for, in call order. */
     get subscribedTypes() {
       return subscribedTypes
     },
@@ -85,8 +109,11 @@ export function fakeHost() {
     },
     /** Delivers a host event to subscribers and lets them process it. */
     async publish(type: string, data: unknown) {
-      pending.push({ type, data })
-      wake?.()
+      for (const subscription of live) {
+        if (subscription.types && !subscription.types.includes(type)) continue
+        subscription.pending.push({ type, data })
+        subscription.wake?.()
+      }
       for (let i = 0; i < 5; i += 1) await Promise.resolve()
       await new Promise((resolve) => setTimeout(resolve, 0))
     },
