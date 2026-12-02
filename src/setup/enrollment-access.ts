@@ -4,6 +4,7 @@ import type {
   ClaustrumRequestedGrant,
 } from '../claustrum/enrollment.js'
 import { readClaustrumEnrollmentToken } from '../claustrum/enrollment.js'
+import { inventoryDecodeFailures } from '../claustrum/inventory-diagnostics.js'
 import type { SetupEnrollmentAccess } from './types.js'
 
 function shellArgument(value: string): string {
@@ -40,25 +41,41 @@ export async function confirmEnrollmentAccess(
     if (!client.listScoped) return { ...access, state: 'unconfirmed' }
     const { token } = await readClaustrumEnrollmentToken(tokenPath)
     const inventory = await client.listScoped(token)
-    const confirmed = grants.map((entry) => ({
-      ...entry,
-      reachableLogins: inventory.rows.filter(
-        (row) =>
-          row.operations.includes(entry.grant.operation) &&
-          (entry.grant.selector.exact !== undefined
-            ? row.id === entry.grant.selector.exact
-            : row.categories.includes(entry.grant.selector.category)),
-      ).length,
-    }))
+    const decodeFailures = inventoryDecodeFailures(inventory)
+    const confirmed = grants.map<SetupEnrollmentAccess['grants'][number]>(
+      (entry) => {
+        const { exact, category } = entry.grant.selector
+        const reachableLogins = inventory.rows.filter(
+          (row) =>
+            row.operations.includes(entry.grant.operation) &&
+            (exact !== undefined
+              ? row.id === exact
+              : row.categories.includes(category)),
+        ).length
+        // A discarded row has no operations or categories we can trust. An
+        // otherwise unmatched grant could still reach it, so don't report zero.
+        if (
+          reachableLogins === 0 &&
+          decodeFailures &&
+          (exact === undefined ||
+            !decodeFailures.credentialIds ||
+            decodeFailures.credentialIds.includes(exact))
+        )
+          return entry
+        return { ...entry, reachableLogins }
+      },
+    )
     return {
       ...access,
-      state: confirmed.every((entry) => entry.reachableLogins > 0)
-        ? 'reachable'
-        : confirmed.some((entry) => entry.reachableLogins > 0)
-          ? 'partial'
-          : 'no-logins',
+      state: confirmed.some((entry) => entry.reachableLogins === undefined)
+        ? 'unconfirmed'
+        : confirmed.every((entry) => entry.reachableLogins)
+          ? 'reachable'
+          : confirmed.some((entry) => entry.reachableLogins)
+            ? 'partial'
+            : 'no-logins',
       grants: confirmed.map((entry) => {
-        if (entry.reachableLogins === 0) return entry
+        if (!entry.reachableLogins) return entry
         const { grantCommand: _, ...reachable } = entry
         return reachable
       }),

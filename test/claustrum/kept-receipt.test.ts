@@ -12,7 +12,9 @@ import {
   connectClaustrumScopedClient,
   declineVaultRoute,
   mutateVaultRoster,
+  readVaultRoster,
 } from '../../src/claustrum/index.ts'
+import { drainVaultQuota } from '../../src/claustrum/quota-writer.js'
 import {
   resetFileReadCacheClock,
   useFileReadCacheClock,
@@ -46,7 +48,12 @@ const ID = 'oauth:test:work'
 const SECRET = 'unique-kept-bearer-do-not-persist'
 const HOUR = 3_600_000
 
-async function scenario(apiKey = false) {
+type ScopedListing = Awaited<ReturnType<ClaustrumScopedClient['listScoped']>>
+
+async function scenario(
+  apiKey = false,
+  mapListing?: (listing: ScopedListing) => ScopedListing,
+) {
   const dir = await tempDir('claustrum-kept-')
   let now = Date.now()
   let active = true
@@ -74,15 +81,21 @@ async function scenario(apiKey = false) {
     rosterPath: join(dir, 'vault-roster.json'),
     tokenPath: await writeToken(dir),
     family: { ...family, apiKeys: true },
-    connect: () =>
-      connectClaustrumScopedClient({
+    connect: async () => {
+      const client = await connectClaustrumScopedClient({
         connectionFile: daemon.connectionFile,
         // Reconnect attempts still run against the real socket; only backoff sleeps are virtual.
         connector: (options) =>
           SubcClient.connect({ ...options, sleep: async () => {} }),
         identity: { project_root: dir, harness: 'test', session: 'kept' },
         logger: () => {},
-      }),
+      })
+      if (mapListing) {
+        const list = client.listScoped.bind(client)
+        client.listScoped = async (token) => mapListing(await list(token))
+      }
+      return client
+    },
     logger: logs.logger,
     now: () => now,
     isCustodyActive: () => active,
@@ -291,6 +304,134 @@ test('kept receipt is dropped by a successful discovery removing the account', a
   await expect(s.afterWait(s.send())).rejects.toBeInstanceOf(
     ClaustrumUnreachableError,
   )
+})
+
+async function partialListing() {
+  let diagnostic: string | undefined
+  // Model the listScoped result from 0.24 so these tests also run with older
+  // clients that cannot produce the diagnostic themselves.
+  const s = await scenario(false, (listing) =>
+    diagnostic === undefined
+      ? listing
+      : {
+          ...listing,
+          view: `${listing.view}-partial`,
+          rows: listing.rows.filter((row) => row.id !== ID),
+          undecodableRows: [diagnostic],
+        },
+  )
+  return {
+    ...s,
+    report: (entry: string) => {
+      diagnostic = entry
+    },
+  }
+}
+
+test('undecodable vault row with an id keeps the previous route and receipt', async () => {
+  const s = await partialListing()
+  await s.warm()
+  const before = s.consumer.snapshot()?.rows[0]
+  s.report(`${ID}: invalid_response`)
+
+  const roster = await s.consumer.refresh()
+
+  expect(roster).toMatchObject({
+    complete: false,
+    rows: [{ ...before, stale: true }],
+  })
+  expect(await readVaultRoster(s.options.rosterPath)).toEqual(roster)
+  expect(roster).not.toHaveProperty('rejected')
+  expect(
+    s.logs.records.filter((record) => record.level === 'warn').at(-1),
+  ).toEqual({
+    level: 'warn',
+    message: 'undecodable vault rows',
+    data: { count: 1 },
+  })
+  s.record.refuse = 'unavailable'
+  await s.afterWait(s.send())
+  expect(s.sends.at(-1)?.accessToken).toBe(SECRET)
+})
+
+test('undecodable vault row with only an index reports failure without evicting anything', async () => {
+  const s = await partialListing()
+  await s.warm()
+  const before = s.consumer.snapshot()
+  s.record.refuse = 'unavailable'
+  await s.send()
+  expect(s.consumer.keptReceiptState().active).toBe(true)
+  s.report('row 0: invalid_response')
+
+  await expect(s.consumer.refresh()).rejects.toMatchObject({
+    kind: 'invalid-state',
+  })
+
+  expect(s.consumer.keptReceiptState().active).toBe(false)
+  expect(s.consumer.snapshot()).toEqual(before)
+  expect(await readVaultRoster(s.options.rosterPath)).toEqual(before)
+  await s.afterWait(s.send())
+  expect(s.sends.at(-1)?.accessToken).toBe(SECRET)
+})
+
+test('undecodable vault row with an id does not mask a different departure', async () => {
+  const s = await partialListing()
+  const departed = 'oauth:test:departed'
+  const healthy = 'oauth:test:healthy'
+  s.daemon.credentials[departed] = { ...s.record, account_id: 'departed' }
+  await s.consumer.refresh()
+  expect(s.consumer.snapshot()?.rows.map((row) => row.credentialId)).toContain(
+    departed,
+  )
+  delete s.daemon.credentials[departed]
+  s.daemon.credentials[healthy] = { ...s.record, account_id: 'healthy' }
+  s.report(`${ID}: invalid_response`)
+
+  const roster = await s.consumer.refresh()
+
+  expect(roster?.rows.map((row) => [row.credentialId, row.stale])).toEqual([
+    [ID, true],
+    [healthy, undefined],
+  ])
+})
+
+test('undecodable vault row has a healthy alias that keeps the account route and quota', async () => {
+  const s = await partialListing()
+  const alias = 'oauth:test:sibling'
+  s.daemon.credentials[alias] = { ...s.record, payload: 'sibling-token' }
+  await s.send()
+  const attempt = s.sends.at(-1)
+  if (!attempt) throw new Error('missing served receipt')
+  expect(
+    await s.consumer.recordQuota(
+      s.route,
+      {
+        checkedAt: s.now(),
+        readings: [
+          {
+            label: '5h',
+            usedPercent: 42,
+            resetsAt: new Date(s.now() + HOUR).toISOString(),
+          },
+        ],
+      },
+      attempt,
+    ),
+  ).toBe(true)
+  await drainVaultQuota(s.options.rosterPath)
+  const quota = (await readVaultRoster(s.options.rosterPath))?.rows[0]?.quota
+  expect(quota).toBeDefined()
+  s.report(`${ID}: invalid_response`)
+
+  const roster = await s.consumer.refresh()
+
+  expect(roster).toMatchObject({
+    complete: false,
+    rows: [{ routeId: s.route, credentialId: alias, aliases: [ID], quota }],
+  })
+  expect(roster?.rows[0]).not.toHaveProperty('stale')
+  await s.send()
+  expect(s.sends.at(-1)?.accessToken).toBe('sibling-token')
 })
 
 test('kept receipt is dropped immediately on local decline', async () => {

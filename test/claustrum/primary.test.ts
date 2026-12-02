@@ -90,6 +90,25 @@ test('a complete inventory without the primary record means main is absent, and 
   ).toEqual({ status: 'absent' })
 })
 
+test('undecodable vault row for the primary keeps the last verified binding', () => {
+  const inventory = {
+    ...list([fallback, sameAccountAlias]),
+    undecodableCredentialIds: [PRIMARY],
+  }
+  expect(
+    resolveVaultPrimary({
+      inventory,
+      routeId: 'main',
+      primaryCredentialId: PRIMARY,
+      previous: verified,
+    }),
+  ).toEqual({
+    status: 'unavailable',
+    reason: 'malformed',
+    lastVerified: verified,
+  })
+})
+
 test('a malformed, unclaimed or possibly unlisted primary is unavailable rather than absent, and keeps the last verified binding', () => {
   const cases: Array<
     [

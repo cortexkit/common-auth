@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test'
-import { readFile, rm } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   ClaustrumCredentialError,
@@ -11,6 +11,10 @@ import {
   connectSetupHost,
   HostNotEnrolledError,
 } from '../../src/setup/enroll.js'
+import {
+  confirmEnrollmentAccess,
+  enrollmentAccessLines,
+} from '../../src/setup/enrollment-access.js'
 import {
   runSetup,
   type SetupIO,
@@ -81,6 +85,58 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
 
 const unsupported = () =>
   new ClaustrumCredentialError('unknown_method', 'transient', 'retry')
+
+test('undecodable vault row leaves its requested access unconfirmed', async () => {
+  const tokenPath = join(await profile(), 'token.json')
+  await writeFile(
+    tokenPath,
+    JSON.stringify({ token: 'ab'.repeat(32), token_generation: 1 }),
+    { mode: 0o600 },
+  )
+  const row: ScopedInventoryRow = {
+    id: 'healthy',
+    categories: ['openai-native'],
+    operations: ['read'],
+    credentialType: 'oauth',
+    serves: [],
+    providerIds: [],
+    state: 'active',
+    recordVersion: 1,
+    createdAtMs: null,
+  }
+  const grants = [
+    { selector: { category: 'openai-native' }, operation: 'read' },
+    { selector: { exact: 'oauth:test:broken' }, operation: 'read' },
+    { selector: { exact: 'unrelated' }, operation: 'read' },
+  ] as const
+  const access = await confirmEnrollmentAccess(
+    {
+      async listScoped() {
+        return {
+          rows: [row],
+          view: 'one',
+          grants: 3,
+          grantTuples: undefined,
+          undecodableRows: ['oauth:test:broken: invalid_response'],
+        }
+      },
+    },
+    { state: 'approved', proposedName: 'test', tokenGeneration: 1 },
+    tokenPath,
+    grants,
+  )
+  if (!access) throw new Error('missing access check')
+  expect(access.state).toBe('unconfirmed')
+  expect(access.grants.map((grant) => grant.reachableLogins)).toEqual([
+    1,
+    undefined,
+    0,
+  ])
+  const output = enrollmentAccessLines(access).join('\n')
+  expect(output).toContain('access could not be confirmed')
+  expect(output).toContain('(1 reachable login)')
+  expect(output).not.toContain('invalid_response')
+})
 
 test('hosted setup and Connect explain why the host cannot enroll itself', async () => {
   const root = await profile()

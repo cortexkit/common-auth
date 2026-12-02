@@ -19,6 +19,7 @@ import { ClaustrumConsumerError, type ClaustrumLogger } from './errors.js'
 import { connectVaultHost, hasVaultHost, isVaultHostClient } from './host.js'
 import { CUSTODY_PLACEHOLDER_PREFIX } from './host-slot.js'
 import type { InsulaUsageTransport } from './insula.js'
+import { inventoryDecodeFailures } from './inventory-diagnostics.js'
 import { drainShutdown, shutdownWarning } from './shutdown.js'
 import {
   type ClaustrumUsageReading,
@@ -208,6 +209,8 @@ export interface VaultInventory {
   readonly view: string
   readonly credentials: readonly VaultCredential[]
   readonly skipped: readonly SkippedVaultRecord[]
+  /** Rows rejected by the client decoder; used in memory, never persisted. */
+  readonly undecodableCredentialIds?: readonly string[]
   /**
    * Refused rows and their codes, never classifier errors. Category families
    * omit this field if no rows were refused and use only `unknown-auth-method`.
@@ -1022,6 +1025,20 @@ export class ClaustrumScopedCustody {
           phase: 'list scoped end',
         })
     }
+    const decodeFailures = inventoryDecodeFailures(inventory)
+    if (decodeFailures) {
+      this.#logger.warn('undecodable vault rows', {
+        count: decodeFailures.count,
+      })
+      // The vault answered, but an unidentified row could be any account.
+      // Fail discovery outside the refusal handler to preserve the roster
+      // and the receipts held in memory for outages.
+      if (!decodeFailures.credentialIds)
+        throw new ClaustrumConsumerError(
+          'invalid-state',
+          'Claustrum inventory contains an unidentified undecodable row',
+        )
+    }
     const skipped: SkippedVaultRecord[] = []
     const refused: { credentialId?: string; code: string }[] = []
     let notMine = 0
@@ -1091,6 +1108,9 @@ export class ClaustrumScopedCustody {
       view: inventory.view,
       credentials: Object.freeze(credentials),
       skipped: Object.freeze(skipped),
+      ...(decodeFailures?.credentialIds && {
+        undecodableCredentialIds: Object.freeze(decodeFailures.credentialIds),
+      }),
       ...((classifying || refused.length > 0) && {
         refused: Object.freeze(refused),
       }),
