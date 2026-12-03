@@ -23,37 +23,46 @@ const openCode1 = [
   /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
 ]
 
-// Version-cited fixture copied from @earendil-works/pi-ai@1.4.0
-// dist/utils/retry.js:26-106, RETRYABLE_PROVIDER_ERROR_PATTERN. The installed
+// Version-cited fixture copied from @earendil-works/pi-ai@1.8.0
+// dist/utils/retry.js:29-161, RETRYABLE_PROVIDER_ERROR_PATTERN. The installed
 // dev dependency is older and is deliberately not the oracle for this contract.
-const pi140 = new RegExp(
+const pi180 = new RegExp(
   [
     'overloaded',
     'server_busy',
     'servers are currently busy',
     'currently experiencing high demand',
     'model is at capacity',
+    'admission ceiling',
     'rate.?limit',
     'too many requests',
-    '(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])',
+    '^throttling error:',
+    'rate increased too quickly',
+    '(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])',
     'service.?(?:is.?)?(?:temporarily.?)?unavailable',
+    'provider.?(?:is.?)?temporarily.?unavailable',
     'server.?error',
     'internal.?error',
     'provider.?returned.?(?:an.?)?error',
+    '"type"\\s*:\\s*"api_error"',
     'exceeded request buffer limit while retrying upstream',
     'unable to forward upstream',
     'upstream.?request.?failed',
     'upstream_stream_read_error',
     'stream was interrupted',
     'http/?2 stream failed',
+    'upstream.?sse.?stream.?failed',
     'network.?error',
     'connection.?error',
     'connection.?refused',
     'connection.?lost',
+    'connection.?closed',
     'other side closed',
     'fetch failed',
     'request to \\S+ failed, reason:',
     'getaddrinfo',
+    '(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])',
+    'connection reset by peer',
     'ENOTFOUND',
     'EAI_AGAIN',
     'upstream.?connect',
@@ -65,16 +74,27 @@ const pi140 = new RegExp(
     'terminated',
     'websocket.?closed',
     'websocket.?error',
+    'websocket.?connection.?limit.?reached',
     'ended without',
     'stream ended before message_stop',
     'stream ended before a terminal response event',
     'http2 request did not get a response',
+    'provider finish_reason: error',
+    'provider stopped with: error',
+    'provider stopped with: malformed_response',
+    'returned an empty response',
+    'stopped before completing the response',
     'stream disconnected before completion',
+    'cut short after the reply had begun',
+    'ended the response before it was complete',
+    'connection to the provider was reset',
+    'reported a failure while generating the response',
     'pending stream has been canceled',
     'retry delay',
     'you can retry your request',
     'try your request again',
     'please retry your request',
+    'repeat the request later',
     'ResourceExhausted',
     'subscription_sharing_usage_unavailable',
     'subscription_sharing_user_unavailable',
@@ -83,7 +103,7 @@ const pi140 = new RegExp(
 )
 
 function unsafeByHost(text: string): boolean {
-  return openCode1.some((pattern) => pattern.test(text)) || pi140.test(text)
+  return openCode1.some((pattern) => pattern.test(text)) || pi180.test(text)
 }
 
 function body(family: RefusalFamily, resetAt?: number): string {
@@ -143,6 +163,11 @@ describe('new duration rendering', () => {
 })
 
 describe('template registration', () => {
+  test('rejects Pi empty-response replay wording regardless of case', () => {
+    const text = 'The provider RETURNED AN EMPTY RESPONSE.'
+    expect(hasUnsafeWording(text)).toBe(true)
+  })
+
   test.each([
     'The model is unavailable.',
     'The accounts are Exhausted.',
