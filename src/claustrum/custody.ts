@@ -7,6 +7,10 @@ import {
   type ScopedInventoryRow,
 } from '@cortexkit/claustrum-client'
 import { createLogger } from '../logger/index.js'
+import {
+  accountIdentityMatches,
+  type SameAccount,
+} from '../util/account-identity.js'
 import { combineAbortSignals } from '../util/any-signal.js'
 import {
   type ClaustrumTransportCallbacks,
@@ -355,14 +359,13 @@ export type IdentityParser = (accessToken: string) => string | undefined
 export function isScopedCredentialRotation(
   served: ClaustrumScopedAttempt,
   current: ClaustrumScopedAttempt | undefined,
+  sameAccount?: SameAccount,
 ): current is ClaustrumScopedAttempt {
   return (
     current !== undefined &&
     !current.fromKeptReceipt &&
     !served.fromKeptReceipt &&
-    current.credentialId === served.credentialId &&
-    current.accountIdentity === served.accountIdentity &&
-    current.recordVersion !== served.recordVersion
+    scopedRetryReason(served, current, sameAccount) === 'rotated'
   )
 }
 
@@ -377,10 +380,17 @@ export type ScopedRetryReason =
 function scopedRetryReason(
   served: ClaustrumScopedAttempt,
   current: ClaustrumScopedAttempt | undefined,
+  sameAccount?: SameAccount,
 ): ScopedRetryReason {
   if (current === undefined) return 'reauthorize-failed'
   if (current.credentialId !== served.credentialId) return 'credential-changed'
-  if (current.accountIdentity !== served.accountIdentity)
+  if (
+    !accountIdentityMatches(
+      served.accountIdentity,
+      current.accountIdentity,
+      sameAccount,
+    )
+  )
     return 'account-changed'
   if (current.recordVersion === served.recordVersion) return 'version-unchanged'
   return 'rotated'
@@ -415,15 +425,23 @@ export function decideScopedRetryAfter401(
   served: ClaustrumScopedAttempt,
   current: ClaustrumScopedAttempt | undefined,
   logger: ClaustrumLogger = defaultLogger,
+  sameAccount?: SameAccount,
 ): current is ClaustrumScopedAttempt {
-  const retry = isScopedCredentialRotation(served, current)
+  const fresh =
+    current !== undefined && !current.fromKeptReceipt && !served.fromKeptReceipt
+  const reason = scopedRetryReason(
+    served,
+    current,
+    fresh ? sameAccount : undefined,
+  )
+  const retry = fresh && reason === 'rotated'
   logger.debug('scoped 401 re-authorized', {
     site,
     credentialId: served.credentialId,
     servedVersion: served.recordVersion,
     currentVersion: current?.recordVersion ?? null,
     retry,
-    reason: scopedRetryReason(served, current),
+    reason,
   })
   return retry
 }
@@ -639,6 +657,7 @@ export class ClaustrumScopedCustody {
   readonly #now: () => number
   readonly #family: ClaustrumFamilyInput
   readonly #parseIdentity?: IdentityParser
+  readonly #sameAccount?: SameAccount
   readonly #requireAssertion: boolean
   readonly #logger: ClaustrumLogger
   readonly #transportCallbacks: ClaustrumTransportCallbacks
@@ -691,6 +710,8 @@ export class ClaustrumScopedCustody {
       tokenPath?: string
       readToken?: () => Promise<EnrollmentTokenFile>
       parseIdentity?: IdentityParser
+      /** Synchronous and pure, with no I/O. Only compares unequal account identities on fresh authorization. */
+      sameAccount?: SameAccount
       /**
        * Issue a receipt only when the vault's served reply itself names the
        * requested credential id and the roster's (known) account identity. For
@@ -728,6 +749,7 @@ export class ClaustrumScopedCustody {
     this.#client = options.client ?? connectVaultHost(options.pluginId)
     this.#family = options.family
     this.#parseIdentity = options.parseIdentity
+    this.#sameAccount = options.sameAccount
     this.#requireAssertion = options.requireAssertion ?? false
     this.#now = options.now ?? Date.now
     this.#logger = options.logger ?? defaultLogger
@@ -1545,12 +1567,33 @@ export class ClaustrumScopedCustody {
       servedIdentity !== undefined &&
       servedIdentity !== accountIdentity
     ) {
-      throw new ClaustrumConsumerError(
-        'identity-changed',
-        'Claustrum served credential identity changed',
-      )
+      let matches: boolean
+      try {
+        matches = accountIdentityMatches(
+          accountIdentity,
+          servedIdentity,
+          this.#sameAccount,
+        )
+      } catch (cause) {
+        // A plugin failure is a refusal, not a vault outage that can serve a kept receipt.
+        throw Object.defineProperty(
+          new ClaustrumConsumerError(
+            'identity-changed',
+            'Claustrum could not verify the served account identity',
+          ),
+          'cause',
+          { value: cause },
+        )
+      }
+      if (!matches)
+        throw new ClaustrumConsumerError(
+          'identity-changed',
+          'Claustrum served credential identity changed',
+        )
     }
-    const resolvedIdentity = servedIdentity ?? accountIdentity
+    // Keep the roster spelling after an accepted match so later exact checks
+    // still attribute the receipt to that roster row.
+    const resolvedIdentity = accountIdentity ?? servedIdentity
     const source: AccountIdentitySource =
       assertedIdentity !== undefined
         ? 'asserted'

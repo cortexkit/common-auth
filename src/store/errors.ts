@@ -13,6 +13,7 @@ export type PoolOperation =
   | 'updateSettings'
   | 'updateLimitsNamespace'
   | 'recordIdentity'
+  | 'restampIdentity'
   | 'updateProviderState'
   | 'refresh'
   | 'pull'

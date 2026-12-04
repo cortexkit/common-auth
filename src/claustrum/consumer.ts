@@ -2,6 +2,7 @@ import type { ClaustrumReporterSource } from '@cortexkit/claustrum-client'
 import { createLogger } from '../logger/index.js'
 import type { QuotaObservation } from '../quota/index.js'
 import type { RoutingRow } from '../routing/index.js'
+import type { SameAccount } from '../util/account-identity.js'
 import { combineAbortSignals } from '../util/any-signal.js'
 import {
   type ClaustrumTransportCallbacks,
@@ -100,6 +101,13 @@ export interface ClaustrumConsumerOptions<Q = QuotaObservation>
   routePrefix?: string
   mapAccount?: AccountMapper
   parseIdentity?: IdentityParser
+  /**
+   * Synchronous, pure, and no I/O. Compares unequal identities for a fresh
+   * authorization and a scoped 401 retry. Equal strings always match without
+   * calling the hook. A match keeps the roster identity; an exception refuses
+   * the comparison. Kept receipts and usage ownership still use exact checks.
+   */
+  sameAccount?: SameAccount
   /**
    * Issue a receipt only when the vault's served reply itself names the
    * credential id and the roster's account identity (see
@@ -406,6 +414,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         family: this.#options.family,
         tokenPath: this.#options.tokenPath,
         parseIdentity: this.#options.parseIdentity,
+        sameAccount: this.#options.sameAccount,
         requireAssertion: this.#options.requireAssertion,
         onTransportLost: this.#options.onTransportLost,
         onReachable: this.#options.onReachable,
@@ -1287,7 +1296,13 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         // receipt (served record version) this request was sent with.
       }
       if (
-        decideScopedRetryAfter401(options.site, served, current, this.#logger)
+        decideScopedRetryAfter401(
+          options.site,
+          served,
+          current,
+          this.#logger,
+          this.#options.sameAccount,
+        )
       ) {
         await response.body?.cancel().catch(() => {})
         served = current

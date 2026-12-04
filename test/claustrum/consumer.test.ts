@@ -1,4 +1,4 @@
-import { expect } from 'bun:test'
+import { expect, mock } from 'bun:test'
 import { join } from 'node:path'
 import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
 import {
@@ -44,7 +44,13 @@ afterEach(async () => {
   await cleanupDirs()
 })
 
-async function fixture({ marked = false } = {}) {
+async function fixture({
+  marked = false,
+  sameAccount,
+}: {
+  marked?: boolean
+  sameAccount?: ClaustrumConsumerOptions['sameAccount']
+} = {}) {
   const dir = await tempDir('claustrum-consumer-')
   const tokenPath = await writeToken(dir)
   const gets: Array<Parameters<ClaustrumScopedClient['getScoped']>[0]> = []
@@ -107,6 +113,7 @@ async function fixture({ marked = false } = {}) {
       return client
     },
     pollIntervalMs: 0,
+    ...(sameAccount ? { sameAccount } : {}),
   }
   const consumer = managedConsumer(options)
   consumers.push(consumer)
@@ -564,6 +571,170 @@ test('profile 401 retries the new record and reports its version if it also fail
   expect(f.reports).toHaveLength(1)
   expect(sent).toEqual(['Bearer vault-test-access', 'Bearer new-vault-access'])
   expect(f.reports[0]?.recordVersion).toBe(4)
+})
+
+const recordedIdentity = 'provider-0'
+const aliasIdentity = 'provider-0:organization'
+const sameAccount = (recorded: string, observed: string) =>
+  recorded === recordedIdentity && observed === aliasIdentity
+
+for (const [label, observed, hook, allowed] of [
+  ['same account', aliasIdentity, true, true],
+  ['different account', 'other-account', true, false],
+  ['no hook', aliasIdentity, false, false],
+  ['equal identities', recordedIdentity, true, true],
+] as const) {
+  test(`fresh vault authorization: ${label}`, async () => {
+    const compare = mock(sameAccount)
+    const f = await fixture(hook ? { sameAccount: compare } : {})
+    const route = f.route(await f.consumer.refresh(), 'oauth:test')
+    const get = f.client.getScoped
+    f.client.getScoped = async (input) => ({
+      ...(await get(input)),
+      accountId: observed,
+    })
+    const pending = f.consumer.authorize(route)
+    if (allowed) {
+      expect(await pending).toMatchObject({
+        accountIdentity: recordedIdentity,
+        expectedAccountIdentity: recordedIdentity,
+        assertedAccountIdentity: observed,
+        accountIdentitySource: 'asserted',
+      })
+    } else
+      await expect(pending).rejects.toMatchObject({ kind: 'identity-changed' })
+    expect(compare.mock.calls).toEqual(
+      hook && observed !== recordedIdentity
+        ? [[recordedIdentity, observed]]
+        : [],
+    )
+  })
+
+  test(`scoped 401 retry compares served identities: ${label}`, async () => {
+    const compare = mock(sameAccount)
+    const f = await fixture(hook ? { sameAccount: compare } : {})
+    // Keep the roster unclaimed so each fresh authorization resolves the
+    // asserted identity without consulting the hook until retry compares them.
+    f.rows[0] = inventoryRow({ id: 'oauth:test', accountId: undefined })
+    const roster = await f.consumer.refresh()
+    const route = f.route(roster, 'oauth:test')
+    expect(
+      roster?.rows.find((row) => row.routeId === route)?.accountIdentity,
+    ).toBeUndefined()
+    const get = f.client.getScoped
+    f.client.getScoped = async (input) => ({
+      ...(await get(input)),
+      accountId: recordedIdentity,
+    })
+    const sent: unknown[] = []
+    const response = await f.consumer.send(
+      route,
+      async (attempt) => {
+        sent.push([attempt.accountIdentity, attempt.recordVersion])
+        if (attempt.recordVersion === 4) return new Response('ok')
+        f.client.getScoped = async (input) => ({
+          ...(await get(input)),
+          accountId: observed,
+          recordVersion: 4,
+        })
+        return unauthorized()
+      },
+      { site: 'model' },
+    )
+    expect(response.status).toBe(allowed ? 200 : 401)
+    expect(sent).toEqual(
+      allowed
+        ? [
+            [recordedIdentity, 3],
+            [observed, 4],
+          ]
+        : [[recordedIdentity, 3]],
+    )
+    expect(compare.mock.calls).toEqual(
+      hook && observed !== recordedIdentity
+        ? [[recordedIdentity, observed]]
+        : [],
+    )
+  })
+}
+
+test('a sameAccount exception is a refusal, not a vault outage eligible for a kept receipt', async () => {
+  const cause = new ClaustrumUnreachableError()
+  const f = await fixture({
+    sameAccount: () => {
+      throw cause
+    },
+  })
+  const route = f.route(await f.consumer.refresh(), 'oauth:test')
+  await f.consumer.authorize(route)
+  const get = f.client.getScoped
+  f.client.getScoped = async (input) => ({
+    ...(await get(input)),
+    accountId: aliasIdentity,
+  })
+  await expect(f.consumer.authorize(route)).rejects.toMatchObject({
+    kind: 'identity-changed',
+    cause,
+  })
+})
+
+test('a hub passes sameAccount to both shared custody and member retries', async () => {
+  const f = await fixture()
+  f.rows.splice(
+    0,
+    f.rows.length,
+    realOAuthRow({ id: 'oauth:test', accountId: recordedIdentity }),
+    realOAuthRow({ id: 'oauth:test:retry' }),
+  )
+  const hub = hooks.lifetime.manage(
+    new ClaustrumDiscoveryHub({
+      stateDir: f.dir,
+      hostGeneration: 'test',
+      classifierInput: { version: 1 },
+      members: ['test'],
+      tokenPath: f.options.tokenPath,
+      connect: f.options.connect,
+      pollIntervalMs: 0,
+      family: {
+        category: 'llm-provider',
+        refusalCodes: [],
+        classify: () => ({ kind: 'mine', member: 'test' }),
+      },
+      sameAccount,
+    }),
+  )
+  const consumer = hub.member('test', {})
+  consumers.push(consumer)
+  const roster = await consumer.refresh()
+  const route = f.route(roster, 'oauth:test')
+  const unclaimedRoute = f.route(roster, 'oauth:test:retry')
+  const get = f.client.getScoped
+  f.client.getScoped = async (input) => ({
+    ...(await get(input)),
+    accountId:
+      input.credentialId === 'oauth:test' ? aliasIdentity : recordedIdentity,
+  })
+  expect(await consumer.authorize(route)).toMatchObject({
+    accountIdentity: recordedIdentity,
+    assertedAccountIdentity: aliasIdentity,
+  })
+  const identities: Array<string | undefined> = []
+  const response = await consumer.send(
+    unclaimedRoute,
+    async (attempt) => {
+      identities.push(attempt.accountIdentity)
+      if (attempt.recordVersion === 4) return new Response('ok')
+      f.client.getScoped = async (input) => ({
+        ...(await get(input)),
+        accountId: aliasIdentity,
+        recordVersion: 4,
+      })
+      return unauthorized()
+    },
+    { site: 'model' },
+  )
+  expect(response.status).toBe(200)
+  expect(identities).toEqual([recordedIdentity, aliasIdentity])
 })
 
 test('cancelling as 401 reauthorization resolves rejects without reporting or refreshing', async () => {

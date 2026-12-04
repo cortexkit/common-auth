@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { accountIdentityMatches } from '../util/account-identity.js'
 import type { Attribution, ReplaceAttribution } from './attribution.js'
 import { PoolOperationError } from './errors.js'
 import { assertNotInsideHook, runInsideHook } from './hooks.js'
@@ -70,6 +71,7 @@ import {
 import {
   applyTransition,
   bindReplacement,
+  RESTAMP_FROM_KEY,
   type StampedTransition,
   TRANSITION_STAMP_KEY,
 } from './torn.js'
@@ -549,12 +551,12 @@ async function stampIdentityIn(
   tx: Transaction,
   row: PoolRow,
   identity: string,
+  restampFrom?: string,
 ): Promise<void> {
   if (!row.credential || row.stamp !== 'bound') return
   const account = tx.stateAccount(row.id)
-  // The provider state stays bound across the identity being learnt: the old
-  // stamp bound it to the row with no identity, the new one to the identity
-  // the config is about to record.
+  // Carry over only provider state proved by the old binding; the new stamp
+  // binds it to the identity the config is about to record.
   const providerState = boundProviderStateDigest(
     account,
     row.credential,
@@ -563,12 +565,15 @@ async function stampIdentityIn(
   )
   tx.setStateAccount(row.id, {
     ...(account ?? {}),
-    [CREDENTIAL_STAMP_KEY]: stampFor(
-      row.credential,
-      row.credentialEpoch ?? 1,
-      bindingInTx(tx, row.id, row.credential, identity),
-      providerState !== undefined ? { providerState } : {},
-    ),
+    [CREDENTIAL_STAMP_KEY]: {
+      ...stampFor(
+        row.credential,
+        row.credentialEpoch ?? 1,
+        bindingInTx(tx, row.id, row.credential, identity),
+        providerState !== undefined ? { providerState } : {},
+      ),
+      ...(restampFrom !== undefined ? { [RESTAMP_FROM_KEY]: restampFrom } : {}),
+    },
   })
   await tx.commitState()
 }
@@ -588,7 +593,13 @@ function checkInput(
 }
 
 function requireUsableRow(
-  operation: 'replace' | 'rotate' | 'recordIdentity' | 'disable' | 'enable',
+  operation:
+    | 'replace'
+    | 'rotate'
+    | 'recordIdentity'
+    | 'restampIdentity'
+    | 'disable'
+    | 'enable',
   id: string,
   row: PoolRow | undefined,
   credential?: RotateCredential,
@@ -668,6 +679,7 @@ function keyChanged(
     | 'replace'
     | 'rotate'
     | 'recordIdentity'
+    | 'restampIdentity'
     | 'disable'
     | 'enable'
     | 'remove',
@@ -1103,7 +1115,7 @@ export async function addRow(
             if (
               identity !== undefined &&
               same.identity !== undefined &&
-              identity !== same.identity
+              !accountIdentityMatches(same.identity, identity, ctx.sameAccount)
             )
               throw identityMismatch('add', same.id)
             const prepared = planRotationIn(rt, tx, same.id, credential, {
@@ -1152,15 +1164,22 @@ export async function addRow(
                 'type-mismatch',
                 `row ${id} is a ${existing.type} row`,
               )
+            const corruptLegacy = tx.rosterRow(id)?.corrupt === true
             const legacyCredentialChanged =
-              tx.rosterRow(id)?.corrupt === true &&
+              corruptLegacy &&
               credential.type === 'oauth' &&
               tx.stateAccount(id)?.refresh !== credential.refresh
             if (
               identity !== undefined &&
               existing.identity !== undefined &&
               identity !== existing.identity &&
-              !legacyCredentialChanged
+              !legacyCredentialChanged &&
+              (corruptLegacy ||
+                !accountIdentityMatches(
+                  existing.identity,
+                  identity,
+                  ctx.sameAccount,
+                ))
             )
               throw identityMismatch('add', id)
             // A roster row without a credential (left by another writer, or
@@ -1513,7 +1532,11 @@ export async function rotateRow(
           if (
             input.identity !== undefined &&
             row.identity !== undefined &&
-            input.identity !== row.identity
+            !accountIdentityMatches(
+              row.identity,
+              input.identity,
+              ctx.sameAccount,
+            )
           )
             throw identityMismatch('rotate', id)
           const learnt =
@@ -1542,8 +1565,8 @@ export async function rotateRow(
             })
             configChanged = true
           }
-          if (input.identity !== undefined && row.identity !== input.identity) {
-            recordIdentityIn(tx, id, input.identity)
+          if (learnt !== undefined) {
+            recordIdentityIn(tx, id, learnt)
             configChanged = true
           }
           if (configChanged) await tx.commitConfig()
@@ -2264,8 +2287,17 @@ export async function recordRowIdentity(
               `the identity for ${id} was looked up for a credential the row no longer holds`,
               true,
             )
-          if (row.identity !== undefined && row.identity !== identity)
-            throw identityMismatch('recordIdentity', id)
+          if (row.identity !== undefined && row.identity !== identity) {
+            if (
+              !accountIdentityMatches(
+                row.identity,
+                identity,
+                rt.ctx.sameAccount,
+              )
+            )
+              throw identityMismatch('recordIdentity', id)
+            return { id, disabled: [] }
+          }
           // The stamp names the identity first; a crash before the config
           // write leaves a row every reader completes forward.
           if (row.identity === undefined)
@@ -2274,6 +2306,83 @@ export async function recordRowIdentity(
           await tx.commitConfig()
           return { id, disabled }
         },
+      )
+    },
+  )
+}
+
+export async function restampRowIdentity(
+  rt: StoreRuntime,
+  id: string,
+  change: { from: string; to: string },
+  attribution: Pick<Attribution, 'credentialEpoch'>,
+  options: RowOperationOptions = {},
+): Promise<{ id: string; disabled: string[] }> {
+  const operation = 'restampIdentity'
+  assertNotInsideHook(operation)
+  const { ctx } = rt
+  return runOperation(
+    ctx,
+    operation,
+    id,
+    options.onFailure,
+    async (locks, progress) => {
+      const from = isRecord(change) ? change.from : undefined
+      const to = isRecord(change) ? change.to : undefined
+      if (typeof from !== 'string' || !from || typeof to !== 'string' || !to)
+        throw refusal(
+          operation,
+          id,
+          'invalid-input',
+          'from and to must be non-empty identities',
+        )
+      const captured = isRecord(attribution)
+        ? attribution.credentialEpoch
+        : undefined
+      if (!isCredentialEpoch(captured))
+        throw refusal(
+          operation,
+          id,
+          'invalid-input',
+          'the credential epoch being restamped is required',
+        )
+      const { row: seen } = await readRow(rt, operation, id)
+      await locks.acquire(rowLockSpec(rt, seen))
+      await locks.acquire(options.providerLock ?? rt.providerLock)
+      for (const extra of options.extraLocks ?? []) await locks.acquire(extra)
+      return withTransaction(
+        ctx,
+        locks,
+        progress,
+        { operation, rowId: id },
+        async (tx) => {
+          const row = requireUsableRow(operation, id, tx.row(id))
+          if ((row.credentialEpoch ?? 1) !== captured || row.identity !== from)
+            throw refusal(
+              operation,
+              id,
+              'attribution',
+              `row ${id} no longer records the credential epoch and identity being restamped`,
+              true,
+            )
+          if (rowLockKey(row) !== rowLockKey(seen))
+            throw keyChanged(operation, id)
+          requireBound(operation, row)
+          if (from === to || !accountIdentityMatches(from, to, ctx.sameAccount))
+            throw refusal(
+              operation,
+              id,
+              'identity-mismatch',
+              `restamping ${id} requires distinct identities of the same account`,
+            )
+          // Even recovery writes must wait until the restamp passes its fences.
+          await tx.completeTorn()
+          await stampIdentityIn(tx, row, to, from)
+          const disabled = recordIdentityIn(tx, id, to)
+          await tx.commitConfig()
+          return { id, disabled }
+        },
+        { completeTorn: false },
       )
     },
   )

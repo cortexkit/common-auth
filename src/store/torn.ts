@@ -7,6 +7,7 @@ import {
   recordIdentityIn,
 } from './identity.js'
 import {
+  bindingAgrees,
   buildRawRows,
   CREDENTIAL_STAMP_KEY,
   type CredentialBinding,
@@ -71,6 +72,12 @@ import {
  * does not record; that is completed forward the same way, by recording the
  * identity.
  *
+ * A restamp of a known identity uses the same order, but also marks its
+ * stamp with the previous identity. Only that exact predecessor can be
+ * advanced; an ordinary stamp naming a different identity is still a
+ * mismatch. Recovery does not call the plugin again: the decision was made
+ * before the state write.
+ *
  * An attributed `disable` or `enable` that also changes the provider state
  * follows the same order. Its state write carries the new value and, in the
  * stamp, the transition (`transition: {mark, enabled, reason?}`, see
@@ -88,6 +95,9 @@ import {
 
 /** Key, inside a credential stamp, of an attributed enable or disable. */
 export const TRANSITION_STAMP_KEY = 'transition'
+
+/** Exact prior config identity, recorded only by an explicit restamp. */
+export const RESTAMP_FROM_KEY = 'restampFrom'
 
 /**
  * Key, inside a per-row config entry, of the mark of the last transition the
@@ -198,7 +208,8 @@ export function tornStamps(
       ? accounts[row.id]
       : undefined
     if (!isRecord(account)) continue
-    const stamp = parseStamp(account[CREDENTIAL_STAMP_KEY])
+    const rawStamp = account[CREDENTIAL_STAMP_KEY]
+    const stamp = parseStamp(rawStamp)
     if (!stamp?.binding) continue
     if (stamp.digest !== credentialDigest(row.credential)) continue
     // A row without an entry is at epoch 1, as everywhere else.
@@ -235,6 +246,19 @@ export function tornStamps(
       torn.set(row.id, { kind: 'identity', identity: stamp.binding.identity })
     } else if (
       stamp.credentialEpoch === epoch &&
+      stamp.dispatch === dispatchDigest(row.credential) &&
+      !stamp.replace &&
+      !stamp.staged &&
+      stamp.binding.identity !== undefined &&
+      row.identity !== undefined &&
+      stamp.binding.identity !== row.identity &&
+      isRecord(rawStamp) &&
+      rawStamp[RESTAMP_FROM_KEY] === row.identity &&
+      bindingAgrees(stamp.binding, row.credential, stamp.binding.identity)
+    ) {
+      torn.set(row.id, { kind: 'identity', identity: stamp.binding.identity })
+    } else if (
+      stamp.credentialEpoch === epoch &&
       stamp.binding.identity === row.identity
     ) {
       // The lineage digest alone misses an access-token or expiry edit. A
@@ -245,7 +269,7 @@ export function tornStamps(
         stamp.dispatch !== dispatchDigest(row.credential)
       )
         continue
-      const transition = stampedTransition(account[CREDENTIAL_STAMP_KEY])
+      const transition = stampedTransition(rawStamp)
       if (
         transition &&
         entryIn(config, row.id)?.[TRANSITION_MARK_KEY] !== transition.mark
