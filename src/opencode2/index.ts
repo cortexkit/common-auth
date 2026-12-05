@@ -4,6 +4,7 @@ export {
   ATTEMPT_HEADER,
   applyHeaderEdits,
   DEFAULT_MAX_RECORDS,
+  formatLocalRateLimitMessage,
   installOpenCode2Auth,
   MAX_RETRY_HOLD_MS,
   MAX_TERMINAL_HOLD_MS,

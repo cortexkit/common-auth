@@ -2715,8 +2715,9 @@ Multi-account auth on OpenCode 2 (`@opencode/*` GA, built against `@opencode/plu
 
 Runtime exports: `installOpenCode2Auth(ctx, adapter, options?)`, `registerOpenCode2AuthMethods(ctx, options)`, `placeholderCredential`, `placeholderSecret`, `isPlaceholderCredential`, `PLACEHOLDER_PREFIX`, `PLACEHOLDER_LIFETIME_MS`, `PLACEHOLDER_METADATA_KEY`, `VAULT_ACTIVATION_INSTRUCTIONS`, `OpenCode2AuthError`, `applyHeaderEdits`, `watchServerSentEvents`, `DEFAULT_MAX_RECORDS` (512), `MAX_RETRY_HOLD_MS` (3,621,000), `MAX_TERMINAL_HOLD_MS` (691,200,000), `ATTEMPT_HEADER` (`x-common-auth-attempt`). Type exports: `OpenCode2AuthAdapter`, `Attempt`, `AttemptOutcome`, `AttemptEndReason`, `AccountHeadersResult`, `ResponseAccount`, `OpenCode2HookContext`, `OpenCode2AuthInstallation`, `OpenCode2AuthEvents`, `OpenCode2AuthEventName`, `InstallOpenCode2AuthOptions`, `OpenCode2AuthLogger`, `ChooseAccountInput`, `ChooseAccountResult`, `RetryHold`, `RetryWake`, `RetryDisposition`, `RetryWaitThenReselect`, `AccountRequest`, `RequestScope`, `RequestKind`, `HeaderEdits`, `LimitSignal`, `EventVerdict`, `HostError`, `Transport`, `RetryReason`, `SelectingHook`, `OpenCode2AuthFailureKind`, `PoolAuthorization`, `PoolLoginMethod`, `RegisterOpenCode2AuthMethodsOptions`, `VaultActivationMethod`, `LoginContext`, `FormAnswer`, `ServerSentEvent`.
 
-The local 429 API also exports the `RequestRateLimit` result type and
-`LOCAL_RATE_LIMIT_MESSAGE`, the fixed text in the reply.
+The local 429 API also exports the `RequestRateLimit` result type,
+`formatLocalRateLimitMessage(resetAt, now)`, and its generic fallback text,
+`LOCAL_RATE_LIMIT_MESSAGE`.
 
 If installation fails, `installOpenCode2Auth` attempts to dispose every hook it already registered and rejects with the original installation error, even if a hook's disposal also fails.
 
@@ -2777,15 +2778,19 @@ parse provider policy. Existing account-id, untargeted `RetryHold` and
   limit or local 429, no output and sufficient host budget. Only after a local
   429 does `kind: 'terminal'` allow a full reset wait up to `MAX_TERMINAL_HOLD_MS`.
   After a provider refusal, `kind` has no effect and `MAX_RETRY_HOLD_MS` still applies.
-- In phase `request`, `{ rateLimited: { retryAfterMs, reason } }` answers with a
+- In phase `request`, `{ rateLimited: { retryAfterMs, reason, resetAt? } }` answers with a
   local 429 when no account can serve. `retryAfterMs` must be finite and positive.
   The installer clamps the reply's retry headers to 1 second–15 minutes and
-  sends no account details. It logs the machine-readable reason without
+  writes its own message, with no account details. Pass the earliest reset
+  among eligible accounts as epoch milliseconds in `resetAt`: the reply shows
+  it rounded up to the next UTC minute if it is finite, in the future and at most
+  `MAX_TERMINAL_HOLD_MS` away, or uses the generic message otherwise. The
+  installer logs the machine-readable reason without
   calling account quota, limit or usage hooks. This works only for HTTP on
   OpenCode 2.4.4 or newer, where the request draft has its own `response` property.
   Older hosts and WebSocket fail with `no-account`, as does Thalamus, where
   routing owns the wait. Other non-string request results still act as `undefined`.
-- After a local 429, the retry choice receives `localLimit: { retryAfterMs, reason }`
+- After a local 429, the retry choice receives `localLimit: { retryAfterMs, reason, resetAt? }`
   instead of `previousAccountId` or `rerouteFrom`. An eligible account retries
   at once with its own headers; `hold` does nothing because there is no account
   to hold. `undefined`, a throw, or `{ hostRetry: 'leave' }` keeps the host's decision;

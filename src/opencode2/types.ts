@@ -168,14 +168,16 @@ export interface RequestRateLimit {
   readonly rateLimited: {
     /** Finite, positive wait in milliseconds; the HTTP headers clamp it to 1 s–15 min. */
     readonly retryAfterMs: number
-    /** Short machine-readable reason, not sent in the HTTP response. */
+    /** Short machine-readable log code, not sent in the HTTP response. */
     readonly reason: string
+    /** Earliest reset among eligible accounts, in epoch ms. Used only in the reply message when finite and within MAX_TERMINAL_HOLD_MS in the future. */
+    readonly resetAt?: number
   }
 }
 
-/** Fixed text for a local 429. The host must classify it as a retryable rate limit. */
+/** Local 429 message when there is no usable reset time. */
 export const LOCAL_RATE_LIMIT_MESSAGE =
-  'This request must wait before it can be sent.'
+  'No account can serve this request right now. It is tried again after a short wait.'
 
 /** `rateLimited` is only for phase `request`; the other directives are for phase `retry`. */
 export type ChooseAccountResult =

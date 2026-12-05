@@ -1,9 +1,19 @@
-import { expect, mock, test } from 'bun:test'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  type Mock,
+  mock,
+  spyOn,
+  test,
+} from 'bun:test'
 import { hasUnsafeWording } from '../../src/limits/wording.js'
 import {
   ATTEMPT_HEADER,
   type ChooseAccountInput,
   type ChooseAccountResult,
+  formatLocalRateLimitMessage,
   type InstallOpenCode2AuthOptions,
   installOpenCode2Auth,
   LOCAL_RATE_LIMIT_MESSAGE,
@@ -163,12 +173,84 @@ for (const [retryAfterMs, ms, seconds] of [
   })
 }
 
-test('local reply wording avoids unsafe triggers and OpenCode quota phrases', () => {
-  expect(hasUnsafeWording(LOCAL_RATE_LIMIT_MESSAGE)).toBe(false)
-  expect(LOCAL_RATE_LIMIT_MESSAGE.toLowerCase()).not.toMatch(
-    /usage limit|quota exceeded|insufficient quota/,
+const messageNow = Date.UTC(2030, 0, 31, 23, 58)
+const resetWithSeconds = Date.UTC(2030, 0, 31, 23, 59, 1)
+
+describe('local HTTP 429 reset message', () => {
+  let clock: Mock<typeof Date.now>
+  beforeEach(() => {
+    clock = spyOn(Date, 'now').mockReturnValue(messageNow)
+  })
+  afterEach(() => {
+    clock.mockRestore()
+  })
+
+  test.each([
+    ['rounds up across midnight', resetWithSeconds, '2030-02-01 00:00'],
+    [
+      'accepts the exact bound',
+      messageNow + MAX_TERMINAL_HOLD_MS,
+      '2030-02-08 23:58',
+    ],
+  ])('%s', async (_label, resetAt, utc) => {
+    const fx = await setup(() => ({
+      rateLimited: { ...local.rateLimited, resetAt },
+    }))
+    try {
+      const { response } = await fx.reply()
+      expect(response.status).toBe(429)
+      expect(response.headers.get('retry-after-ms')).toBe('1234')
+      expect(response.headers.get('retry-after')).toBe('2')
+      expect(await response.json()).toEqual({
+        type: 'error',
+        error: {
+          type: 'rate_limit_error',
+          message: `No account can serve this request until ${utc} UTC, when the earliest limit resets.`,
+        },
+      })
+    } finally {
+      await fx.auth.dispose()
+    }
+  })
+
+  test.each([
+    ['absent', {}],
+    ['past', { resetAt: messageNow - 1 }],
+    ['now', { resetAt: messageNow }],
+    ['NaN', { resetAt: NaN }],
+    ['infinite', { resetAt: Infinity }],
+    ['beyond the bound', { resetAt: messageNow + MAX_TERMINAL_HOLD_MS + 1 }],
+  ])('uses the generic message when resetAt is %s', async (_label, reset) => {
+    const fx = await setup(() => ({
+      rateLimited: { ...local.rateLimited, ...reset },
+    }))
+    try {
+      const { response } = await fx.reply()
+      expect(await response.json()).toEqual({
+        type: 'error',
+        error: { type: 'rate_limit_error', message: LOCAL_RATE_LIMIT_MESSAGE },
+      })
+    } finally {
+      await fx.auth.dispose()
+    }
+  })
+})
+
+test('both local reply messages avoid unsafe triggers and OpenCode quota phrases', () => {
+  expect(LOCAL_RATE_LIMIT_MESSAGE).toBe(
+    'No account can serve this request right now. It is tried again after a short wait.',
   )
-  expect(LOCAL_RATE_LIMIT_MESSAGE).not.toMatch(/\baccounts?\b|\d/i)
+  // OpenCode v2.4.5 packages/ai/src/provider-error.ts:142-146,244-249:
+  // This text match turns an HTTP 429 into non-retryable QuotaExceeded.
+  const quotaText =
+    /insufficient[-_\s]?(?:quota|balance)|(?<!token_)quota[-_\s]?exceeded|budget exceeded|usage limit|(?<!rate[-_\s]?)limit exhausted|package has expired|plan does not yet include/i
+  for (const message of [
+    LOCAL_RATE_LIMIT_MESSAGE,
+    formatLocalRateLimitMessage(resetWithSeconds, messageNow),
+  ]) {
+    expect(hasUnsafeWording(message)).toBe(false)
+    expect(message).not.toMatch(quotaText)
+  }
 })
 
 test('ungated HTTP binds a local reply to its model attempt even after another selection', async () => {

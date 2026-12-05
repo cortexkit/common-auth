@@ -42,6 +42,23 @@ export const MAX_RETRY_HOLD_MS = 3_621_000
 
 export { MAX_TERMINAL_HOLD_MS }
 
+/** Formats a local 429 message using epoch milliseconds for the reset and clock. */
+export function formatLocalRateLimitMessage(
+  resetAt: number | undefined,
+  now: number,
+): string {
+  if (
+    resetAt === undefined ||
+    !Number.isFinite(resetAt) ||
+    !(resetAt > now && resetAt - now <= MAX_TERMINAL_HOLD_MS)
+  )
+    return LOCAL_RATE_LIMIT_MESSAGE
+
+  const minute = new Date(Math.ceil(resetAt / 60_000) * 60_000)
+  const utc = minute.toISOString().slice(0, 16).replace('T', ' ')
+  return `No account can serve this request until ${utc} UTC, when the earliest limit resets.`
+}
+
 /**
  * The request header `model.request` sets to the attempt it started. The
  * host builds the HTTP request and the WebSocket handshake from the headers
@@ -1323,7 +1340,10 @@ async function installAuth<Q, A>(
                 type: 'error',
                 error: {
                   type: 'rate_limit_error',
-                  message: LOCAL_RATE_LIMIT_MESSAGE,
+                  message: formatLocalRateLimitMessage(
+                    rec.local.resetAt,
+                    Date.now(),
+                  ),
                 },
               },
               {
