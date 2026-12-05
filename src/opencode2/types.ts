@@ -110,6 +110,8 @@ export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
     readonly accountId: string
     readonly limit: LimitSignal
   }
+  /** Set in phase `retry` after a local 429, without a previous or refused account. */
+  readonly localLimit?: RequestRateLimit['rateLimited']
 }
 
 export interface AccountRequest extends RequestScope {
@@ -151,14 +153,34 @@ export interface RetryDisposition {
 /** Wait through one host retry, then choose afresh without reserving an account. */
 export interface RetryWaitThenReselect {
   readonly waitThenReselect: {
-    /** Finite, non-negative delay up to MAX_RETRY_HOLD_MS (3_621_000). */
+    /**
+     * Finite, non-negative delay up to MAX_RETRY_HOLD_MS, or
+     * MAX_TERMINAL_HOLD_MS after a local 429 with kind 'terminal'.
+     */
     readonly delayMs: number
+    /** Wait until quota resets after a local 429. Ignored for a provider refusal. */
+    readonly kind?: 'terminal'
   }
 }
 
-/** Non-string choices are valid only in phase `retry`, after an account limit. */
+/** Ask the host to retry a request that no account can serve yet. */
+export interface RequestRateLimit {
+  readonly rateLimited: {
+    /** Finite, positive wait in milliseconds; the HTTP headers clamp it to 1 s–15 min. */
+    readonly retryAfterMs: number
+    /** Short machine-readable reason, not sent in the HTTP response. */
+    readonly reason: string
+  }
+}
+
+/** Fixed text for a local 429. The host must classify it as a retryable rate limit. */
+export const LOCAL_RATE_LIMIT_MESSAGE =
+  'This request must wait before it can be sent.'
+
+/** `rateLimited` is only for phase `request`; the other directives are for phase `retry`. */
 export type ChooseAccountResult =
   | string
+  | RequestRateLimit
   | RetryHold
   | RetryDisposition
   | RetryWaitThenReselect
@@ -304,9 +326,14 @@ export interface OpenCode2AuthAdapter<
    * to routing state: no consumed retry entry, no queued choice, and no session
    * pin created, moved or deleted. Idempotent maintenance (credential refresh
    * to check usability and recording quota readings) is allowed. On a request,
-   * undefined stops with kind `no-account`.
+   * undefined stops with kind `no-account`. In phase `request` only, return
+   * `{ rateLimited: { retryAfterMs, reason } }` to answer with a local 429 instead.
+   * Only HTTP on OpenCode 2.4.4+ supports that reply (the request draft must
+   * have its own `response` property). Older hosts, WebSocket and Thalamus
+   * treat it as undefined; on Thalamus, routing owns the wait.
+   * Other non-string request results still act as undefined.
    *
-   * After a limit before any output, the retry hook makes this call itself,
+   * After a provider limit before any output, the retry hook makes this call itself,
    * with `phase: 'retry'` and `rerouteFrom` set. Every returned account,
    * including the refused one, is kept for the next attempt of that session
    * and kind: it does not choose again, except for a hold with a target.
@@ -324,12 +351,14 @@ export interface OpenCode2AuthAdapter<
    * `{ hostRetry: 'veto' }` forbids replay; `'leave'` preserves the host's decision
    * without reserving an account. `{ waitThenReselect: { delayMs } }` asks for one
    * delayed host retry, then chooses afresh. It commits no account or routing pin.
-   * Like holds, its delay must fit MAX_RETRY_HOLD_MS and the host retry budget.
-   * These directives obey the same ownership, attribution and output fences.
-   * Non-string choices returned in phase `request` cannot
-   * select an account and are treated as undefined. `undefined` or a
-   * throw commits nothing: the host decides, and the next attempt chooses
-   * with `phase: 'request'`, `previousAccountId` and no `rerouteFrom`.
+   * Its delay must fit MAX_RETRY_HOLD_MS and the host retry budget.
+   * After a local 429, phase `retry` supplies `localLimit` instead of
+   * `rerouteFrom` or `previousAccountId`. There is no account to hold; an
+   * eligible account can still retry at once. Only here can
+   * `waitThenReselect` with `kind: 'terminal'` wait up to MAX_TERMINAL_HOLD_MS
+   * before choosing afresh in phase `request`. `undefined`, a throw, or
+   * `'leave'` keeps the host's decision and commits nothing. All retry
+   * directives obey the same ownership, attribution and output fences.
    */
   chooseAccount(input: ChooseAccountInput): Promise<Choice> | Choice
   /**
@@ -591,7 +620,7 @@ export interface OpenCode2AuthAdapter<
 
 export interface OpenCode2AuthLogger {
   warn(message: string, data?: unknown): void
-  /** Retry decisions, without account details or provider error contents. */
+  /** Retry decisions and local 429 replies, without account details or provider error contents. */
   info?(message: string, data?: unknown): void
 }
 
@@ -633,7 +662,8 @@ export interface InstallOpenCode2AuthOptions {
    * Reject chooser results naming a request-excluded account (default false).
    * A rejected choice warns and acts like undefined: the host decides in retry,
    * and request selection stops with no-account. Without this option, chooser
-   * results retain their existing meaning.
+   * results retain their existing meaning, except that local 429 retries always
+   * reject excluded accounts.
    *
    * The host supplies no logical request id. The first later attempt of the
    * same session and kind consumes a queued retry's exclusions. If another
@@ -648,12 +678,14 @@ export interface InstallOpenCode2AuthOptions {
 /**
  * Why the retry hook decided as it did:
  *
- * - `reroute`: refused for a limit before any output, and `chooseAccount`
- *   named another account for the next attempt, so the host retries at once;
+ * - `reroute`: after a local or provider rate limit before any output,
+ *   `chooseAccount` picked an account to retry on at once;
  * - `output-started`: output reached the user without a safe continuation, so no retry;
  * - `continue-same-account`: a witnessed transport read failure after output, with
  *   adapter-approved identity preservation; keeps the host's continuation and delay;
  * - `no-account`: the attempt had no account, so no retry;
+ * - `local-limit-host-decides`: no retry was arranged after a local 429, so the
+ *   host's own decision stands and a retry chooses afresh;
  * - `host-decides-last-account`: refused for a limit before any output, but
  *   no other account can serve the next attempt, so the host's own decision
  *   (its wait, or its refusal to retry) stands and the next attempt may go
@@ -676,6 +708,7 @@ export type RetryReason =
   | 'continue-same-account'
   | 'output-started'
   | 'no-account'
+  | 'local-limit-host-decides'
   | 'host-decides-last-account'
   | 'host-decides'
 
@@ -763,8 +796,9 @@ export interface OpenCode2AuthInstallation<Q, A = unknown> {
   /**
    * Aborts hook signals, abandons open attempts and waits up to two seconds
    * for adapter work before removing hooks. Late owned HTTP responses are
-   * refused. Only onAttemptEnd is called during disposal, once per open
-   * attempt with an aborted signal. Plugins must release any reserved choices
+   * refused unless the installer produced a local 429. Only onAttemptEnd is
+   * called during disposal, once per open attempt with an aborted signal.
+   * Plugins must release any reserved choices
    * in their own dispose; the installer does not call the drop hooks here.
    */
   dispose(): Promise<void>

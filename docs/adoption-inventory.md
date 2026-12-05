@@ -2715,6 +2715,9 @@ Multi-account auth on OpenCode 2 (`@opencode/*` GA, built against `@opencode/plu
 
 Runtime exports: `installOpenCode2Auth(ctx, adapter, options?)`, `registerOpenCode2AuthMethods(ctx, options)`, `placeholderCredential`, `placeholderSecret`, `isPlaceholderCredential`, `PLACEHOLDER_PREFIX`, `PLACEHOLDER_LIFETIME_MS`, `PLACEHOLDER_METADATA_KEY`, `VAULT_ACTIVATION_INSTRUCTIONS`, `OpenCode2AuthError`, `applyHeaderEdits`, `watchServerSentEvents`, `DEFAULT_MAX_RECORDS` (512), `MAX_RETRY_HOLD_MS` (3,621,000), `MAX_TERMINAL_HOLD_MS` (691,200,000), `ATTEMPT_HEADER` (`x-common-auth-attempt`). Type exports: `OpenCode2AuthAdapter`, `Attempt`, `AttemptOutcome`, `AttemptEndReason`, `AccountHeadersResult`, `ResponseAccount`, `OpenCode2HookContext`, `OpenCode2AuthInstallation`, `OpenCode2AuthEvents`, `OpenCode2AuthEventName`, `InstallOpenCode2AuthOptions`, `OpenCode2AuthLogger`, `ChooseAccountInput`, `ChooseAccountResult`, `RetryHold`, `RetryWake`, `RetryDisposition`, `RetryWaitThenReselect`, `AccountRequest`, `RequestScope`, `RequestKind`, `HeaderEdits`, `LimitSignal`, `EventVerdict`, `HostError`, `Transport`, `RetryReason`, `SelectingHook`, `OpenCode2AuthFailureKind`, `PoolAuthorization`, `PoolLoginMethod`, `RegisterOpenCode2AuthMethodsOptions`, `VaultActivationMethod`, `LoginContext`, `FormAnswer`, `ServerSentEvent`.
 
+The local 429 API also exports the `RequestRateLimit` result type and
+`LOCAL_RATE_LIMIT_MESSAGE`, the fixed text in the reply.
+
 If installation fails, `installOpenCode2Auth` attempts to dispose every hook it already registered and rejects with the original installation error, even if a hook's disposal also fails.
 
 **What a plugin supplies** (`OpenCode2AuthAdapter<Q, A>`, `Q` being the plugin's own quota reading and `A` its per-attempt value; the library never looks inside either):
@@ -2768,18 +2771,33 @@ parse provider policy. Existing account-id, untargeted `RetryHold` and
   still returns only `Response` or `undefined`, synchronously or asynchronously.
   Ownership, mixed-session and ambiguous-attribution fences still run first; a veto never
   grants control over another caller's request.
-- `RetryWaitThenReselect` is `{ waitThenReselect: { delayMs } }`. It reserves no
+- `RetryWaitThenReselect` is `{ waitThenReselect: { delayMs, kind? } }`. It reserves no
   account or routing pin, asks the host for one bounded delayed retry, then
-  chooses afresh. Like a hold, it requires retry phase after an account limit,
-  no output and sufficient host budget. Non-string chooser directives cannot
-  select an account in request phase and act as `undefined` there.
+  chooses afresh in phase `request`. It requires retry phase after an account
+  limit or local 429, no output and sufficient host budget. Only after a local
+  429 does `kind: 'terminal'` allow a full reset wait up to `MAX_TERMINAL_HOLD_MS`.
+  After a provider refusal, `kind` has no effect and `MAX_RETRY_HOLD_MS` still applies.
+- In phase `request`, `{ rateLimited: { retryAfterMs, reason } }` answers with a
+  local 429 when no account can serve. `retryAfterMs` must be finite and positive.
+  The installer clamps the reply's retry headers to 1 second–15 minutes and
+  sends no account details. It logs the machine-readable reason without
+  calling account quota, limit or usage hooks. This works only for HTTP on
+  OpenCode 2.4.4 or newer, where the request draft has its own `response` property.
+  Older hosts and WebSocket fail with `no-account`, as does Thalamus, where
+  routing owns the wait. Other non-string request results still act as `undefined`.
+- After a local 429, the retry choice receives `localLimit: { retryAfterMs, reason }`
+  instead of `previousAccountId` or `rerouteFrom`. An eligible account retries
+  at once with its own headers; `hold` does nothing because there is no account
+  to hold. `undefined`, a throw, or `{ hostRetry: 'leave' }` keeps the host's decision;
+  `{ hostRetry: 'veto' }` stops the retry. Ownership, output and retry budget
+  rules still apply.
 - `ChooseAccountInput.excluded` is a readonly snapshot of account ids refused
   by earlier reroutes of the logical request, supplied in both phases. Only a
   reroute adds the refused account: a hold or wake does not. Enforcement is
   opt-in; with `enforceRequestExclusion: true`, a choice naming an excluded
   account warns and becomes no choice (host decides in retry phase,
   `no-account` in request phase). With enforcement off, legacy choices are
-  honoured.
+  honoured, but retrying a local 429 still rejects an excluded account.
 
 **Request-token limitation.** OpenCode exposes no logical request/turn id. The
 installer gives a pending retry's token to the first later attempt of the same

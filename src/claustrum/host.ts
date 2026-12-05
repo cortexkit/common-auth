@@ -1,4 +1,5 @@
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
+import { hasVaultHost } from '../util/vault-host.js'
 import {
   ClaustrumUnreachableError,
   classifyVaultFailure,
@@ -17,10 +18,7 @@ export function isVaultHostClient(client: ClaustrumScopedClient): boolean {
   return hostClients.has(client)
 }
 
-/** The spawn marker, not a global installed by another plugin, selects authority. */
-export function hasVaultHost(): boolean {
-  return process.env.CORTEXKIT_VAULT_HOST === 'thalamus'
-}
+export { hasVaultHost } from '../util/vault-host.js'
 
 function hostError(error: unknown): unknown {
   if (typeof error !== 'object' || error === null) return error

@@ -48,6 +48,7 @@ export type {
   OpenCode2AuthLogger,
   OpenCode2HookContext,
   RequestKind,
+  RequestRateLimit,
   RequestScope,
   ResponseAccount,
   RetryDisposition,
@@ -60,3 +61,4 @@ export type {
   SelectingHook,
   Transport,
 } from './types.js'
+export { LOCAL_RATE_LIMIT_MESSAGE } from './types.js'
