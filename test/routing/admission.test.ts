@@ -178,6 +178,41 @@ describe('admission gates', () => {
     },
   )
 
+  test('keeps paid window protection when the credit reading is stale or only a budget is known', () => {
+    const atLimit = primaryAt(100)
+    const cases = [
+      {
+        ...atLimit,
+        credits: { hasCredits: true, unlimited: false, checkedAt: now - HOUR },
+      },
+      {
+        ...atLimit,
+        credits: { hasCredits: false, unlimited: true, checkedAt: now },
+      },
+      {
+        ...atLimit,
+        budget: { kind: 'reading' as const, reached: false, checkedAt: now },
+      },
+    ]
+    for (const quota of cases) {
+      expect(run([oauth('paid', quota)]).refused).toMatchObject([
+        { id: 'paid', gate: 5 },
+      ])
+      const fresh = projectQuota({ ...quota, limits: atLimit.limits })
+      expect(decideStickyBreak({ quota: fresh, now })).toMatchObject({
+        action: 'migrate',
+        reason: 'exhausted',
+      })
+    }
+    const noCredits = {
+      ...atLimit,
+      credits: { hasCredits: false, unlimited: false, checkedAt: now },
+    }
+    expect(ids(run([oauth('no-credits', noCredits)]).admitted)).toEqual([
+      'no-credits',
+    ])
+  })
+
   test('a projected provider verdict, not the percentage, breaks a sticky pin', () => {
     const displayOnly = projectQuota(primaryAt(100))
     expect(decideStickyBreak({ quota: displayOnly, now }).action).toBe('retain')
@@ -225,6 +260,29 @@ describe('admission gates', () => {
     expect(ids(result.admitted)).toEqual(['a', 'b'])
     expect(result.refused).toEqual([])
   })
+
+  test.each([100, 120])(
+    'keeps a prepaid account at %i percent out of the free tier',
+    (usedPercent) => {
+      const prepaid = {
+        ...primaryAt(usedPercent),
+        credits: {
+          hasCredits: true,
+          unlimited: false,
+          balance: 25,
+          checkedAt: now,
+        },
+      }
+      const result = run([
+        oauth('prepaid', prepaid),
+        oauth('subscription', primaryAt(20)),
+      ])
+      expect(ids(result.admitted)).toEqual(['subscription'])
+      expect(result.refused).toMatchObject([
+        { id: 'prepaid', gate: 5, reason: 'exhausted' },
+      ])
+    },
+  )
 
   test('gate 1: an api-key row is admitted without quota', () => {
     const result = run([{ id: 'key', kind: 'api-key', quota: primaryAt(100) }])

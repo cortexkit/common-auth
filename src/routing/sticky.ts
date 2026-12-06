@@ -8,7 +8,7 @@ import {
   type ProjectedQuota,
   parseResetAt,
   projectQuota,
-  providerExhausted,
+  routingExhausted,
 } from '../quota/projection.js'
 import {
   type AdmissionInput,
@@ -145,7 +145,7 @@ export function decideStickyBreak(input: {
     ) {
       continue
     }
-    if (providerExhausted(limit)) {
+    if (routingExhausted(input.quota, limit)) {
       return {
         action: 'migrate',
         reason: 'exhausted',

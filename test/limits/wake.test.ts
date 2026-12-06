@@ -15,7 +15,11 @@ import {
 import { liftedWindowsForWake, waitCheckpoint } from '../../src/limits/wake.js'
 import { admit } from '../../src/routing/index.js'
 import { quotaMap, reading } from '../quota/helpers.js'
-import { oauth } from '../routing/helpers.js'
+import {
+  oauth,
+  reachedWindows,
+  withProviderVerdicts,
+} from '../routing/helpers.js'
 
 const now = 1700000000000
 const A: AccountKey = { namespace: 'pool', accountId: 'A', incarnation: '1' }
@@ -155,22 +159,21 @@ describe('wait checkpoints and completed-wait dispatch', () => {
       kind: 'terminal' as const,
     }
     const lifted = liftedWindowsForWake(wake, A, [window()], reset)
-    const admission = admit({
-      rows: [
-        oauth(
-          'A',
-          quotaMap([
-            reading('primary', 100, {
-              resetsAt: new Date(reset).toISOString(),
-            }),
-          ]),
-        ),
-      ],
-      now: reset,
-      liftedWindows: new Map([
-        ['A', lifted.map((label) => ({ scope: 'all', label }))],
+    const quota = reachedWindows(
+      quotaMap([
+        reading('primary', 100, { resetsAt: new Date(reset).toISOString() }),
       ]),
-    })
+      'primary',
+    )
+    const admission = withProviderVerdicts(() =>
+      admit({
+        rows: [oauth('A', quota)],
+        now: reset,
+        liftedWindows: new Map([
+          ['A', lifted.map((label) => ({ scope: 'all', label }))],
+        ]),
+      }),
+    )
     expect(admission.admitted.map((row) => row.id)).toEqual(['A'])
     expect(admission.pulls).toEqual(['A'])
     expect(
