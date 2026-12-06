@@ -47,9 +47,11 @@ afterEach(async () => {
 async function fixture({
   marked = false,
   sameAccount,
+  now = Date.now,
 }: {
   marked?: boolean
   sameAccount?: ClaustrumConsumerOptions['sameAccount']
+  now?: () => number
 } = {}) {
   const dir = await tempDir('claustrum-consumer-')
   const tokenPath = await writeToken(dir)
@@ -87,7 +89,7 @@ async function fixture({
         accountId: rows.find((row) => row.id === input.credentialId)?.accountId,
         material: 'vault-test-access',
         recordVersion: 3,
-        expiresAtMs: Date.now() + 600_000,
+        expiresAtMs: now() + 600_000,
       }
     },
     reportAuthFailureScoped: async (input) => {
@@ -113,6 +115,7 @@ async function fixture({
       return client
     },
     pollIntervalMs: 0,
+    now,
     ...(sameAccount ? { sameAccount } : {}),
   }
   const consumer = managedConsumer(options)
@@ -1017,22 +1020,21 @@ test('a send never enrolls: without a token it fails before reaching the vault',
 })
 
 test('vault rows route through /routing admission and /quota projection alongside local rows', async () => {
-  const f = await fixture()
+  const now = Date.UTC(2026, 7, 10, 12)
+  const f = await fixture({ now: () => now })
   const roster = await f.consumer.refresh()
   const id = f.route(roster, 'oauth:test:work')
   const attempt = await f.consumer.authorize(id)
-  const checkedAt = Date.now()
   expect(
     await f.consumer.recordQuota(
       id,
       {
-        checkedAt,
-        credits: { hasCredits: false, unlimited: false, checkedAt },
+        checkedAt: now,
         readings: [
           {
             label: '5h',
             usedPercent: 100,
-            resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+            resetsAt: new Date(now + 3_600_000).toISOString(),
           },
         ],
       },
@@ -1046,7 +1048,7 @@ test('vault rows route through /routing admission and /quota projection alongsid
   const result = admit({
     rows: [local, ...vaultRows],
     requiredLabels: ['5h'],
-    now: Date.now(),
+    now,
     requestPull: (rowId) => pulls.push(rowId),
   })
   expect(result.admitted.map((row) => row.id)).toEqual(['local-key', id])

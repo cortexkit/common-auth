@@ -372,7 +372,9 @@ The opencode2 rows (the `/opencode2` hooks on OpenCode 2's own drivers) are new:
 | routing | Gate 4: an exhausted reading with a missing reset is refused unknown with a pull | new (neither copy) | gate 4: an exhausted reading with a missing reset is refused unknown with a pull |
 | routing | Gate 4: an exhausted reading with an unparsable reset is refused unknown with a pull | new (neither copy) | gate 4: an exhausted reading with an unparsable reset is refused unknown with a pull |
 | routing | Gate 4 leaves a reading below 100% admitted whatever its reset says | new (neither copy) | gate 4 leaves a reading below 100% admitted whatever its reset says |
-| routing | Gate 5: an exhausted reading with a future reset is refused exhausted without a pull | new (neither copy) | gate 5: an exhausted reading with a future reset is refused exhausted without a pull |
+| routing | Gate 5 refuses a full window with usable credits without a pull | new (neither copy) | gate 5 refuses a full window with usable credits without a pull |
+| routing | Gate 5 refuses a full window with unlimited credits without a pull | new (neither copy) | gate 5 refuses a full window with unlimited credits without a pull |
+| routing | Gate 5 refuses a full window with a workspace cap without a pull | new (neither copy) | gate 5 refuses a full window with a workspace cap without a pull |
 | routing | A third window reaches admission and alone drives a refusal | new (neither copy) | a third window reaches admission and alone drives a refusal |
 | routing | An exhausted general week refuses a family request whose own week is healthy | new (neither copy) | an exhausted general week refuses a family request whose own week is healthy |
 | routing | An exhausted family week refuses the family request and leaves the general request admitted | new (neither copy) | an exhausted family week refuses the family request and leaves the general request admitted |
@@ -390,10 +392,9 @@ The opencode2 rows (the `/opencode2` hooks on OpenCode 2's own drivers) are new:
 | routing | Ordered honours roster order with reactive retry on the configured statuses | new (neither copy) | ordered honours roster order with reactive retry on the configured statuses |
 | routing | Ordered stops on a status outside the configured retry set | new (neither copy) | ordered stops on a status outside the configured retry set |
 | routing | Ordered applies the placement to admitted rows | new (neither copy) | ordered applies the placement to admitted rows |
-| routing | Ordered refuses an exhausted row | new (neither copy) | ordered refuses an exhausted row |
+| routing | Ordered admits a full window without credits and detours until its mark expires | new (neither copy) | ordered admits a full window without credits and detours until its mark expires |
 | routing | Ordered dispatches the api-key row in a mixed pool | new (neither copy) | ordered dispatches the api-key row in a mixed pool |
 | routing | A fresh healthy reading is dispatched end-to-end in ordered mode | new (neither copy) | a fresh healthy reading is dispatched end-to-end in ordered mode |
-| routing | Ordered excludes a rate-limited row until its mark expires, then readmits it in its roster position | new (neither copy) | ordered excludes a rate-limited row until its mark expires, then readmits it in its roster position |
 | routing | Ordered excludes a backed-off row until its retry time | new (neither copy) | ordered excludes a backed-off row until its retry time |
 | routing | Ordered drops a killswitch-killed row | new (neither copy) | ordered drops a killswitch-killed row |
 | routing | Keeps spendable capacity when the reset is unknown | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | keeps spendable capacity when the reset is unknown |
@@ -437,7 +438,7 @@ The opencode2 rows (the `/opencode2` hooks on OpenCode 2's own drivers) are new:
 | routing | Retains a pin on a reached credit budget with a malformed reset | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | retains a pin on a reached credit budget with a malformed reset |
 | routing | Retains a pin on a reached credit budget with a missing reset | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | retains a pin on a reached credit budget with a missing reset |
 | routing | Retains a pin on a reached credit budget with a lapsed reset | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | retains a pin on a reached credit budget with a lapsed reset |
-| routing | Decides a no-spend-control account exactly as today | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | decides a no-spend-control account exactly as today |
+| routing | A full window without prepaid billing does not break a sticky pin | new (neither copy) | a full window without prepaid billing does not break a sticky pin |
 | routing | Trusts the reached boolean over a spent-looking percentage | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | trusts the reached boolean over a spent-looking percentage |
 | routing | Admission and migration agree on a spent credit budget | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | admission and migration agree on a spent credit budget |
 | routing | Excludes candidates with missing quota | reference/openai-auth/packages/opencode/src/core/sticky-routing.ts | excludes candidates with missing quota |
@@ -477,7 +478,7 @@ The opencode2 rows (the `/opencode2` hooks on OpenCode 2's own drivers) are new:
 | routing | Per-row reserves, as a map or a function, change placement per row and replace the shared reserve for the rows they cover | new (neither copy) | per-row reserves change placement per row, as a map or a function, over the shared reserve |
 | routing | The move policy reassigns a pin whose row is refused as exhausted or budget-spent | new (neither copy) | the move policy moves a pin whose row is refused as exhausted or budget-spent |
 | routing | The move policy reassigns a pin whose row the killswitch kills | new (neither copy) | the move policy moves a pin whose row the killswitch kills |
-| routing | The move policy keeps a pin refused for unknown quota or excluded while serving elsewhere | new (neither copy) | the move policy keeps a pin whose row is refused for unknown quota or excluded, serving elsewhere |
+| routing | The move policy keeps a pin refused for unknown quota while serving elsewhere | new (neither copy) | the move policy keeps a pin whose row is refused for unknown quota, serving elsewhere |
 | routing | The move policy retains the pin when nothing else is admissible | new (neither copy) | the move policy retains the pin when nothing else is admissible |
 | routing | The default refused-pin policy keeps a pin whose row is exhausted, budget-spent or killed | new (neither copy) | the default policy keeps a pin whose row is exhausted, budget-spent or killed |
 | routing | A pin on a valid row with an unknown identity survives | reference/openai-auth/packages/opencode/src/sidebar-state.ts | a pin on a valid row with an unknown identity survives |

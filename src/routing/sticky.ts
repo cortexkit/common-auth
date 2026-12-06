@@ -4,11 +4,11 @@
 
 import {
   budgetExhaustedResetAt,
+  hasPrepaidBilling,
   type ProjectedLimit,
   type ProjectedQuota,
   parseResetAt,
   projectQuota,
-  routingExhausted,
 } from '../quota/projection.js'
 import {
   type AdmissionInput,
@@ -136,7 +136,10 @@ export function decideStickyBreak(input: {
     return { action: 'migrate', reason: 'killswitch' }
   }
 
-  for (const limit of windowReadings(input.quota)) {
+  const paidWindows = hasPrepaidBilling(input.quota)
+    ? windowReadings(input.quota)
+    : []
+  for (const limit of paidWindows) {
     // Once the reset passes, the old reading cannot confirm exhaustion.
     // Keep checking the other windows before deciding whether to move the pin.
     if (
@@ -145,7 +148,12 @@ export function decideStickyBreak(input: {
     ) {
       continue
     }
-    if (routingExhausted(input.quota, limit)) {
+    const remaining = limit.remainingPercent
+    if (
+      typeof remaining === 'number' &&
+      Number.isFinite(remaining) &&
+      remaining <= 0
+    ) {
       return {
         action: 'migrate',
         reason: 'exhausted',

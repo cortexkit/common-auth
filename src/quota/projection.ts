@@ -31,8 +31,6 @@ export interface ProjectedLimit {
   /** Present on readings only: `100 - usedPercent`. */
   remainingPercent?: number
   resetsAt?: string
-  /** Explicit provider verdict. A usage percentage does not set it. */
-  reached?: boolean
 }
 
 export interface ProjectedBudget {
@@ -227,21 +225,13 @@ export function readsExhausted(limit: ProjectedLimit): boolean {
   )
 }
 
-export function providerExhausted(limit: ProjectedLimit): boolean {
-  return limit.kind === 'reading' && limit.reached === true
-}
-
-export function routingExhausted(
-  quota: ProjectedQuota,
-  limit: ProjectedLimit,
-): boolean {
-  // A paid account can use credits after its subscription window reaches 100%.
-  const canChargeCredits =
+/** A full subscription window could be followed by prepaid usage. */
+export function hasPrepaidBilling(quota: ProjectedQuota): boolean {
+  return (
     quota.budget !== undefined ||
-    quota.credits === undefined ||
-    quota.credits.hasCredits === true ||
-    quota.credits.unlimited === true
-  return providerExhausted(limit) || (canChargeCredits && readsExhausted(limit))
+    quota.credits?.hasCredits === true ||
+    quota.credits?.unlimited === true
+  )
 }
 
 /** The reset time of a limit when it parses and lies after `now`. */

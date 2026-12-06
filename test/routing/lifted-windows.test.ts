@@ -1,26 +1,24 @@
 import { describe, expect, test } from 'bun:test'
 import { type AdmissionInput, admit } from '../../src/routing/index.js'
 import { at, now, quotaMap, reading } from '../quota/helpers.js'
-import { oauth, reachedWindows, withProviderVerdicts } from './helpers.js'
+import { oauth, withCredits } from './helpers.js'
 
 const lifted = [{ scope: 'all', label: 'primary' }]
 const exhausted = (label = 'primary', resetsAt = at(-1000)) =>
   reading(label, 100, { resetsAt })
-const exhaustedMap = () => reachedWindows(quotaMap([exhausted()]), 'primary')
+const exhaustedMap = () => quotaMap([exhausted()])
 
 function run(patch: Partial<AdmissionInput> = {}) {
   const fired: string[] = []
-  const result = withProviderVerdicts(() =>
-    admit({
-      rows: [oauth('A', exhaustedMap())],
-      now,
-      requestPull: (id) => {
-        fired.push(id)
-      },
-      liftedWindows: new Map([['A', lifted]]),
-      ...patch,
-    }),
-  )
+  const result = admit({
+    rows: [oauth('A', exhaustedMap())],
+    now,
+    requestPull: (id) => {
+      fired.push(id)
+    },
+    liftedWindows: new Map([['A', lifted]]),
+    ...patch,
+  })
   return { ...result, fired }
 }
 
@@ -53,16 +51,7 @@ describe('one-dispatch lifted admission windows', () => {
 
   test('an unlifted second window still refuses, with a single pull per row', () => {
     const result = run({
-      rows: [
-        oauth(
-          'A',
-          reachedWindows(
-            quotaMap([exhausted(), exhausted('weekly')]),
-            'primary',
-            'weekly',
-          ),
-        ),
-      ],
+      rows: [oauth('A', quotaMap([exhausted(), exhausted('weekly')]))],
     })
     expect(result.refused).toMatchObject([
       { gate: 4, window: { label: 'weekly' } },
@@ -81,10 +70,7 @@ describe('one-dispatch lifted admission windows', () => {
         rows: [
           oauth(
             'A',
-            reachedWindows(
-              quotaMap([exhausted('primary', at(1000))]),
-              'primary',
-            ),
+            withCredits(quotaMap([exhausted('primary', at(1000))]), now),
           ),
         ],
       }).refused,

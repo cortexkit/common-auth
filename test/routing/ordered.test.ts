@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { projectQuota } from '../../src/quota/index.js'
 import {
   nextOrderedAttempt,
   orderForPlacement,
@@ -6,7 +7,7 @@ import {
   routeOrdered,
 } from '../../src/routing/index.js'
 import { now, primaryAt } from '../quota/helpers.js'
-import { apiKey, noCredits, oauth } from './helpers.js'
+import { apiKey, oauth } from './helpers.js'
 
 const roster = ['main', 'a', 'b']
 
@@ -118,23 +119,6 @@ describe('routeOrdered', () => {
     expect(order).toEqual(['a', 'b', 'main'])
   })
 
-  test('ordered keeps a 100 percent reading eligible until a mark excludes it', () => {
-    const rows = [
-      oauth('main', { ...primaryAt(100), credits: noCredits(now) }),
-      oauth('a', healthy()),
-    ]
-    expect(routeOrdered({ rows, now }).order).toEqual(['main', 'a'])
-    const route = routeOrdered({
-      rows,
-      rateLimitMarks: new Map([['main', now + 1000]]),
-      now,
-    })
-    expect(route.order).toEqual(['a'])
-    expect(route.admission.excluded).toMatchObject([
-      { id: 'main', reason: 'rate-limited' },
-    ])
-  })
-
   test('ordered dispatches the api-key row in a mixed pool', () => {
     expect(
       routeOrdered({ rows: [oauth('main'), apiKey('key')], now }).order,
@@ -146,12 +130,22 @@ describe('routeOrdered', () => {
     expect(nextOrderedAttempt(order, [], [429])).toBe('main')
   })
 
-  test('ordered excludes a rate-limited row until its mark expires, then readmits it in its roster position', () => {
-    const rows = [oauth('main', healthy()), oauth('a', healthy()), apiKey('b')]
-    const rateLimitMarks = new Map([['a', now + 1000]])
-    expect(routeOrdered({ rows, now, rateLimitMarks }).order).toEqual([
-      'main',
-      'b',
+  test('ordered admits a full window without credits and detours until its mark expires', () => {
+    const rows = [
+      oauth('main', primaryAt(100)),
+      oauth('a', healthy()),
+      apiKey('b'),
+    ]
+    const initial = routeOrdered({ rows, now })
+    expect(initial.order).toEqual(['main', 'a', 'b'])
+    expect(
+      nextOrderedAttempt(initial.order, [{ id: 'main', status: 429 }], [429]),
+    ).toBe('a')
+    const rateLimitMarks = new Map([['main', now + 1000]])
+    const marked = routeOrdered({ rows, now, rateLimitMarks })
+    expect(marked.order).toEqual(['a', 'b'])
+    expect(marked.admission.excluded).toMatchObject([
+      { id: 'main', reason: 'rate-limited' },
     ])
     expect(
       routeOrdered({ rows, now: now + 1000, rateLimitMarks }).order,
@@ -168,13 +162,17 @@ describe('routeOrdered', () => {
   })
 
   test('ordered drops a killswitch-killed row', () => {
+    const full = primaryAt(100)
+    const remaining = projectQuota(full).limits[0]?.remainingPercent
+    expect(remaining).toBe(0)
+    const rows = [oauth('main', full), apiKey('b')]
+    expect(routeOrdered({ rows, now }).order).toEqual(['main', 'b'])
     expect(
       routeOrdered({
-        rows: [oauth('main', healthy()), apiKey('b')],
+        rows,
         now,
         killswitch: new Map([
-          ['main', false],
-          ['b', true],
+          ['main', remaining !== undefined && remaining >= 1],
         ]),
       }).order,
     ).toEqual(['b'])
