@@ -29,7 +29,12 @@ import {
   retired,
   spentBudget,
 } from '../quota/helpers.js'
-import { apiKey, oauth } from './helpers.js'
+import {
+  apiKey,
+  oauth,
+  reachedWindows,
+  withProviderVerdicts,
+} from './helpers.js'
 
 const now = Date.UTC(2026, 7, 10, 12, 0, 0)
 
@@ -74,6 +79,15 @@ function twoWindows(
       }),
     ]),
   )
+}
+
+function confirmed(quota: ProjectedQuota, ...labels: string[]): ProjectedQuota {
+  return {
+    ...quota,
+    limits: quota.limits.map((limit) =>
+      labels.includes(limit.label) ? { ...limit, reached: true } : limit,
+    ),
+  }
 }
 
 function candidate(
@@ -192,7 +206,7 @@ describe('snapshotCheckedAt', () => {
 describe('decideStickyBreak', () => {
   test('retains the pin after a 503 when an exhausted reading has reset', () => {
     const checkedAt = now - 60_000
-    const weekly = projectQuota(primaryAt(100, checkedAt))
+    const weekly = confirmed(projectQuota(primaryAt(100, checkedAt)), 'primary')
     expect(
       decideStickyBreak({ quota: weekly, status: 503, now }),
     ).toMatchObject({
@@ -200,7 +214,7 @@ describe('decideStickyBreak', () => {
       reason: 'exhausted',
     })
 
-    const lapsed = quota(0, checkedAt, at(-30_000))
+    const lapsed = confirmed(quota(0, checkedAt, at(-30_000)), 'primary')
     expect(
       decideStickyBreak({ quota: lapsed, status: 503, now }),
     ).toMatchObject({
@@ -212,7 +226,11 @@ describe('decideStickyBreak', () => {
     const weekly = { remaining: 0, windowMinutes: 10_080, resetsAt: at(0) }
     const short = { remaining: 0, windowMinutes: 300, resetsAt: at(HOUR) }
     expect(
-      decideStickyBreak({ quota: twoWindows(weekly, short), status: 503, now }),
+      decideStickyBreak({
+        quota: confirmed(twoWindows(weekly, short), 'primary', 'secondary'),
+        status: 503,
+        now,
+      }),
     ).toMatchObject({
       action: 'migrate',
       window: { scope: 'all', label: 'secondary' },
@@ -223,8 +241,11 @@ describe('decideStickyBreak', () => {
     const now = Date.parse('2026-11-29T13:00:00Z')
     const reset = '2026-11-29T12:00:00'
     const action = (resetsAt: string) =>
-      decideStickyBreak({ quota: quota(0, now, resetsAt), status: 503, now })
-        .action
+      decideStickyBreak({
+        quota: confirmed(quota(0, now, resetsAt), 'primary'),
+        status: 503,
+        now,
+      }).action
 
     expect(action(`${reset}Z`)).toBe('retain')
     expect(action(reset)).toBe('retain')
@@ -249,7 +270,7 @@ describe('decideStickyBreak', () => {
     {
       name: 'retains an account with a stale snapshot',
       input: {
-        quota: quota(0, now - QUOTA_STALENESS_MS - 1),
+        quota: confirmed(quota(0, now - QUOTA_STALENESS_MS - 1), 'primary'),
         status: 400,
         now,
       },
@@ -267,7 +288,7 @@ describe('decideStickyBreak', () => {
     {
       name: 'migrates an exhausted fresh window with diagnostic reset metadata',
       input: {
-        quota: quota(0, now, '2026-08-10T13:00:00.000Z'),
+        quota: confirmed(quota(0, now, '2026-08-10T13:00:00.000Z'), 'primary'),
         status: 400,
         now,
       },
@@ -332,7 +353,11 @@ describe('decideStickyBreak', () => {
     )
 
     expect(
-      decideStickyBreak({ quota: accountQuota, status: 400, now }),
+      decideStickyBreak({
+        quota: confirmed(accountQuota, 'secondary'),
+        status: 400,
+        now,
+      }),
     ).toEqual({
       action: 'migrate',
       reason: 'exhausted',
@@ -356,7 +381,11 @@ describe('decideStickyBreak', () => {
     )
 
     expect(
-      decideStickyBreak({ quota: accountQuota, status: 400, now }),
+      decideStickyBreak({
+        quota: confirmed(accountQuota, 'primary', 'secondary'),
+        status: 400,
+        now,
+      }),
     ).toEqual({
       action: 'migrate',
       reason: 'exhausted',
@@ -381,7 +410,11 @@ describe('decideStickyBreak', () => {
       'primary',
     ])
     expect(
-      decideStickyBreak({ quota: accountQuota, status: 400, now }),
+      decideStickyBreak({
+        quota: confirmed(accountQuota, 'primary'),
+        status: 400,
+        now,
+      }),
     ).toEqual({
       action: 'migrate',
       reason: 'exhausted',
@@ -409,7 +442,11 @@ describe('decideStickyBreak', () => {
     )
     expect(accountQuota.limits.at(-1)?.label).toBe('five_hour')
     expect(
-      decideStickyBreak({ quota: accountQuota, status: 400, now }),
+      decideStickyBreak({
+        quota: confirmed(accountQuota, 'five_hour'),
+        status: 400,
+        now,
+      }),
     ).toEqual({
       action: 'migrate',
       reason: 'exhausted',
@@ -461,7 +498,7 @@ describe('decideStickyBreak', () => {
   test('a 403 the adapter classifies as not permanent still migrates off a spent window', () => {
     expect(
       decideStickyBreak({
-        quota: quota(0, now, '2026-08-10T13:00:00.000Z'),
+        quota: confirmed(quota(0, now, '2026-08-10T13:00:00.000Z'), 'primary'),
         status: 403,
         now,
         classifyStatus: () => 'healthy',
@@ -487,7 +524,7 @@ describe('decideStickyBreak', () => {
   })
 
   test('omits non-string reset metadata from exhausted decisions', () => {
-    const accountQuota = quota(0)
+    const accountQuota = confirmed(quota(0), 'primary')
     accountQuota.limits = accountQuota.limits.map((limit) => ({
       ...limit,
       resetsAt: 1 as never,
@@ -644,14 +681,14 @@ describe('decideStickyBreak credit budget', () => {
     },
   )
 
-  test('decides a no-spend-control account exactly as today', () => {
+  test('judges a reached window without a credit budget', () => {
     expect(decideStickyBreak({ quota: quota(50), status: 400, now })).toEqual({
       action: 'retain',
       reason: 'healthy',
     })
     expect(
       decideStickyBreak({
-        quota: quota(0, now, creditReset),
+        quota: confirmed(quota(0, now, creditReset), 'primary'),
         status: 400,
         now,
       }),
@@ -1076,10 +1113,15 @@ describe('routeSticky', () => {
   })
 
   test('an exhausted row returned by mode-fallback is refused exhausted', () => {
-    const route = routeSticky({
-      ...base,
-      rows: [oauth('spent', fresh(100)), oauth('b', stale(20))],
-    })
+    const route = withProviderVerdicts(() =>
+      routeSticky({
+        ...base,
+        rows: [
+          oauth('spent', reachedWindows(fresh(100), 'primary')),
+          oauth('b', stale(20)),
+        ],
+      }),
+    )
     expect(route.refusedSelections).toMatchObject([
       { id: 'spent', reason: 'exhausted' },
     ])
@@ -1262,9 +1304,19 @@ describe('routeSticky', () => {
     }
 
     test('the move policy moves a pin whose row is refused as exhausted or budget-spent', () => {
-      const exhausted = [oauth('a', fresh(100)), oauth('b', fresh(20))]
+      const exhausted = [
+        oauth('a', reachedWindows(fresh(100), 'primary')),
+        oauth('b', fresh(20)),
+      ]
       expect(
-        routeSticky({ ...base, rows: exhausted, pin, refusedPinPolicy: move }),
+        withProviderVerdicts(() =>
+          routeSticky({
+            ...base,
+            rows: exhausted,
+            pin,
+            refusedPinPolicy: move,
+          }),
+        ),
       ).toMatchObject(moved)
       const budget = routeSticky({
         ...base,
@@ -1294,26 +1346,29 @@ describe('routeSticky', () => {
       for (const reasonRows of [
         // No reading yet.
         [oauth('a'), oauth('b', fresh(20))],
-        // Exhausted with a reset that has already passed: admission cannot
-        // tell whether the window has refilled, so it refuses as unknown-reset.
         [
           oauth(
             'a',
-            quotaMap([
-              reading('primary', 100, {
-                resetsAt: new Date(now - 1000).toISOString(),
-              }),
-            ]),
+            reachedWindows(
+              quotaMap([
+                reading('primary', 100, {
+                  resetsAt: new Date(now - 1000).toISOString(),
+                }),
+              ]),
+              'primary',
+            ),
           ),
           oauth('b', fresh(20)),
         ],
       ]) {
-        const route = routeSticky({
-          ...base,
-          rows: reasonRows,
-          pin,
-          refusedPinPolicy: move,
-        })
+        const route = withProviderVerdicts(() =>
+          routeSticky({
+            ...base,
+            rows: reasonRows,
+            pin,
+            refusedPinPolicy: move,
+          }),
+        )
         expect(route.admission.refused[0]?.id).toBe('a')
         expect(route).toMatchObject(kept)
       }
@@ -1330,12 +1385,17 @@ describe('routeSticky', () => {
 
     test('the move policy retains the pin when nothing else is admissible', () => {
       expect(
-        routeSticky({
-          ...base,
-          rows: [oauth('a', fresh(100)), oauth('b')],
-          pin,
-          refusedPinPolicy: move,
-        }),
+        withProviderVerdicts(() =>
+          routeSticky({
+            ...base,
+            rows: [
+              oauth('a', reachedWindows(fresh(100), 'primary')),
+              oauth('b'),
+            ],
+            pin,
+            refusedPinPolicy: move,
+          }),
+        ),
       ).toMatchObject({
         outcome: 'no-admissible-account',
         pin: { action: 'retain' },
@@ -1344,16 +1404,25 @@ describe('routeSticky', () => {
 
     test('the default policy keeps a pin whose row is exhausted, budget-spent or killed', () => {
       for (const extra of [
-        { rows: [oauth('a', fresh(100)), oauth('b', fresh(20))] },
+        {
+          rows: [
+            oauth('a', reachedWindows(fresh(100), 'primary')),
+            oauth('b', fresh(20)),
+          ],
+        },
         { rows: [oauth('a', spent), oauth('b', fresh(20))] },
         {
           rows: [oauth('a', fresh(10)), oauth('b', fresh(10))],
           killswitch: new Map([['a', false]]),
         },
       ]) {
-        expect(routeSticky({ ...base, ...extra, pin })).toMatchObject(kept)
         expect(
-          routeSticky({ ...base, ...extra, pin, refusedPinPolicy: 'keep' }),
+          withProviderVerdicts(() => routeSticky({ ...base, ...extra, pin })),
+        ).toMatchObject(kept)
+        expect(
+          withProviderVerdicts(() =>
+            routeSticky({ ...base, ...extra, pin, refusedPinPolicy: 'keep' }),
+          ),
         ).toMatchObject(kept)
       }
     })

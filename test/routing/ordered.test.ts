@@ -118,14 +118,17 @@ describe('routeOrdered', () => {
     expect(order).toEqual(['a', 'b', 'main'])
   })
 
-  test('ordered refuses an exhausted row', () => {
+  test('ordered keeps a 100 percent reading eligible until a mark excludes it', () => {
+    const rows = [oauth('main', primaryAt(100)), oauth('a', healthy())]
+    expect(routeOrdered({ rows, now }).order).toEqual(['main', 'a'])
     const route = routeOrdered({
-      rows: [oauth('main', primaryAt(100)), oauth('a', healthy())],
+      rows,
+      rateLimitMarks: new Map([['main', now + 1000]]),
       now,
     })
     expect(route.order).toEqual(['a'])
-    expect(route.admission.refused).toMatchObject([
-      { id: 'main', reason: 'exhausted' },
+    expect(route.admission.excluded).toMatchObject([
+      { id: 'main', reason: 'rate-limited' },
     ])
   })
 

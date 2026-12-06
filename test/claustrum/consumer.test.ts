@@ -1047,16 +1047,14 @@ test('vault rows route through /routing admission and /quota projection alongsid
     now: Date.now(),
     requestPull: (rowId) => pulls.push(rowId),
   })
-  expect(result.admitted.map((row) => row.id)).toEqual(['local-key'])
+  expect(result.admitted.map((row) => row.id)).toEqual(['local-key', id])
+  expect(result.admitted[1]?.projection?.limits[0]?.usedPercent).toBe(100)
   expect(
     result.refused.map((refusal) => [
       refusal.id,
       'reason' in refusal && refusal.reason,
     ]),
-  ).toEqual([
-    [f.route(roster, 'oauth:test'), 'needs-first-reading'],
-    [id, 'exhausted'],
-  ])
+  ).toEqual([[f.route(roster, 'oauth:test'), 'needs-first-reading']])
   expect(pulls).toEqual([f.route(roster, 'oauth:test')])
 })
 

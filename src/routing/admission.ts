@@ -12,10 +12,9 @@
 //   2. an OAuth row whose projection resolves no entry for the scope needs a
 //      first reading: refused, pull requested;
 //   3. a required label with no entry is unknown: refused, pull requested;
-//   4. a reading at or beyond 100% whose reset is missing, unparsable or not
-//      after `now` cannot confirm the exhaustion, so the window is unknown:
+//   4. a provider verdict without a valid future reset leaves the window unknown:
 //      refused unless lifted for this wake dispatch; either way, pull requested;
-//   5. a reading at or beyond 100% with a future reset is exhausted: refused.
+//   5. a provider verdict with a future reset confirms exhaustion: refused.
 // Gates 4 and 5 look at every projected limit, not only the required labels.
 // Stage 2 judges the credit budget across the stage-1 survivors: a row whose
 // budget is known spent (reached, with a parsable future reset) is refused
@@ -33,7 +32,7 @@ import {
   futureResetAt,
   type ProjectedQuota,
   projectQuota,
-  readsExhausted,
+  providerExhausted,
 } from '../quota/projection.js'
 
 export type RowKind = 'oauth' | 'api-key'
@@ -187,7 +186,7 @@ function judgeStageOne(
       }
     }
   }
-  const exhausted = projection.limits.filter(readsExhausted)
+  const exhausted = projection.limits.filter(providerExhausted)
   for (const limit of exhausted) {
     if (
       futureResetAt(limit, now) === undefined &&
@@ -253,7 +252,7 @@ export function admitForRouting(
     if (
       projection.limits.some(
         (limit) =>
-          readsExhausted(limit) &&
+          providerExhausted(limit) &&
           futureResetAt(limit, input.now) === undefined &&
           lifted.some(
             (window) =>

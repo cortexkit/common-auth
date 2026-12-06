@@ -31,6 +31,8 @@ export interface ProjectedLimit {
   /** Present on readings only: `100 - usedPercent`. */
   remainingPercent?: number
   resetsAt?: string
+  /** Explicit provider verdict. A usage percentage does not set it. */
+  reached?: boolean
 }
 
 export interface ProjectedBudget {
@@ -223,6 +225,10 @@ export function readsExhausted(limit: ProjectedLimit): boolean {
     Number.isFinite(limit.usedPercent) &&
     limit.usedPercent >= 100
   )
+}
+
+export function providerExhausted(limit: ProjectedLimit): boolean {
+  return limit.kind === 'reading' && limit.reached === true
 }
 
 /** The reset time of a limit when it parses and lies after `now`. */

@@ -8,6 +8,7 @@ import {
   type ProjectedQuota,
   parseResetAt,
   projectQuota,
+  providerExhausted,
 } from '../quota/projection.js'
 import {
   type AdmissionInput,
@@ -144,12 +145,7 @@ export function decideStickyBreak(input: {
     ) {
       continue
     }
-    const remaining = limit.remainingPercent
-    if (
-      typeof remaining === 'number' &&
-      Number.isFinite(remaining) &&
-      remaining <= 0
-    ) {
+    if (providerExhausted(limit)) {
       return {
         action: 'migrate',
         reason: 'exhausted',
