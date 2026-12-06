@@ -1,5 +1,5 @@
 import { spyOn } from 'bun:test'
-import type { QuotaMap } from '../../src/quota/index.js'
+import type { QuotaCredits, QuotaMap } from '../../src/quota/index.js'
 import * as projection from '../../src/quota/projection.js'
 import type { RoutingRow } from '../../src/routing/index.js'
 
@@ -12,6 +12,10 @@ export function apiKey(id: string): RoutingRow {
 }
 
 const reachedByMap = new WeakMap<QuotaMap, readonly string[]>()
+
+export function noCredits(checkedAt: number): QuotaCredits {
+  return { hasCredits: false, unlimited: false, checkedAt }
+}
 
 export function reachedWindows(map: QuotaMap, ...labels: string[]): QuotaMap {
   reachedByMap.set(map, labels)
@@ -28,6 +32,7 @@ export function withProviderVerdicts<T>(run: () => T): T {
       if (!reached) return quota
       return {
         ...quota,
+        credits: quota.credits ?? noCredits(quota.checkedAt ?? 0),
         limits: quota.limits.map((limit) =>
           reached.includes(limit.label) ? { ...limit, reached: true } : limit,
         ),

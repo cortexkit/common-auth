@@ -25,6 +25,7 @@ import {
 } from '../quota/helpers.js'
 import {
   apiKey,
+  noCredits,
   oauth,
   reachedWindows,
   withProviderVerdicts,
@@ -171,7 +172,9 @@ describe('admission gates', () => {
   test.each([100, 120])(
     'admits a reading of %i percent with a future reset and no refusal',
     (percent) => {
-      const result = run([oauth('a', primaryAt(percent))])
+      const result = run([
+        oauth('a', { ...primaryAt(percent), credits: noCredits(now) }),
+      ])
       expect(ids(result.admitted)).toEqual(['a'])
       expect(result.refused).toEqual([])
       expect(result.fired).toEqual([])
@@ -213,8 +216,26 @@ describe('admission gates', () => {
     ])
   })
 
+  test('a missing credit record keeps paid window protection', () => {
+    const atLimit = primaryAt(100)
+    const result = run([oauth('unknown-credits', atLimit)])
+    expect(result.admitted).toEqual([])
+    expect(result.refused).toMatchObject([
+      { id: 'unknown-credits', gate: 5, reason: 'exhausted' },
+    ])
+    expect(
+      decideStickyBreak({ quota: projectQuota(atLimit), now }),
+    ).toMatchObject({
+      action: 'migrate',
+      reason: 'exhausted',
+    })
+  })
+
   test('a projected provider verdict, not the percentage, breaks a sticky pin', () => {
-    const displayOnly = projectQuota(primaryAt(100))
+    const displayOnly = projectQuota({
+      ...primaryAt(100),
+      credits: noCredits(now),
+    })
     expect(decideStickyBreak({ quota: displayOnly, now }).action).toBe('retain')
     const reached = projectQuota(primaryAt(80))
     const quota = {
@@ -256,7 +277,10 @@ describe('admission gates', () => {
   })
 
   test('admits every unmarked account at or above 100 percent', () => {
-    const result = run([oauth('a', primaryAt(100)), oauth('b', primaryAt(120))])
+    const result = run([
+      oauth('a', { ...primaryAt(100), credits: noCredits(now) }),
+      oauth('b', { ...primaryAt(120), credits: noCredits(now) }),
+    ])
     expect(ids(result.admitted)).toEqual(['a', 'b'])
     expect(result.refused).toEqual([])
   })
@@ -388,7 +412,7 @@ describe('admission gates', () => {
       const map = quotaMap([
         reading('primary', 100, resetsAt === undefined ? {} : { resetsAt }),
       ])
-      const result = run([oauth('a', map)])
+      const result = run([oauth('a', { ...map, credits: noCredits(now) })])
       expect(ids(result.admitted)).toEqual(['a'])
       expect(result.fired).toEqual([])
     },

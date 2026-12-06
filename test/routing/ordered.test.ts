@@ -6,7 +6,7 @@ import {
   routeOrdered,
 } from '../../src/routing/index.js'
 import { now, primaryAt } from '../quota/helpers.js'
-import { apiKey, oauth } from './helpers.js'
+import { apiKey, noCredits, oauth } from './helpers.js'
 
 const roster = ['main', 'a', 'b']
 
@@ -119,7 +119,10 @@ describe('routeOrdered', () => {
   })
 
   test('ordered keeps a 100 percent reading eligible until a mark excludes it', () => {
-    const rows = [oauth('main', primaryAt(100)), oauth('a', healthy())]
+    const rows = [
+      oauth('main', { ...primaryAt(100), credits: noCredits(now) }),
+      oauth('a', healthy()),
+    ]
     expect(routeOrdered({ rows, now }).order).toEqual(['main', 'a'])
     const route = routeOrdered({
       rows,

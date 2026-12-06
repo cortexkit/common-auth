@@ -1021,11 +1021,13 @@ test('vault rows route through /routing admission and /quota projection alongsid
   const roster = await f.consumer.refresh()
   const id = f.route(roster, 'oauth:test:work')
   const attempt = await f.consumer.authorize(id)
+  const checkedAt = Date.now()
   expect(
     await f.consumer.recordQuota(
       id,
       {
-        checkedAt: Date.now(),
+        checkedAt,
+        credits: { hasCredits: false, unlimited: false, checkedAt },
         readings: [
           {
             label: '5h',

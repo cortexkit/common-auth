@@ -31,6 +31,7 @@ import {
 } from '../quota/helpers.js'
 import {
   apiKey,
+  noCredits,
   oauth,
   reachedWindows,
   withProviderVerdicts,
@@ -84,6 +85,7 @@ function twoWindows(
 function confirmed(quota: ProjectedQuota, ...labels: string[]): ProjectedQuota {
   return {
     ...quota,
+    credits: quota.credits ?? noCredits(quota.checkedAt ?? now),
     limits: quota.limits.map((limit) =>
       labels.includes(limit.label) ? { ...limit, reached: true } : limit,
     ),
