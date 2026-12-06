@@ -12,9 +12,12 @@
 //   2. an OAuth row whose projection resolves no entry for the scope needs a
 //      first reading: refused, pull requested;
 //   3. a required label with no entry is unknown: refused, pull requested;
-//   4. a provider verdict without a valid future reset leaves the window unknown:
-//      refused unless lifted for this wake dispatch; either way, pull requested;
+//   4. a full-window reading or a provider verdict without a valid future
+//      reset leaves the window unknown: refused unless lifted for this wake
+//      dispatch; either way, pull requested;
 //   5. a provider verdict with a future reset confirms exhaustion: refused.
+//      A full-window reading alone is not a verdict, except on a row that can
+//      bill prepaid credits (see `routingExhausted`).
 // Gates 4 and 5 look at every projected limit, not only the required labels.
 // Stage 2 judges the credit budget across the stage-1 survivors: a row whose
 // budget is known spent (reached, with a parsable future reset) is refused
@@ -32,6 +35,7 @@ import {
   futureResetAt,
   type ProjectedQuota,
   projectQuota,
+  readsExhausted,
   routingExhausted,
 } from '../quota/projection.js'
 
@@ -189,7 +193,12 @@ function judgeStageOne(
   const exhausted = projection.limits.filter((limit) =>
     routingExhausted(projection, limit),
   )
-  for (const limit of exhausted) {
+  // Unknown quota still blocks admission, as before: a full-window reading
+  // with no valid future reset cannot show whether the window is spent.
+  const unknown = projection.limits.filter(
+    (limit) => readsExhausted(limit) || routingExhausted(projection, limit),
+  )
+  for (const limit of unknown) {
     if (
       futureResetAt(limit, now) === undefined &&
       !liftedWindows.some(
@@ -254,7 +263,7 @@ export function admitForRouting(
     if (
       projection.limits.some(
         (limit) =>
-          routingExhausted(projection, limit) &&
+          (readsExhausted(limit) || routingExhausted(projection, limit)) &&
           futureResetAt(limit, input.now) === undefined &&
           lifted.some(
             (window) =>
