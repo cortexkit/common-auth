@@ -9,6 +9,7 @@ import {
 import {
   type AdmissionInput,
   admit,
+  decideStickyBreak,
   type RoutingRow,
 } from '../../src/routing/index.js'
 import {
@@ -22,21 +23,28 @@ import {
   retired,
   spentBudget,
 } from '../quota/helpers.js'
-import { apiKey, oauth } from './helpers.js'
+import {
+  apiKey,
+  oauth,
+  reachedWindows,
+  withProviderVerdicts,
+} from './helpers.js'
 
 const weekReset = at(7 * 24 * HOUR)
 const creditReset = at(30 * 24 * HOUR)
 
 function run(rows: RoutingRow[], extra: Partial<AdmissionInput> = {}) {
   const pulls: string[] = []
-  const result = admit({
-    rows,
-    now,
-    requestPull: (id) => {
-      pulls.push(id)
-    },
-    ...extra,
-  })
+  const result = withProviderVerdicts(() =>
+    admit({
+      rows,
+      now,
+      requestPull: (id) => {
+        pulls.push(id)
+      },
+      ...extra,
+    }),
+  )
   return { ...result, fired: pulls }
 }
 
@@ -67,7 +75,7 @@ describe('admission credit budget', () => {
 
   test('admission quota preserves the last fallback when every credit budget is spent', () => {
     const result = run([
-      oauth('main', primaryAt(100)),
+      oauth('main', reachedWindows(primaryAt(100), 'primary')),
       oauth('work-alt', withBudget(primaryAt(20))),
     ])
     expect(result.admitted).toEqual([
@@ -129,7 +137,7 @@ describe('admission credit budget', () => {
   })
 
   test('a spent budget plus a live exhausted limit stays refused as the last one standing', () => {
-    const map = withBudget(primaryAt(100))
+    const map = reachedWindows(withBudget(primaryAt(100)), 'primary')
     const result = run([oauth('only', map)])
     expect(result.admitted).toEqual([])
     expect(result.refused.map((refusal) => refusal.reason)).toEqual([
@@ -160,6 +168,64 @@ describe('admission credit budget', () => {
 })
 
 describe('admission gates', () => {
+  test.each([100, 120])(
+    'admits a reading of %i percent with a future reset and no refusal',
+    (percent) => {
+      const result = run([oauth('a', primaryAt(percent))])
+      expect(ids(result.admitted)).toEqual(['a'])
+      expect(result.refused).toEqual([])
+      expect(result.fired).toEqual([])
+    },
+  )
+
+  test('a projected provider verdict, not the percentage, breaks a sticky pin', () => {
+    const displayOnly = projectQuota(primaryAt(100))
+    expect(decideStickyBreak({ quota: displayOnly, now }).action).toBe('retain')
+    const reached = projectQuota(primaryAt(80))
+    const quota = {
+      ...reached,
+      limits: reached.limits.map((limit) => ({ ...limit, reached: true })),
+    }
+    expect(decideStickyBreak({ quota, now })).toMatchObject({
+      action: 'migrate',
+      reason: 'exhausted',
+    })
+  })
+
+  test('does not admit a marked account with a 100% reading', () => {
+    const result = run(
+      [oauth('a', primaryAt(100)), oauth('b', primaryAt(20))],
+      {
+        rateLimitMarks: new Map([['a', now + HOUR]]),
+      },
+    )
+    expect(ids(result.admitted)).toEqual(['b'])
+    expect(result.excluded).toEqual([
+      { id: 'a', reason: 'rate-limited', until: now + HOUR },
+    ])
+  })
+
+  test('does not admit any account when all accounts are marked', () => {
+    const result = run(
+      [oauth('a', primaryAt(100)), oauth('b', primaryAt(120))],
+      {
+        rateLimitMarks: new Map([
+          ['a', now + HOUR],
+          ['b', now + HOUR],
+        ]),
+      },
+    )
+    expect(result.admitted).toEqual([])
+    expect(result.refused).toEqual([])
+    expect(ids(result.excluded)).toEqual(['a', 'b'])
+  })
+
+  test('admits every unmarked account at or above 100 percent', () => {
+    const result = run([oauth('a', primaryAt(100)), oauth('b', primaryAt(120))])
+    expect(ids(result.admitted)).toEqual(['a', 'b'])
+    expect(result.refused).toEqual([])
+  })
+
   test('gate 1: an api-key row is admitted without quota', () => {
     const result = run([{ id: 'key', kind: 'api-key', quota: primaryAt(100) }])
     expect(result.admitted).toEqual([{ id: 'key', kind: 'api-key' }])
@@ -243,7 +309,7 @@ describe('admission gates', () => {
       const map = quotaMap([
         reading('primary', 100, resetsAt === undefined ? {} : { resetsAt }),
       ])
-      const result = run([oauth('a', map)])
+      const result = run([oauth('a', reachedWindows(map, 'primary'))])
       expect(result.refused).toEqual([
         {
           id: 'a',
@@ -258,13 +324,20 @@ describe('admission gates', () => {
     },
   )
 
-  test('gate 4 leaves a reading below 100% admitted whatever its reset says', () => {
-    const map = quotaMap([reading('primary', 99, { resetsAt: at(-HOUR) })])
-    expect(ids(run([oauth('a', map)]).admitted)).toEqual(['a'])
-  })
+  test.each([at(-HOUR), undefined, 'not-a-date'])(
+    'a percent-only reading stays admitted without a valid future reset (%s)',
+    (resetsAt) => {
+      const map = quotaMap([
+        reading('primary', 100, resetsAt === undefined ? {} : { resetsAt }),
+      ])
+      const result = run([oauth('a', map)])
+      expect(ids(result.admitted)).toEqual(['a'])
+      expect(result.fired).toEqual([])
+    },
+  )
 
   test('gate 5: an exhausted reading with a future reset is refused exhausted without a pull', () => {
-    const result = run([oauth('a', primaryAt(100))])
+    const result = run([oauth('a', reachedWindows(primaryAt(80), 'primary'))])
     expect(result.refused).toEqual([
       {
         id: 'a',
@@ -285,7 +358,7 @@ describe('admission gates', () => {
       reading('secondary', 10, { resetsAt: weekReset, windowMinutes: 10_080 }),
       reading('tertiary', 100, { resetsAt: weekReset, windowMinutes: 60 }),
     ])
-    const result = run([oauth('a', map)])
+    const result = run([oauth('a', reachedWindows(map, 'tertiary'))])
     expect(result.refused).toMatchObject([
       { id: 'a', reason: 'exhausted', window: { label: 'tertiary' } },
     ])
@@ -314,10 +387,14 @@ describe('admission gates', () => {
   })
 
   test('gates apply in precedence order', () => {
-    const map = quotaMap([
-      reading('primary', 100, { resetsAt: weekReset }),
-      reading('secondary', 100),
-    ])
+    const map = reachedWindows(
+      quotaMap([
+        reading('primary', 100, { resetsAt: weekReset }),
+        reading('secondary', 100),
+      ]),
+      'primary',
+      'secondary',
+    )
     expect(run([oauth('a', map)]).refused).toMatchObject([
       { gate: 4, window: { label: 'secondary' } },
     ])
@@ -381,7 +458,7 @@ describe('admission with a family cap under its own label', () => {
   }
 
   test('an exhausted general week refuses a family request whose own week is healthy', () => {
-    const map = additiveWeeks(100, 5)
+    const map = reachedWindows(additiveWeeks(100, 5), 'seven_day')
     for (const scope of ['opus', 'all']) {
       const result = run([oauth('a', map)], { ...required, scope })
       expect(result.admitted).toEqual([])
@@ -397,7 +474,7 @@ describe('admission with a family cap under its own label', () => {
   })
 
   test('an exhausted family week refuses the family request and leaves the general request admitted', () => {
-    const map = additiveWeeks(10, 100)
+    const map = reachedWindows(additiveWeeks(10, 100), 'seven_day_opus')
     const family = run([oauth('a', map)], { ...required, scope: 'opus' })
     expect(family.admitted).toEqual([])
     expect(family.refused).toMatchObject([

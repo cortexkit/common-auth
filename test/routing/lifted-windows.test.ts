@@ -1,23 +1,26 @@
 import { describe, expect, test } from 'bun:test'
 import { type AdmissionInput, admit } from '../../src/routing/index.js'
 import { at, now, quotaMap, reading } from '../quota/helpers.js'
-import { oauth } from './helpers.js'
+import { oauth, reachedWindows, withProviderVerdicts } from './helpers.js'
 
 const lifted = [{ scope: 'all', label: 'primary' }]
-const exhausted = (label = 'primary', scope = 'all', resetsAt = at(-1000)) =>
-  reading(label, 100, { scope, resetsAt })
+const exhausted = (label = 'primary', resetsAt = at(-1000)) =>
+  reading(label, 100, { resetsAt })
+const exhaustedMap = () => reachedWindows(quotaMap([exhausted()]), 'primary')
 
 function run(patch: Partial<AdmissionInput> = {}) {
   const fired: string[] = []
-  const result = admit({
-    rows: [oauth('A', quotaMap([exhausted()]))],
-    now,
-    requestPull: (id) => {
-      fired.push(id)
-    },
-    liftedWindows: new Map([['A', lifted]]),
-    ...patch,
-  })
+  const result = withProviderVerdicts(() =>
+    admit({
+      rows: [oauth('A', exhaustedMap())],
+      now,
+      requestPull: (id) => {
+        fired.push(id)
+      },
+      liftedWindows: new Map([['A', lifted]]),
+      ...patch,
+    }),
+  )
   return { ...result, fired }
 }
 
@@ -42,10 +45,7 @@ describe('one-dispatch lifted admission windows', () => {
     ])
       expect(run({ liftedWindows }).refused).toMatchObject([{ gate: 4 }])
     const result = run({
-      rows: [
-        oauth('A', quotaMap([exhausted()])),
-        oauth('B', quotaMap([exhausted()])),
-      ],
+      rows: [oauth('A', exhaustedMap()), oauth('B', exhaustedMap())],
     })
     expect(result.admitted.map((row) => row.id)).toEqual(['A'])
     expect(result.refused).toMatchObject([{ id: 'B', gate: 4 }])
@@ -53,7 +53,16 @@ describe('one-dispatch lifted admission windows', () => {
 
   test('an unlifted second window still refuses, with a single pull per row', () => {
     const result = run({
-      rows: [oauth('A', quotaMap([exhausted(), exhausted('weekly')]))],
+      rows: [
+        oauth(
+          'A',
+          reachedWindows(
+            quotaMap([exhausted(), exhausted('weekly')]),
+            'primary',
+            'weekly',
+          ),
+        ),
+      ],
     })
     expect(result.refused).toMatchObject([
       { gate: 4, window: { label: 'weekly' } },
@@ -69,7 +78,15 @@ describe('one-dispatch lifted admission windows', () => {
     ).toMatchObject([{ gate: 3 }])
     expect(
       run({
-        rows: [oauth('A', quotaMap([exhausted('primary', 'all', at(1000))]))],
+        rows: [
+          oauth(
+            'A',
+            reachedWindows(
+              quotaMap([exhausted('primary', at(1000))]),
+              'primary',
+            ),
+          ),
+        ],
       }).refused,
     ).toMatchObject([{ gate: 5 }])
   })
@@ -88,7 +105,7 @@ describe('one-dispatch lifted admission windows', () => {
 
   test('pulls from lifted and refused rows retain input order without duplicates', () => {
     const result = run({
-      rows: [oauth('B'), oauth('A', quotaMap([exhausted()]))],
+      rows: [oauth('B'), oauth('A', exhaustedMap())],
     })
     expect(result.pulls).toEqual(['B', 'A'])
     expect(result.fired).toEqual(['B', 'A'])
