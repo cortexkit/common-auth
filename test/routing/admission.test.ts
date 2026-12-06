@@ -407,14 +407,17 @@ describe('admission gates', () => {
   )
 
   test.each([at(-HOUR), undefined, 'not-a-date'])(
-    'a percent-only reading stays admitted without a valid future reset (%s)',
+    'a full-window reading without a valid future reset stays unknown with a pull, even without credits (%s)',
     (resetsAt) => {
       const map = quotaMap([
         reading('primary', 100, resetsAt === undefined ? {} : { resetsAt }),
       ])
       const result = run([oauth('a', { ...map, credits: noCredits(now) })])
-      expect(ids(result.admitted)).toEqual(['a'])
-      expect(result.fired).toEqual([])
+      expect(result.admitted).toEqual([])
+      expect(result.refused).toMatchObject([
+        { id: 'a', gate: 4, reason: 'unknown-reset', pullRequested: true },
+      ])
+      expect(result.fired).toEqual(['a'])
     },
   )
 
