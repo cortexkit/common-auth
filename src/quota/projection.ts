@@ -231,6 +231,18 @@ export function providerExhausted(limit: ProjectedLimit): boolean {
   return limit.kind === 'reading' && limit.reached === true
 }
 
+export function routingExhausted(
+  quota: ProjectedQuota,
+  limit: ProjectedLimit,
+): boolean {
+  // A paid account can use credits after its subscription window reaches 100%.
+  const canChargeCredits =
+    quota.budget !== undefined ||
+    quota.credits?.hasCredits === true ||
+    quota.credits?.unlimited === true
+  return providerExhausted(limit) || (canChargeCredits && readsExhausted(limit))
+}
+
 /** The reset time of a limit when it parses and lies after `now`. */
 export function futureResetAt(
   limit: ProjectedLimit,

@@ -32,7 +32,7 @@ import {
   futureResetAt,
   type ProjectedQuota,
   projectQuota,
-  providerExhausted,
+  routingExhausted,
 } from '../quota/projection.js'
 
 export type RowKind = 'oauth' | 'api-key'
@@ -186,7 +186,9 @@ function judgeStageOne(
       }
     }
   }
-  const exhausted = projection.limits.filter(providerExhausted)
+  const exhausted = projection.limits.filter((limit) =>
+    routingExhausted(projection, limit),
+  )
   for (const limit of exhausted) {
     if (
       futureResetAt(limit, now) === undefined &&
@@ -252,7 +254,7 @@ export function admitForRouting(
     if (
       projection.limits.some(
         (limit) =>
-          providerExhausted(limit) &&
+          routingExhausted(projection, limit) &&
           futureResetAt(limit, input.now) === undefined &&
           lifted.some(
             (window) =>
