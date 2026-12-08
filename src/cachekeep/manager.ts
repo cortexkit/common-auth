@@ -284,7 +284,8 @@ function positive(value: number | undefined, fallback: number): number {
  * explicit backoff policies retain
  * their existing lead-time scheduling, bounded by the cache lifetime.
  * Session plans use the shared decision rule and one-shot due timers instead;
- * only unpriced auto keeps the legacy idle and profile warm bounds. Lifetime,
+ * only unpriced auto and tool_waits keep the legacy idle and profile warm
+ * bounds. Lifetime,
  * target-count, byte and LRU bounds apply to every target.
  */
 export class CacheKeepManager<M = undefined> {
@@ -718,7 +719,13 @@ export class CacheKeepManager<M = undefined> {
   }
 
   private usesLegacyBounds(target: Target<M>): boolean {
-    return !target.plan || (target.plan.mode === 'auto' && !target.plan.costs)
+    const plan = target.plan
+    // tool_waits follows auto: without the plugin's prices its warms need the
+    // same idle and warm-count bounds, or a long tool wait warms without limit.
+    return (
+      !plan ||
+      ((plan.mode === 'auto' || plan.mode === 'tool_waits') && !plan.costs)
+    )
   }
 
   private planDecision(

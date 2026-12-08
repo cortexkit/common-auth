@@ -96,7 +96,7 @@ equivalent units. These are the plugin's own provider prices; common-auth never
 guesses them. Stop with `cost-cap` when
 `warmCostSoFar + nextWarmCost >= rewriteCost`, including equality and before the
 first warm (`warmCostSoFar: 0`). With any price missing, the helper returns the
-timing decision only. For unpriced `auto`, the plugin must apply its own idle
+timing decision only. For unpriced `auto` or `tool_waits`, the plugin must apply its own idle
 bounds.
 
 `off` returns `stop/unsupported` without starting any warming. A non-positive or

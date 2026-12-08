@@ -473,32 +473,39 @@ describe('CacheKeepManager tool_waits', () => {
 })
 
 describe('CacheKeepManager plan bounds and liveness', () => {
-  test.each([
-    {
-      name: 'main',
-      options: { maxIdleWarmMs: 1 },
-      adapter: {},
-      isSubagent: false,
-    },
-    {
-      name: 'subagent',
-      options: { maxSubagentIdleMs: 1 },
-      adapter: {},
-      isSubagent: true,
-    },
-    {
-      name: 'profile',
-      options: {},
-      adapter: { profile: () => ({ maxIdleMs: 1 }) },
-      isSubagent: false,
-    },
-  ])(
-    'unpriced auto retains the $name idle bound',
-    async ({ options, adapter, isSubagent }) => {
-      const { mgr, send, clock, onWarmStopped } = harness(options, {
-        ...adapter,
-        plan: () => ({ mode: 'auto' }),
-      })
+  test.each(
+    [
+      {
+        name: 'main',
+        options: { maxIdleWarmMs: 1 },
+        adapter: {},
+        isSubagent: false,
+      },
+      {
+        name: 'subagent',
+        options: { maxSubagentIdleMs: 1 },
+        adapter: {},
+        isSubagent: true,
+      },
+      {
+        name: 'profile',
+        options: {},
+        adapter: { profile: () => ({ maxIdleMs: 1 }) },
+        isSubagent: false,
+      },
+    ].flatMap((bound) =>
+      (['auto', 'tool_waits'] as const).map((mode) => ({ ...bound, mode })),
+    ),
+  )(
+    'unpriced $mode retains the $name idle bound',
+    async ({ options, adapter, isSubagent, mode }) => {
+      const { mgr, send, clock, onWarmStopped } = harness(
+        { ...options, toolWait: () => ({ since: 1 }) },
+        {
+          ...adapter,
+          plan: () => ({ mode }),
+        },
+      )
       mgr.track({
         sessionKey: 'session',
         bodyText: body('request'),
@@ -512,24 +519,28 @@ describe('CacheKeepManager plan bounds and liveness', () => {
     },
   )
 
-  test('unpriced auto retains the per-target warm cap', async () => {
-    const { mgr, send, track, warm, onWarmStopped, clock } = harness(
-      {},
-      {
-        plan: () => ({ mode: 'auto' }),
-        profile: () => ({ maxWarms: 1 }),
-      },
-    )
-    track()
-    await warm()
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(mgr.status().tracked).toBe(0)
-    expect(onWarmStopped).toHaveBeenCalledTimes(1)
-    expect(onWarmStopped).toHaveBeenCalledWith('session', {
-      at: clock.now(),
-      reason: 'count-cap',
-    })
-  })
+  test.each(['auto', 'tool_waits'] as const)(
+    'unpriced %s retains the per-target warm cap',
+    async (mode) => {
+      // A tool wait that never ends must not warm past the profile's cap.
+      const { mgr, send, track, warm, onWarmStopped, clock } = harness(
+        { toolWait: () => ({ since: 1 }) },
+        {
+          plan: () => ({ mode }),
+          profile: () => ({ maxWarms: 1 }),
+        },
+      )
+      track()
+      await warm()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(mgr.status().tracked).toBe(0)
+      expect(onWarmStopped).toHaveBeenCalledTimes(1)
+      expect(onWarmStopped).toHaveBeenCalledWith('session', {
+        at: clock.now(),
+        reason: 'count-cap',
+      })
+    },
+  )
 
   test('priced auto sums completed warm prices and stops at cost equality, not legacy bounds', async () => {
     let nextWarm = 3
