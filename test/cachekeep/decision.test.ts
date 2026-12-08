@@ -21,7 +21,7 @@ describe('decideCacheKeep', () => {
     )
   })
 
-  test.each(['always', 'auto', 'hours'] as const)(
+  test.each(['always', 'auto', 'hours', 'tool_waits'] as const)(
     '%s follows the five-minute and one-hour cadence',
     (mode) => {
       const policy =
@@ -158,20 +158,22 @@ describe('decideCacheKeep', () => {
     },
   )
 
-  test('only auto applies the one-rewrite cap', () => {
+  test('only auto and tool_waits apply the one-rewrite cap', () => {
     const prices = { warmCostSoFar: 90, nextWarmCost: 10, rewriteCost: 100 }
-    expect(decideCacheKeep({ ...base, mode: 'auto', ...prices })).toEqual(
-      stop('cost-cap'),
-    )
-    expect(
-      decideCacheKeep({ ...base, mode: 'auto', ...prices, warmCostSoFar: 89 }),
-    ).toEqual({
-      action: 'warm',
-      at: 270_000,
-    })
-    expect(
-      decideCacheKeep({ ...base, mode: 'auto', ...prices, warmCostSoFar: 91 }),
-    ).toEqual(stop('cost-cap'))
+    for (const mode of ['auto', 'tool_waits'] as const) {
+      expect(decideCacheKeep({ ...base, mode, ...prices })).toEqual(
+        stop('cost-cap'),
+      )
+      expect(
+        decideCacheKeep({ ...base, mode, ...prices, warmCostSoFar: 89 }),
+      ).toEqual({
+        action: 'warm',
+        at: 270_000,
+      })
+      expect(
+        decideCacheKeep({ ...base, mode, ...prices, warmCostSoFar: 91 }),
+      ).toEqual(stop('cost-cap'))
+    }
     expect(decideCacheKeep({ ...base, ...prices })).toEqual({
       action: 'warm',
       at: 270_000,

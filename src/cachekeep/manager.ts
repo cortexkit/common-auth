@@ -2,6 +2,7 @@ import { resolveRetryAfter } from '../limits/header-classifier.js'
 import type {
   SessionCacheHours,
   SessionKeepWarmMode,
+  SessionToolWait,
 } from '../routing-accessor/cache-policy.js'
 import { combineAbortSignals } from '../util/any-signal.js'
 import { type CacheKeepDecision, decideCacheKeep } from './decision.js'
@@ -117,6 +118,10 @@ export type CacheKeepBackoff =
 export interface CacheKeepManagerOptions<M> {
   adapter: CacheKeepAdapter<M>
   now: () => number
+  /** Read the oldest active tool wait on each due `tool_waits` warm. */
+  toolWait?: (sessionKey: string) => SessionToolWait | null
+  /** Plugins should wire this to their in-flight primary request state. */
+  isTurnActive?: (sessionKey: string) => boolean
   logger?: CacheKeepLogger
   /** Default provider cache lifetime. Default 5 minutes. */
   ttlMs?: number
@@ -214,6 +219,7 @@ interface Target<M> {
   planTimer?: ReturnType<typeof setInterval>
   planDueAt?: number
   warmCostSoFar: number
+  lastWarmWaitSince?: number
   hasWarmed: boolean
   bodyText: string
   bodyBytes: number
@@ -246,6 +252,7 @@ const TRANSIENT_RETRY_STEP_MS = 20_000
 const TRANSIENT_RETRY_MAX_MS = 60_000
 const EXPIRY_SAFETY_MS = 5_000
 const RETRY_TIMER_SLACK_MS = 1_000
+const TURN_RECHECK_MS = 1_000
 // Warms spend user quota, so don't let a fleet of due sessions fire at once.
 const MAX_IN_FLIGHT_WARMS = 4
 
@@ -285,6 +292,8 @@ export class CacheKeepManager<M = undefined> {
   private readonly lastDropReasons = new Map<string, string>()
   private readonly adapter: CacheKeepAdapter<M>
   private readonly now: () => number
+  private readonly toolWait: CacheKeepManagerOptions<M>['toolWait']
+  private readonly isTurnActive: CacheKeepManagerOptions<M>['isTurnActive']
   private readonly log: CacheKeepLogger | undefined
   private readonly ttlMs: number
   private readonly leadMs: number
@@ -321,6 +330,8 @@ export class CacheKeepManager<M = undefined> {
   constructor(options: CacheKeepManagerOptions<M>) {
     this.adapter = options.adapter
     this.now = options.now
+    this.toolWait = options.toolWait
+    this.isTurnActive = options.isTurnActive
     this.log = options.logger
     this.ttlMs = positive(options.ttlMs, DEFAULT_TTL_MS)
     this.tickIntervalMs = positive(
@@ -578,11 +589,8 @@ export class CacheKeepManager<M = undefined> {
     if (!this.refreshPlan(sessionKey, target)) return false
     const now = this.now()
     if (target.plan) {
-      if (this.planDecision(sessionKey, target).action !== 'warm') return false
-      if (target.backoffUntil !== undefined && now < target.backoffUntil) {
-        this.schedulePlan(sessionKey, target, target.backoffUntil)
+      if (this.planDecision(sessionKey, target, true).action !== 'warm')
         return false
-      }
     } else {
       if (
         this.retireIfIdle(sessionKey, target, this.getSustain?.() === true, now)
@@ -592,7 +600,8 @@ export class CacheKeepManager<M = undefined> {
       // Keep a live capture outside the window so it can warm if it reopens.
       if (
         this.outsideWindow(now) ||
-        target.cacheExpiresAt > now + this.leadMs
+        target.cacheExpiresAt > now + this.leadMs ||
+        this.isTurnActive?.(sessionKey)
       ) {
         return false
       }
@@ -715,7 +724,8 @@ export class CacheKeepManager<M = undefined> {
   private planDecision(
     sessionKey: string,
     target: Target<M>,
-  ): CacheKeepDecision {
+    checkDue = false,
+  ): CacheKeepDecision & { toolWaitSince?: number } {
     const plan = target.plan
     if (!plan) return { action: 'stop', reason: 'session-ended' }
     if (this.usesLegacyBounds(target)) {
@@ -730,29 +740,66 @@ export class CacheKeepManager<M = undefined> {
         return { action: 'stop', reason: 'count-cap' }
       }
     }
-    const decision =
+    const now = this.now()
+    const input = {
+      ...(plan.mode === 'hours'
+        ? { mode: plan.mode, hours: plan.hours as SessionCacheHours }
+        : { mode: plan.mode }),
+      now,
+      ttlMs: target.ttlMs,
+      ...(this.planLeadMs !== undefined ? { leadMs: this.planLeadMs } : {}),
+      lastRealRequestAt: target.lastRealRequestAt,
+      lastWarmAt: target.lastWarmedAt,
+      warmsSinceLastRealRequest: target.warmCount,
+    }
+    const costs = plan.costs
+    let decision: CacheKeepDecision & { toolWaitSince?: number } =
       plan.mode === 'hours' && !plan.hours
-        ? ({ action: 'stop', reason: 'unsupported' } as const)
+        ? { action: 'stop', reason: 'unsupported' }
         : decideCacheKeep({
-            ...(plan.mode === 'hours'
-              ? { mode: plan.mode, hours: plan.hours as SessionCacheHours }
-              : { mode: plan.mode }),
-            now: this.now(),
-            ttlMs: target.ttlMs,
-            ...(this.planLeadMs !== undefined
-              ? { leadMs: this.planLeadMs }
-              : {}),
-            lastRealRequestAt: target.lastRealRequestAt,
-            lastWarmAt: target.lastWarmedAt,
-            warmsSinceLastRealRequest: target.warmCount,
-            ...(plan.costs
+            ...input,
+            ...(costs && plan.mode !== 'tool_waits'
               ? {
                   warmCostSoFar: target.warmCostSoFar,
-                  nextWarmCost: plan.costs.nextWarm,
-                  rewriteCost: plan.costs.rewrite,
+                  nextWarmCost: costs.nextWarm,
+                  rewriteCost: costs.rewrite,
                 }
               : {}),
           })
+    if (checkDue && decision.action === 'warm') {
+      if (this.isTurnActive?.(sessionKey)) {
+        // A primary request may replace this capture. Recheck without reading
+        // tool state while the request still holds the session.
+        decision = {
+          action: 'wait',
+          until: now + Math.min(TURN_RECHECK_MS, this.tickIntervalMs),
+        }
+      } else if (
+        target.backoffUntil !== undefined &&
+        now < target.backoffUntil
+      ) {
+        decision = { action: 'wait', until: target.backoffUntil }
+      } else if (plan.mode === 'tool_waits') {
+        const wait = this.toolWait?.(sessionKey)
+        if (!wait) decision = { action: 'stop', reason: 'run-ended' }
+        else {
+          // A different wait may be running by the next due time. Only apply
+          // the cost cap after reading which wait would receive this warm.
+          if (costs) {
+            decision = decideCacheKeep({
+              ...input,
+              warmCostSoFar:
+                target.lastWarmWaitSince === wait.since
+                  ? target.warmCostSoFar
+                  : 0,
+              nextWarmCost: costs.nextWarm,
+              rewriteCost: costs.rewrite,
+            })
+          }
+          if (decision.action === 'warm') decision.toolWaitSince = wait.since
+        }
+      }
+    }
     if (decision.action === 'stop') this.drop(sessionKey, decision.reason)
     else if (decision.action === 'wait') {
       this.schedulePlan(
@@ -961,8 +1008,11 @@ export class CacheKeepManager<M = undefined> {
     if (!this.canRetry(target)) return
 
     if (!this.refreshPlan(sessionKey, target)) return
+    let toolWaitSince: number | undefined
     if (target.plan) {
-      if (this.planDecision(sessionKey, target).action !== 'warm') return
+      const decision = this.planDecision(sessionKey, target, true)
+      if (decision.action !== 'warm') return
+      toolWaitSince = decision.toolWaitSince
     } else {
       // Preparation can cross the legacy hours window or idle bound. Check
       // again here, before handing the replay to the adapter.
@@ -971,7 +1021,7 @@ export class CacheKeepManager<M = undefined> {
         this.retireIfIdle(sessionKey, target, this.getSustain?.() === true, now)
       )
         return
-      if (this.outsideWindow(now)) return
+      if (this.outsideWindow(now) || this.isTurnActive?.(sessionKey)) return
     }
     if (!this.isCurrent(sessionKey, target)) return
     const nextWarmCost = target.plan?.costs?.nextWarm ?? 0
@@ -1054,6 +1104,12 @@ export class CacheKeepManager<M = undefined> {
       target.failures = 0
       target.warmCount += 1
       target.hasWarmed = true
+      if (
+        toolWaitSince !== undefined &&
+        target.lastWarmWaitSince !== toolWaitSince
+      )
+        target.warmCostSoFar = 0
+      target.lastWarmWaitSince = toolWaitSince
       target.warmCostSoFar += nextWarmCost
       if (this.adapter.onWarmed) {
         this.report(() => this.adapter.onWarmed?.(sessionKey, { at: now }))

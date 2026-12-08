@@ -405,6 +405,7 @@ describe('billing reports', () => {
     'count-cap',
     'deadline-missed',
     'outside-hours',
+    'run-ended',
     'session-ended',
     'unsupported',
   ])('sends a contract cache stop reason: %s', (stopReason) => {

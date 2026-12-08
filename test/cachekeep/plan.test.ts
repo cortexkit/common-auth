@@ -313,6 +313,165 @@ describe('CacheKeepManager session plans', () => {
   })
 })
 
+describe('CacheKeepManager tool_waits', () => {
+  const plan = (): CacheKeepPlan => ({
+    mode: 'tool_waits',
+    costs: { nextWarm: 4, rewrite: 8 },
+  })
+
+  test('warms a waiting tool and reports run-ended at the next due warm', async () => {
+    let wait: { since: number } | null = { since: 1_700_000_000_001 }
+    const toolWait = mock((_sessionKey: string) => wait)
+    const { mgr, send, track, advance, clock, onWarmStopped } = harness(
+      { toolWait },
+      { plan },
+    )
+    expect(track()).toEqual({ tracked: true })
+    await advance(DUE - 1)
+    expect(toolWait).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    await advance(1)
+    expect(toolWait).toHaveBeenCalledWith('session')
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(mgr.warming('session')).toEqual({ on: true })
+
+    wait = null
+    await advance(DUE - 1)
+    expect(onWarmStopped).not.toHaveBeenCalled()
+    await advance(1)
+    expect(mgr.warming('session')).toEqual({
+      on: false,
+      stopReason: 'run-ended',
+    })
+    expect(onWarmStopped.mock.calls).toEqual([
+      ['session', { at: clock.now(), reason: 'run-ended' }],
+    ])
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([undefined, () => null])(
+    'silently drops a never-warmed target with no wait at its due time (%p)',
+    async (toolWait) => {
+      const { mgr, send, track, warm, onWarmStopped } = harness(
+        { toolWait },
+        { plan },
+      )
+      expect(track()).toEqual({ tracked: true })
+      expect(mgr.warming('session')).toEqual({ on: true })
+      await warm()
+      expect(mgr.status().tracked).toBe(0)
+      expect(send).not.toHaveBeenCalled()
+      expect(onWarmStopped).not.toHaveBeenCalled()
+    },
+  )
+
+  test('a different since or a new real request gives the next warm a fresh budget', async () => {
+    let since = 1_700_000_000_001
+    const { send, track, warm, clock, onWarmStopped } = harness(
+      { toolWait: () => ({ since }) },
+      { plan },
+    )
+    track()
+    await warm()
+    since = clock.now()
+    await warm()
+    expect(send).toHaveBeenCalledTimes(2)
+
+    track()
+    await warm()
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(onWarmStopped).not.toHaveBeenCalled()
+  })
+
+  test('the cost cap stops a second warm within the same wait', async () => {
+    const { send, track, warm, clock, onWarmStopped } = harness(
+      { toolWait: () => ({ since: 1_700_000_000_001 }) },
+      { plan },
+    )
+    track()
+    await warm()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(onWarmStopped).not.toHaveBeenCalled()
+    await warm()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(onWarmStopped.mock.calls).toEqual([
+      ['session', { at: clock.now(), reason: 'cost-cap' }],
+    ])
+  })
+
+  test('a turn holding the session defers a due warm and rechecks after release', async () => {
+    let turnActive = false
+    const toolWait = mock((): { since: number } | null => ({ since: 1 }))
+    const isTurnActive = mock((_sessionKey: string) => turnActive)
+    const { mgr, send, track, advance, clock, onWarmStopped } = harness(
+      { toolWait, isTurnActive },
+      { plan },
+    )
+    track()
+    await advance(DUE)
+    expect(send).toHaveBeenCalledTimes(1)
+
+    toolWait.mockClear()
+    toolWait.mockReturnValue(null)
+    turnActive = true
+    await advance(DUE)
+    expect(isTurnActive).toHaveBeenCalledWith('session')
+    expect(toolWait).not.toHaveBeenCalled()
+    expect(onWarmStopped).not.toHaveBeenCalled()
+    expect(mgr.warming('session')).toEqual({ on: true })
+
+    toolWait.mockReturnValue({ since: clock.now() })
+    turnActive = false
+    await advance(999)
+    expect(send).toHaveBeenCalledTimes(1)
+    await advance(1)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(mgr.status().targets[0]?.lastWarmedAt).toBe(clock.now())
+  })
+
+  test('a turn that starts during replay preparation prevents the send and a second tool read', async () => {
+    let turnActive = false
+    const toolWait = mock(() => ({ since: 1 }))
+    const { mgr, send, track, warm, onWarmStopped } = harness(
+      { toolWait, isTurnActive: () => turnActive },
+      {
+        plan,
+        buildBody: (target) => {
+          turnActive = true
+          return target.bodyText
+        },
+      },
+    )
+    track()
+    await warm()
+    expect(toolWait).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(onWarmStopped).not.toHaveBeenCalled()
+    expect(mgr.warming('session')).toEqual({ on: true })
+  })
+
+  test('a wait that ends during replay preparation prevents the send', async () => {
+    let wait: { since: number } | null = { since: 1 }
+    const { mgr, send, track, warm } = harness(
+      { toolWait: () => wait },
+      {
+        plan: () => ({ mode: 'tool_waits' }),
+        buildBody: (target) => {
+          wait = null
+          return target.bodyText
+        },
+      },
+    )
+    track()
+    await warm()
+    expect(send).not.toHaveBeenCalled()
+    expect(mgr.warming('session')).toEqual({
+      on: false,
+      stopReason: 'run-ended',
+    })
+  })
+})
+
 describe('CacheKeepManager plan bounds and liveness', () => {
   test.each([
     {

@@ -17,7 +17,7 @@ has this shape:
 ```ts
 interface SessionCachePolicy {
   ttl?: 'none' | 'short' | 'long'
-  keep_warm?: 'off' | 'hours' | 'always' | 'auto'
+  keep_warm?: 'off' | 'hours' | 'always' | 'auto' | 'tool_waits'
   hours?: { from: string; to: string; tz: string }
 }
 ```
@@ -40,11 +40,8 @@ requests: apply the lifetime supported by the selected provider route, not a
 promise that every route can provide short or long caches. Report the lifetime
 actually used.
 
-`sessionToolWait(sessionId)` similarly returns a fresh `{ since }` for the oldest
-tool call the bridge has handed to Thalamus but has not yet received an answer
-for, or `null`. The timestamp is integer epoch milliseconds. A tool wait is not
-required to warm: the modes permit idle warming too. A provider may support only
-a subset (or no warming), and keeps that capability gate itself.
+A provider may support only a subset of modes (or no warming), and keeps that
+capability gate itself.
 
 ## Map standalone settings without changing defaults
 
@@ -93,13 +90,14 @@ then stop with `count-cap`. The count is the number already completed: 23 allows
 the 24th, 24 refuses the 25th. Real requests reset the count, costs and timestamps
 in the caller; warms update only the last-warm time and warm count/cost.
 
-`auto` has no shared count cap. Optionally supply **all three** of
+`auto` and `tool_waits` have no shared count cap. Optionally supply **all three** of
 `warmCostSoFar`, `nextWarmCost`, and `rewriteCost`, in the same input-token-
 equivalent units. These are the plugin's own provider prices; common-auth never
 guesses them. Stop with `cost-cap` when
 `warmCostSoFar + nextWarmCost >= rewriteCost`, including equality and before the
 first warm (`warmCostSoFar: 0`). With any price missing, the helper returns the
-timing decision only and the plugin must apply its own idle bounds.
+timing decision only. For unpriced `auto`, the plugin must apply its own idle
+bounds.
 
 `off` returns `stop/unsupported` without starting any warming. A non-positive or
 non-finite lifetime also returns `unsupported`. A stop decision is not by itself
@@ -154,6 +152,31 @@ can retire with `deadline-missed` without sending that warm. Real requests reset
 count, costs and warm timestamps, but do not erase the fact that a target warmed
 earlier in its life.
 
+## Warm only during tool waits
+
+`tool_waits` uses `auto`'s timing and cost cap, but only warms while the session's
+run waits on a plan tool call, including one waiting for the person's answer.
+Unlike `auto`, it does not warm ordinary idle time. It takes no `hours`.
+
+Read `sessionToolWait(sessionId)` from `@cortexkit/common-auth/routing-accessor`
+when a warm is due. It calls the routing handle's synchronous `tool_wait()`
+method fresh and returns `{ since }` for the oldest running plan tool call. The
+timestamp is a finite positive number in epoch milliseconds. A missing handle or
+method, a throw, or an invalid answer returns `null`, just like an explicit
+`null` from the bridge. A due warm with no active wait retires with **`run-ended`**;
+report the stop only if the session has already warmed. A missing cache plan
+still retires with `session-ended`.
+
+For `CacheKeepManager`, pass `toolWait: sessionToolWait` and wire `isTurnActive`
+to the plugin's in-flight primary request state. A due warm defers while the
+session is held by a primary request, including while that request is waiting
+for routing selection. The manager rechecks before sending and does not read
+tool state while the turn holds the session. Without `toolWait`, the mode
+retires with `run-ended` when due. With prices, compare the cost of the next
+warm plus the cost of previous warms for the same `since` against one rewrite.
+A new `since` or a real request resets the budget. A scheduler calling
+`decideCacheKeep` directly must check the wait and pass in that wait's costs.
+
 ## Report after handing the reply to the host
 
 Do not await reports on the request path. For a real response, report its touch
@@ -183,7 +206,8 @@ safe integer in epoch milliseconds. A touch needs a finite non-negative `ttlMs`
 or `'implicit'`, and `source` must be `'response'` or `'warm'`. The helpers
 silently drop reports with invalid fields. `reportCacheWarmStopped` accepts any
 string reason. In billing reports, a reason is forwarded only when warming is
-off and `isCacheWarmStopReason` recognizes it: `cost-cap`, `count-cap`, `deadline-missed`,
-`outside-hours`, `session-ended`, and `unsupported`. Both helpers are synchronous
+off and `isCacheWarmStopReason` recognizes it: `cost-cap`, `count-cap`,
+`deadline-missed`, `outside-hours`, `run-ended`, `session-ended`, and
+`unsupported`. Both helpers are synchronous
 fire-and-forget, absorb bridge failures, and never retry. The bridge itself
 retains and resends the newest undelivered touch.

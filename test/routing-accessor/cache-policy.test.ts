@@ -44,7 +44,7 @@ const validPolicies = [
   { ttl: 'none' as const },
   { ttl: 'none' as const, keep_warm: 'off' as const },
   ...([undefined, 'short', 'long'] as const).flatMap((ttl) =>
-    ([undefined, 'off', 'auto', 'always', 'hours'] as const).map(
+    ([undefined, 'off', 'auto', 'always', 'hours', 'tool_waits'] as const).map(
       (keep_warm) => ({
         ...(ttl ? { ttl } : {}),
         ...(keep_warm ? { keep_warm } : {}),
@@ -80,6 +80,7 @@ describe('sessionCachePolicy', () => {
       { keep_warm: 1 },
       { ttl: 'none', keep_warm: 'auto' },
       { ttl: 'none', keep_warm: 'always' },
+      { ttl: 'none', keep_warm: 'tool_waits' },
       { ttl: 'none', keep_warm: 'hours', hours },
       { keep_warm: 'hours' },
       { keep_warm: 'hours', hours: null },
@@ -88,6 +89,7 @@ describe('sessionCachePolicy', () => {
       { keep_warm: 'auto', hours },
       { keep_warm: 'off', hours },
       { keep_warm: 'always', hours },
+      { keep_warm: 'tool_waits', hours },
       { keep_warm: 'off', hours: undefined },
       { unknown: 'field' },
       ...['from', 'to', 'tz'].map((field) => ({
@@ -283,8 +285,8 @@ describe('sessionToolWait', () => {
     install(routing)
     expect(sessionToolWait('a')).toEqual({ since: 1_800_000_000_000 })
     expect(sessionToolWait('a')).not.toBe(answer)
-    answer = { since: 0 }
-    expect(sessionToolWait('b')).toEqual({ since: 0 })
+    answer = { since: 1_800_000_000_000.5 }
+    expect(sessionToolWait('b')).toEqual({ since: 1_800_000_000_000.5 })
     answer = null
     expect(sessionToolWait('a')).toBeNull()
     expect(routing.mock.calls).toEqual([['a'], ['a'], ['b'], ['a']])
@@ -302,11 +304,10 @@ describe('sessionToolWait', () => {
       {},
       { since: '123' },
       { since: -1 },
-      { since: 1.5 },
+      { since: 0 },
       { since: NaN },
       { since: Infinity },
-      { since: Number.MAX_SAFE_INTEGER + 1 },
-      { since: 0, extra: true },
+      { since: 123, extra: true },
     ].map((value) => [value]),
   )('rejects invalid wait %j', (answer) => {
     install(() => ({ tool_wait: () => answer }))
@@ -321,6 +322,7 @@ describe('cache reports', () => {
       'count-cap',
       'deadline-missed',
       'outside-hours',
+      'run-ended',
       'session-ended',
       'unsupported',
     ])

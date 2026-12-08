@@ -52,10 +52,11 @@ function withinHours(hours: SessionCacheHours, at: number): boolean {
  * caller owns timers, session liveness and resetting counts/costs on real
  * requests. A warm is due before expiry, never in its final safety margin.
  *
- * Auto applies a cost cap only when all three plugin-priced costs are supplied;
- * without them this is timing only, and the plugin must apply its idle bounds.
- * No provider prices are inferred. Off returns unsupported; callers must not
- * report a stop for a session that never warmed.
+ * Auto and tool_waits apply a cost cap only when all three plugin-priced costs
+ * are supplied; without them this is timing only. For tool_waits the caller
+ * checks for a live tool wait and passes costs for that wait only. No provider
+ * prices are inferred. Off returns unsupported; callers must not report a stop
+ * for a session that never warmed.
  */
 export function decideCacheKeep(
   input: CacheKeepDecisionInput,
@@ -82,7 +83,7 @@ export function decideCacheKeep(
   )
     return { action: 'stop', reason: 'count-cap' }
   if (
-    mode === 'auto' &&
+    (mode === 'auto' || mode === 'tool_waits') &&
     warmCostSoFar !== undefined &&
     nextWarmCost !== undefined &&
     rewriteCost !== undefined &&

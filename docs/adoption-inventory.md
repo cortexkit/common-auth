@@ -1885,9 +1885,10 @@ state is kept. Missing facts mean unknown, never a default.
 
 `warming` is sent only when `on` is a boolean. `stopReason` becomes `stop_reason`
 only when `on` is false and the reason is `cost-cap`, `count-cap`,
-`deadline-missed` (since 0.51.0), `outside-hours`, `session-ended` or
+`deadline-missed` (since 0.51.0), `outside-hours`, `run-ended`, `session-ended` or
 `unsupported`; an unknown reason or a reason with `on: true` is omitted without
-dropping `on`. `CACHE_WARM_STOP_REASONS` lists those six reasons, and `isCacheWarmStopReason(value)` guards them. `CacheWarmStopReason`
+dropping `on`. `CACHE_WARM_STOP_REASONS` lists those reasons, and
+`isCacheWarmStopReason(value)` guards them. `CacheWarmStopReason`
 still accepts future strings, and `reportCacheWarmStopped` still forwards any
 string unchanged; only billing has the closed reason set. No other cache or
 warming members are copied. An empty sanitized cache object is omitted, and
