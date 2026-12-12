@@ -235,6 +235,7 @@ describe('askRouting', () => {
     install(() => ({ accountFor }))
     await askRouting({
       ...continueAsk,
+      step: 'main',
       exhausted: {
         ...continueAsk.exhausted,
         pool: 'model-pool.1',
@@ -258,6 +259,7 @@ describe('askRouting', () => {
             resets_at_ms: 1_750_000_060_000,
             retry_after_s: 59,
           },
+          step: 'main',
           candidates: candidateView,
         },
         { deadlineMs: 1500 },
@@ -317,12 +319,29 @@ describe('askRouting', () => {
     const accountFor = mock((_request: unknown) => Promise.resolve(null))
     install(() => ({ accountFor }))
     await askRouting({ ...input, requestId })
-    expect(accountFor.mock.calls[0]?.[0]).toStrictEqual({
+    const request = accountFor.mock.calls[0]?.[0]
+    const expected = {
       provider: 'anthropic',
       modelId: 'claude-sonnet',
       request_id: requestId,
       candidates: candidateView,
-    })
+    }
+    expect(request).toStrictEqual(expected)
+    expect(JSON.stringify(request)).toBe(JSON.stringify(expected))
+  })
+
+  test('sends step main on a plain ask', async () => {
+    const accountFor = mock((_request: unknown) => Promise.resolve(null))
+    install(() => ({ accountFor }))
+    await askRouting({ ...input, step: 'main' })
+    expect(accountFor.mock.calls[0]?.[0]).toHaveProperty('step', 'main')
+  })
+
+  test('omits an invalid step', async () => {
+    const accountFor = mock((_request: unknown) => Promise.resolve(null))
+    install(() => ({ accountFor }))
+    await askRouting({ ...input, step: 'side' } as unknown as AskRoutingInput)
+    expect(accountFor.mock.calls[0]?.[0]).not.toHaveProperty('step')
   })
 
   test.each(['', 'a'.repeat(129), 'bad\nrequest', 'bad\u0080request'])(
@@ -512,6 +531,23 @@ describe('askRouting', () => {
       },
     })
     expect(await askRouting(input)).toBeUndefined()
+  })
+
+  test('preserves the spending-limit routing code in a final refusal', async () => {
+    answerWith({
+      refused: {
+        code: 'account_selection_final',
+        routing_code: 'spend_limit',
+      },
+    })
+    expect(
+      await askRouting({ ...input, step: 'main', refusals: true }),
+    ).toStrictEqual({
+      refused: {
+        code: 'account_selection_final',
+        routingCode: 'spend_limit',
+      },
+    })
   })
 
   test.each([
@@ -1106,7 +1142,7 @@ describe('askRoutingUntilCapacity', () => {
 
     expect(
       await askRoutingUntilCapacity(
-        { ...input, requestId },
+        { ...input, requestId, step: 'main' },
         { now: () => now, signal, sleep },
       ),
     ).toEqual({ candidate })
@@ -1117,6 +1153,9 @@ describe('askRoutingUntilCapacity', () => {
     expect(
       accountFor.mock.calls.map(([request]) => request.request_id),
     ).toEqual([requestId, requestId, requestId])
+    for (const [request] of accountFor.mock.calls) {
+      expect(request).toHaveProperty('step', 'main')
+    }
   })
 
   test('throws the abort reason while waiting after a missing capacity answer', async () => {
@@ -1356,11 +1395,14 @@ describe('askRoutingUntilCapacity selection waits', () => {
       const sleep = mock<CapacitySleep>(async () => {})
 
       expect(
-        await askRoutingUntilCapacity(waiting, {
-          now: () => reset,
-          signal,
-          sleep,
-        }),
+        await askRoutingUntilCapacity(
+          { ...waiting, step: 'main' },
+          {
+            now: () => reset,
+            signal,
+            sleep,
+          },
+        ),
       ).toEqual({ candidate })
       expect(sleep.mock.calls).toEqual([
         [waitMs, signal, { reason: 'selection' }],
@@ -1371,6 +1413,7 @@ describe('askRoutingUntilCapacity selection waits', () => {
       expect(ids[1]).toBe(ids[0])
       for (const [request] of accountFor.mock.calls) {
         expect(request).toHaveProperty('waits_for_selection', true)
+        expect(request).toHaveProperty('step', 'main')
       }
     },
   )

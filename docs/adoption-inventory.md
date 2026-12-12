@@ -1790,7 +1790,7 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
-| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId? }`; deadline defaults to 1500 ms, above routing's normal tail so ordinary latency does not bypass routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection's `candidate` is the original eligible input object with its inferred type | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
+| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection's `candidate` is the original eligible input object with its inferred type | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, exhausted }` to the base input | Sends `mode`, `request_id` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid continue fields return `undefined` without calling routing |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
 | `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
@@ -1806,6 +1806,13 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 reads the answer. Routing uses it only while it holds no account for the
 conversation and only if that account passes its normal checks. Thalamus's relay
 forwards the hint only while routing advertises the capability.
+
+**Spending checks (since 0.68.0).** Set `step: 'main'` on asks for the run's own
+model step so Thalamus can check the spending limit. Leave it out for titles,
+summaries, compaction, warms, and forks. The accessor sends the marker on plain
+and continue asks and on every capacity or selection re-ask. An unset or invalid
+value leaves the wire body unchanged. With refusals enabled, a blocked step
+returns `{ refused: { code: 'account_selection_final', routingCode: 'spend_limit' } }`.
 
 **Plugin wait reports.** `sessionId` must be a non-empty string, `phase` must be
 `start` or `end`, and `waitId` must match `^[A-Za-z0-9._:-]{1,64}$`.
@@ -1960,7 +1967,8 @@ it must match the same candidate's `credentialId`.
 
 The account question includes the provider and model id, with the deadline in
 the call options. The optional fields are `hold_wait_max_s`, `refusals` (only
-when exactly `true`), `warm_credential`, `request_id`, `mode`, and `candidates`.
+when exactly `true`), `warm_credential`, `request_id`, `mode`, `step` (only when
+exactly `'main'`), and `candidates`.
 Use a unique `requestId` per question (for example a fresh UUID), reused only
 to retry that same question. The accessor sends it as `request_id` only if it
 is non-empty, control-free and at most 128 characters. The wire
