@@ -504,6 +504,20 @@ test.skipIf(process.platform !== 'win32')(
         new Response(child.stderr).text(),
         child.exited,
       ])
+      // Start the stall window only once the probe waits on the lease. A slow
+      // runner can spend over a second starting Bun, and killing the probe
+      // before it writes its trace says nothing about the renewal timer.
+      let exited = false
+      const ready = (async () => {
+        while (!exited) {
+          const text = await readFile(trace, 'utf8').catch(() => '')
+          if (text.includes('"awaiting-loss"')) return
+          await Bun.sleep(25)
+        }
+      })()
+      await Promise.race([ready, output.then(() => {})])
+      exited = true
+      await ready
       let timer: ReturnType<typeof setTimeout> | undefined
       const result = await Promise.race([
         output,
