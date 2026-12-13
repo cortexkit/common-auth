@@ -498,13 +498,17 @@ test('hub-backed consumer reports a provider suspension only for 403 and clears 
   const f = await fixture()
   const reason = 'provider_suspended'
   const category = 'antigravity-native'
-  const row = inventoryRow({
-    id: 'oauth:antigravity',
-    authMethod: 'antigravity',
-    refreshAdapter: 'antigravity',
-    categories: [category],
-    condition: { reason, sinceMs: 1 },
-  })
+  // Spread the condition in, as the fixture above does: the claustrum-client
+  // floor (0.6.2) has no `condition` on its inventory row type.
+  const row: ScopedInventoryRow = {
+    ...inventoryRow({
+      id: 'oauth:antigravity',
+      authMethod: 'antigravity',
+      refreshAdapter: 'antigravity',
+      categories: [category],
+    }),
+    ...{ condition: { reason, sinceMs: 1 } },
+  }
   f.rows.splice(0, f.rows.length, row)
   const hub = hooks.lifetime.manage(
     new ClaustrumDiscoveryHub({
