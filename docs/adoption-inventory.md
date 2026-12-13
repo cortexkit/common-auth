@@ -683,6 +683,14 @@ still serve its token.
 The vault initially supports these operations for Antigravity logins only.
 Older clients, vaults, or host relays may return `unsupported`.
 
+**Provider suspension reason (next minor).** `VaultConditionReason` also
+accepts `provider_suspended` for an account suspension, such as Google's
+`TOS_VIOLATION`. The `antigravity-auth` plugin can report it with
+`providerStatus: 403`; other statuses are skipped. Common-auth drops any
+`actionUrl` on this reason. Google's suspensions can only be appealed with
+Google. A suspended condition from a compatible vault listing can be cleared
+after a successful provider reply, like other login conditions.
+
 **Reply quota reporting.** `consumer.reportUsage({ routeId, credentialId,
 reading })` and `custody.reportUsage({ credentialId, reading })` return `void`
 synchronously, never a promise. Use the credential id from the actual served

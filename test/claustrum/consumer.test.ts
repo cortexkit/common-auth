@@ -494,6 +494,68 @@ test('consumer reports a login condition with the enrollment token and version o
   ])
 })
 
+test('hub-backed consumer reports a provider suspension only for 403 and clears the listed mark', async () => {
+  const f = await fixture()
+  const reason = 'provider_suspended'
+  const category = 'antigravity-native'
+  const row = inventoryRow({
+    id: 'oauth:antigravity',
+    authMethod: 'antigravity',
+    refreshAdapter: 'antigravity',
+    categories: [category],
+    condition: { reason, sinceMs: 1 },
+  })
+  f.rows.splice(0, f.rows.length, row)
+  const hub = hooks.lifetime.manage(
+    new ClaustrumDiscoveryHub({
+      stateDir: f.dir,
+      hostGeneration: 'test',
+      classifierInput: { version: 1 },
+      members: ['test'],
+      tokenPath: f.options.tokenPath,
+      connect: f.options.connect,
+      pollIntervalMs: 0,
+      family: {
+        category,
+        refusalCodes: [],
+        classify: () => ({ kind: 'mine', member: 'test' }),
+      },
+    }),
+  )
+  const consumer = hub.member('test', {})
+  consumers.push(consumer)
+  const attempt = await consumer.authorize(
+    f.route(await consumer.refresh(), row.id),
+  )
+  const actionUrl = 'https://accounts.google.com/check'
+  const receipt = {
+    credentialId: row.id,
+    recordVersion: 3,
+    enrollmentToken: '01'.repeat(32),
+  }
+
+  expect(
+    await consumer.reportCondition(attempt, {
+      reason,
+      providerStatus: 429,
+      actionUrl,
+    }),
+  ).toBe('skipped')
+  expect(f.conditionReports).toHaveLength(0)
+  expect(
+    await consumer.reportCondition(attempt, {
+      reason,
+      providerStatus: 403,
+      actionUrl,
+    }),
+  ).toBe('reported')
+  expect(f.conditionReports).toStrictEqual([
+    { ...receipt, reason, providerStatus: 403 },
+  ])
+  expect(await consumer.clearCondition(attempt)).toBe('reported')
+  expect(f.conditionClears).toStrictEqual([receipt])
+})
+
 test('consumer clears a listed login condition once and skips an unmarked login', async () => {
   const f = await fixture({ marked: true })
   const roster = await f.consumer.refresh()

@@ -303,6 +303,7 @@ test.each([
   ['provider_verification_required', 'http://accounts.google.com/check'],
   ['provider_verification_required', '/check'],
   ['provider_ineligible', actionUrl],
+  ['provider_suspended', actionUrl],
 ] as const)(
   'report drops a link for %s with input %s',
   async (reason, link) => {

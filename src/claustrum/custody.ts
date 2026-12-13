@@ -81,6 +81,11 @@ export type VaultCredentialType = 'oauth' | 'api_key'
 export type VaultConditionReason =
   | 'provider_verification_required'
   | 'provider_ineligible'
+  /**
+   * The provider suspended the account (for example, Google's `TOS_VIOLATION`).
+   * Requires status 403; `actionUrl` is never sent.
+   */
+  | 'provider_suspended'
 
 export type VaultConditionOutcome =
   | 'reported'
@@ -594,7 +599,8 @@ function isVaultConditionReason(
 ): reason is VaultConditionReason {
   return (
     reason === 'provider_verification_required' ||
-    reason === 'provider_ineligible'
+    reason === 'provider_ineligible' ||
+    reason === 'provider_suspended'
   )
 }
 
