@@ -852,7 +852,7 @@ export class ClaustrumDiscoveryHub {
       if (state.released || generation.ended) throw closed()
     }
     const view: ClaustrumLeasedCustody = Object.freeze({
-      authorize: async (identity, signal, routeId) => {
+      authorize: async (identity, signal, routeId, options) => {
         check()
         // Work in flight stops when the generation ends.
         const combined = combineAbortSignals([
@@ -860,7 +860,12 @@ export class ClaustrumDiscoveryHub {
           ...(signal ? [signal] : []),
         ])
         try {
-          return await custody.authorize(identity, combined.signal, routeId)
+          return await custody.authorize(
+            identity,
+            combined.signal,
+            routeId,
+            options,
+          )
         } finally {
           combined.dispose()
         }

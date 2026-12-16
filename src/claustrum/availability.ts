@@ -10,8 +10,8 @@ export type VaultFailureClass = 'unreachable' | 'answered'
 
 /**
  * Codes from claustrum-client's decoder and its subc transport. A retry action
- * alone is not evidence of an outage: even transient vault refusals must win
- * over a previously served credential. New codes fail closed until reviewed.
+ * alone is not evidence of an outage. Codes not recognized here are treated as
+ * vault answers, not as evidence that the vault could not be reached.
  */
 export const VAULT_FAILURE_CLASSES = Object.freeze({
   ECONNREFUSED: 'unreachable',

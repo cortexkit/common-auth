@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from 'bun:test'
 import {
   ClaustrumClient,
   type ClaustrumConnector,
+  ClaustrumCredentialError,
 } from '@cortexkit/claustrum-client'
 import {
   type ClaustrumScopedClient,
@@ -696,6 +697,326 @@ describe('scoped custody dispatch authorization', () => {
     ).rejects.toThrow()
     expect(f.gets).toHaveLength(0)
   })
+})
+
+describe('scoped credential refresh failure', () => {
+  function refreshFailure() {
+    return new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+
+  function clock() {
+    let now = 1_000
+    const timers = fakeTimers()
+    async function waitForArmed(delay: number) {
+      for (
+        let turn = 0;
+        turn < 100 && !timers.pending().includes(delay);
+        turn++
+      )
+        await Promise.resolve()
+      expect(timers.pending()).toContain(delay)
+    }
+    return {
+      ...timers,
+      waitForArmed,
+      now: () => now,
+      advance(ms: number) {
+        now += ms
+      },
+      async fireAfterArmed(delay: number, elapsed = delay) {
+        await waitForArmed(delay)
+        now += elapsed
+        timers.fire(delay)
+      },
+    }
+  }
+
+  const refreshed = {
+    ...served,
+    material: 'refreshed-access',
+    recordVersion: 8,
+    expiresAtMs: 2_000_000,
+  }
+
+  test('serves and keeps a usable receipt when the vault answers refresh_failed', async () => {
+    const onTransportLost = mock(() => {})
+    const timers = fakeTimers()
+    const { custody, client } = fixture({}, { ...timers, onTransportLost })
+    const fresh = await custody.authorize(identity)
+    const failRead = mock(async () => {
+      throw refreshFailure()
+    })
+    client.getScoped = failRead
+
+    const kept = await custody.authorize(identity)
+    expect(kept.fromKeptReceipt).toBe(true)
+    expect(kept.accessToken).toBe(fresh.accessToken)
+    expect(kept.recordVersion).toBe(fresh.recordVersion)
+    expect(custody.keptReceiptState()).toEqual({ active: true, since: 1_000 })
+    expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+    expect(failRead).toHaveBeenCalledTimes(2)
+    expect(onTransportLost).not.toHaveBeenCalled()
+    expect(timers.pending()).toEqual([])
+  })
+
+  test.each([false, true])(
+    'serves the third read after 250 and 500 ms (expired kept receipt: %s)',
+    async (seedKept) => {
+      const timers = clock()
+      const { custody, client } = fixture({}, timers)
+      if (seedKept) {
+        await custody.authorize(identity)
+        timers.advance(939_000) // exactly one minute of validity is not usable
+      }
+      let reads = 0
+      client.getScoped = async () => {
+        if (++reads < 3) throw refreshFailure()
+        return refreshed
+      }
+      const pending = custody.authorize(identity)
+      await timers.fireAfterArmed(250)
+      await timers.fireAfterArmed(500)
+      const attempt = await pending
+      expect(reads).toBe(3)
+      expect(attempt.recordVersion).toBe(8)
+      expect(attempt.fromKeptReceipt).toBeUndefined()
+      client.getScoped = async () => {
+        throw refreshFailure()
+      }
+      expect(await custody.authorize(identity)).toMatchObject({
+        fromKeptReceipt: true,
+        recordVersion: 8,
+      })
+      expect(timers.pending()).toEqual([])
+    },
+  )
+
+  test('spends only the remaining receipt budget and throws the last refresh error unchanged', async () => {
+    const timers = clock()
+    const onTransportLost = mock(() => {})
+    const first = deferred<never>()
+    const last = refreshFailure()
+    const slow = deferred<typeof refreshed>()
+    let reads = 0
+    const { custody } = fixture(
+      {
+        getScoped: async () => {
+          switch (++reads) {
+            case 1:
+              return await first.promise
+            case 2:
+              throw last
+            case 3:
+              throw last
+            case 4:
+              return await slow.promise
+            default:
+              throw new Error('unexpected read after budget')
+          }
+        },
+      },
+      { ...timers, onTransportLost },
+    )
+    const pending = custody.authorize(identity)
+    // Let the first read start before spending part of its original 10 s wait.
+    for (let turn = 0; turn < 100 && reads === 0; turn++)
+      await Promise.resolve()
+    expect(reads).toBe(1)
+    timers.advance(400)
+    first.reject(refreshFailure())
+    await timers.fireAfterArmed(250)
+    await timers.fireAfterArmed(500)
+    await timers.fireAfterArmed(1_000)
+    expect(reads).toBe(4)
+    await timers.fireAfterArmed(9_600, 7_850)
+    await expect(pending).rejects.toBe(last)
+    slow.resolve(refreshed)
+    expect(onTransportLost).not.toHaveBeenCalled()
+    expect(timers.pending()).toEqual([])
+  })
+
+  test.each([false, true])(
+    'shares one running retry across callers (first caller aborts: %s)',
+    async (abortFirst) => {
+      const timers = clock()
+      const controller = new AbortController()
+      const secondReadStarted = deferred<void>()
+      const secondRead = deferred<typeof refreshed>()
+      let reads = 0
+      const { custody } = fixture(
+        {
+          getScoped: async () => {
+            if (++reads === 1) throw refreshFailure()
+            secondReadStarted.resolve()
+            return await secondRead.promise
+          },
+        },
+        timers,
+      )
+      const first = custody.authorize(identity, controller.signal)
+      await timers.fireAfterArmed(250)
+      await secondReadStarted.promise
+      const second = custody.authorize(identity)
+      // Let the second caller finish its enrollment read before aborting the first.
+      for (let turn = 0; turn < 10; turn++) await Promise.resolve()
+      if (abortFirst) {
+        const reason = new Error('first dispatch cancelled')
+        controller.abort(reason)
+        await expect(first).rejects.toBe(reason)
+      }
+      secondRead.resolve(refreshed)
+      const attempt = await second
+      expect(attempt.recordVersion).toBe(8)
+      if (!abortFirst) {
+        const other = await first
+        expect(other.recordVersion).toBe(8)
+        expect(other).not.toBe(attempt)
+      }
+      expect(reads).toBe(2)
+      expect(timers.pending()).toEqual([])
+    },
+  )
+
+  test('abandoning the last waiter clears the retry and ignores its late receipt', async () => {
+    const timers = clock()
+    const controller = new AbortController()
+    const lateRead = deferred<typeof refreshed>()
+    let reads = 0
+    const { custody, client } = fixture(
+      {
+        getScoped: async () => {
+          if (++reads === 1) throw refreshFailure()
+          return await lateRead.promise
+        },
+      },
+      timers,
+    )
+    const pending = custody.authorize(identity, controller.signal)
+    await timers.fireAfterArmed(250)
+    expect(reads).toBe(2)
+    const reason = new Error('only dispatch cancelled')
+    controller.abort(reason)
+    await expect(pending).rejects.toBe(reason)
+    expect(timers.pending()).toEqual([])
+
+    lateRead.resolve(refreshed)
+    client.getScoped = async () => {
+      if (++reads === 3) throw refreshFailure()
+      return { ...refreshed, recordVersion: 9 }
+    }
+    const next = custody.authorize(identity)
+    await timers.fireAfterArmed(250)
+    expect((await next).recordVersion).toBe(9)
+    expect(reads).toBe(4)
+  })
+
+  test('a matching caller arriving during outage recovery does not join the retry', async () => {
+    const timers = clock()
+    const secondRead = deferred<never>()
+    let reads = 0
+    const { custody } = fixture(
+      {
+        getScoped: async () => {
+          if (++reads === 1) throw refreshFailure()
+          if (reads === 2) return await secondRead.promise
+          return refreshed
+        },
+      },
+      timers,
+    )
+    const first = custody.authorize(identity)
+    await timers.fireAfterArmed(250)
+    const joined = custody.authorize(identity)
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve()
+    secondRead.reject(new ClaustrumUnreachableError())
+    await timers.waitForArmed(250)
+
+    let refused: unknown
+    const duringOutage = custody.authorize(identity).catch((error: unknown) => {
+      refused = error
+    })
+    for (let turn = 0; turn < 100 && !refused; turn++) await Promise.resolve()
+    expect(refused).toBeInstanceOf(ClaustrumUnreachableError)
+    await duringOutage
+    expect(reads).toBe(2)
+
+    await timers.fireAfterArmed(250)
+    expect((await first).recordVersion).toBe(8)
+    expect((await joined).recordVersion).toBe(8)
+    expect(reads).toBe(3)
+    expect(timers.pending()).toEqual([])
+  })
+
+  test.each([
+    ['vault_locked', { code: 'vault_locked', class: 'transient' }, undefined],
+    ['invalid_response', { class: 'transient' }, undefined],
+    [
+      'refresh_failed',
+      { code: 'refresh_failed', class: 'permanent' },
+      undefined,
+    ],
+    [
+      'refresh_failed',
+      { code: 'refresh_failed', class: 'transient' },
+      { refreshRetry: false },
+    ],
+  ] as const)(
+    'refuses %s without refresh handling for envelope %j (options: %j)',
+    async (code, envelope, options) => {
+      const timers = fakeTimers()
+      const authorizeWire = mock(
+        async (): Promise<unknown> => ({
+          result: {
+            credential_id: served.credentialId,
+            account_id: served.accountId,
+            payload: Array.from(new TextEncoder().encode('test-access')),
+            expires_at_ms: 1_000_000,
+            record_version: 7,
+          },
+        }),
+      )
+      const client = await ClaustrumClient.connect({
+        connectionFile: '/unused-test-connection',
+        identity: { project_root: '/unused', harness: 'test', session: 'test' },
+        logger: () => {},
+        connector: async () =>
+          ({
+            call: authorizeWire,
+            close: () => {},
+          }) as unknown as Awaited<ReturnType<ClaustrumConnector>>,
+      })
+      const { custody } = fixture(
+        {
+          getScoped: client.getScoped.bind(client),
+          close: () => client.close(),
+        },
+        timers,
+      )
+      try {
+        await custody.authorize(identity)
+        authorizeWire.mockImplementationOnce(async () => ({
+          result: { error: { code: 'refresh_failed', class: 'transient' } },
+        }))
+        expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+        expect(custody.keptReceiptState().active).toBe(true)
+
+        authorizeWire.mockImplementation(async () => ({
+          result: { error: envelope },
+        }))
+        await expect(
+          custody.authorize(identity, undefined, 'vault', options),
+        ).rejects.toMatchObject({
+          code,
+          class: envelope.class,
+        })
+        expect(authorizeWire).toHaveBeenCalledTimes(3)
+        expect(custody.keptReceiptState().active).toBe(false)
+        expect(timers.pending()).toEqual([])
+      } finally {
+        custody.close()
+      }
+    },
+  )
 })
 
 describe('scoped discovery', () => {

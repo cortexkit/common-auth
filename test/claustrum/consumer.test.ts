@@ -1,6 +1,9 @@
 import { expect, mock } from 'bun:test'
 import { join } from 'node:path'
-import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
+import {
+  ClaustrumCredentialError,
+  type ScopedInventoryRow,
+} from '@cortexkit/claustrum-client'
 import {
   ClaustrumConsumer,
   ClaustrumConsumerError,
@@ -228,6 +231,55 @@ test('send waits for a cold unreachable vault before dispatching', async () => {
   expect(transport).toEqual([['lost', {}], ['reachable']])
   expect(timers.pending()).toEqual([])
 })
+
+test.each([false, true])(
+  'send forwards refreshRetry: false (hub member: %s)',
+  async (member) => {
+    const f = await fixture()
+    let consumer = f.consumer
+    if (member) {
+      f.rows.splice(0, f.rows.length, realOAuthRow({ id: 'oauth:test' }))
+      const hub = hooks.lifetime.manage(
+        new ClaustrumDiscoveryHub({
+          stateDir: f.dir,
+          hostGeneration: 'test',
+          classifierInput: { version: 1 },
+          members: ['test'],
+          tokenPath: f.options.tokenPath,
+          connect: f.options.connect,
+          pollIntervalMs: 0,
+          family: {
+            category: 'llm-provider',
+            refusalCodes: [],
+            classify: () => ({ kind: 'mine', member: 'test' }),
+          },
+        }),
+      )
+      consumer = hub.member('test', {})
+      consumers.push(consumer)
+    }
+    const route = f.route(await consumer.refresh(), 'oauth:test')
+    await consumer.authorize(route)
+    const failure = new ClaustrumCredentialError(
+      'refresh_failed',
+      'transient',
+      'retry',
+    )
+    const failRead = mock(async () => {
+      throw failure
+    })
+    f.client.getScoped = failRead
+    const dispatch = mock(async () => new Response('ok'))
+    await expect(
+      consumer.send(route, dispatch, {
+        site: 'keep-warm',
+        refreshRetry: false,
+      }),
+    ).rejects.toBe(failure)
+    expect(failRead).toHaveBeenCalledTimes(1)
+    expect(dispatch).not.toHaveBeenCalled()
+  },
+)
 
 test('real vault rows retain derived types through the roster and consumer authorization', async () => {
   const f = await fixture()

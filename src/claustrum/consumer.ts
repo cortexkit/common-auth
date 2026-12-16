@@ -13,6 +13,7 @@ import {
   type ClaustrumFamily,
   type ClaustrumRosterWatch,
   type ClaustrumScopedAttempt,
+  type ClaustrumScopedAuthorizeOptions,
   type ClaustrumScopedClient,
   ClaustrumScopedCustody,
   decideScopedRetryAfter401,
@@ -250,7 +251,7 @@ function notActive(): ClaustrumConsumerError {
   )
 }
 
-export interface SendOptions {
+export interface SendOptions extends ClaustrumScopedAuthorizeOptions {
   /**
    * What kind of request this is (for example `model`, `quota`, `profile`),
    * recorded in the 401 retry log line so a retry can be traced to its caller.
@@ -868,8 +869,10 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   async authorize(
     routeId: string,
     signal?: AbortSignal,
+    options?: ClaustrumScopedAuthorizeOptions,
   ): Promise<ClaustrumScopedAttempt> {
-    if (this.#hub) return this.#hubAuthorize(this.#hub, routeId, signal)
+    if (this.#hub)
+      return this.#hubAuthorize(this.#hub, routeId, signal, options)
     this.#assertOpen(signal)
     const roster = this.#roster ?? (await this.#wait(this.refresh(), signal))
     if (!roster || !(await this.#active())) {
@@ -927,6 +930,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         },
         combined.signal,
         routeId,
+        options,
       )
     } finally {
       combined.dispose()
@@ -1057,6 +1061,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     hub: HubMemberPort,
     routeId: string,
     signal?: AbortSignal,
+    options?: ClaustrumScopedAuthorizeOptions,
   ): Promise<ClaustrumScopedAttempt> {
     this.#assertOpen(signal)
     // A failed list rejects here; this member's own failed commit leaves it
@@ -1120,6 +1125,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
             identity,
             combined.signal,
             routeId,
+            options,
           )
           this.#issuedBy.set(served, lease)
           return served
@@ -1278,7 +1284,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     options: SendOptions,
   ): Promise<Response> {
     const signal = options.signal
-    let served = await this.authorize(routeId, signal)
+    let served = await this.authorize(routeId, signal, options)
     let response = await dispatch(served, signal)
     if (response.status === 401 && served.fromKeptReceipt) {
       await this.reportFailure(served, 401, options.reporterSource ?? 'direct')
@@ -1287,7 +1293,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     if (response.status === 401 && !signal?.aborted) {
       let current: ClaustrumScopedAttempt | undefined
       try {
-        current = await this.authorize(routeId, signal)
+        current = await this.authorize(routeId, signal, options)
         // Cancellation can land after authorize settles, before this continuation.
         signal?.throwIfAborted()
       } catch (error) {

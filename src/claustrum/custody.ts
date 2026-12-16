@@ -242,6 +242,16 @@ export interface ClaustrumScopedIdentity {
   readonly accountIdentity?: string
 }
 
+export interface ClaustrumScopedAuthorizeOptions {
+  /**
+   * Set false for background work (keep-warm, quota, priming). On a transient
+   * vault `refresh_failed` answer, refuse immediately instead of serving a
+   * usable kept receipt or retrying within the vault receipt wait budget.
+   * Does not change handling of an unreachable vault.
+   */
+  refreshRetry?: boolean
+}
+
 /**
  * Where a receipt's `accountIdentity` came from: the vault asserted it in the
  * served reply, the plugin's `parseIdentity` read it from the served token, or
@@ -289,9 +299,9 @@ export interface ClaustrumScopedAttempt {
   readonly expiresAtMs: number | null
   /**
    * True when this receipt was not freshly served but is the last token kept
-   * from an earlier read, used because the vault could not be reached. A 401
-   * with such a receipt must not be retried and is not reported to the vault,
-   * which is unreachable.
+   * from an earlier read, used because the vault was unreachable or answered
+   * with a transient `refresh_failed`. A 401 with such a receipt must not be
+   * retried or reported to the vault.
    */
   readonly fromKeptReceipt?: true
 }
@@ -311,6 +321,14 @@ interface VaultOutage {
   readonly since: number
   readonly error: ClaustrumUnreachableError
   restUntil: number
+}
+
+interface RefreshRetry {
+  readonly identity: ClaustrumScopedIdentity
+  readonly token: string
+  readonly controller: AbortController
+  readonly result: Promise<ClaustrumScopedAttempt>
+  waiters: number
 }
 
 class VaultReceiptDeadlineError extends ClaustrumUnreachableError {}
@@ -462,6 +480,18 @@ export const KEPT_RECEIPT_MARGIN_MS = 60_000
 
 /** Maximum request-path wait for a vault read without a usable kept receipt. */
 export const VAULT_RECEIPT_WAIT_MS = 10_000
+
+const RETRYABLE_REFRESH_CODES: ReadonlySet<string> = new Set(['refresh_failed'])
+
+function isRetryableRefreshFailure(
+  error: unknown,
+): error is ClaustrumCredentialError {
+  return (
+    error instanceof ClaustrumCredentialError &&
+    error.class === 'transient' &&
+    RETRYABLE_REFRESH_CODES.has(error.code)
+  )
+}
 /** Only the first minute of each observed outage earns a request-path wait. */
 export const VAULT_YOUNG_OUTAGE_MS = 60_000
 /**
@@ -652,10 +682,11 @@ function grantReachOf(
 /**
  * Reads this consumer's vault credentials (list, fetch, 401 report), with the
  * enrollment token or the host's grant as authorization. Used by every host of a
- * plugin. Every physical send asks the vault first while reachable. Only an
- * unreachable vault permits reuse of the last validated receipt, in memory and
- * bounded by its expiry. Outside host authority the enrollment token is re-read
- * per operation so revocation and disconnect still take effect without a restart.
+ * plugin. While reachable, physical sends ask the vault or join a refresh retry.
+ * An unreachable vault or a transient refresh failure can allow reuse of the
+ * last validated receipt, in memory and bounded by its expiry. Outside host
+ * authority the enrollment token is re-read per operation so revocation and
+ * disconnect still take effect without a restart.
  */
 export class ClaustrumScopedCustody {
   #client: ClaustrumScopedClient
@@ -689,6 +720,7 @@ export class ClaustrumScopedCustody {
   #outage?: VaultOutage
   #outageAttempt?: VaultOutage
   readonly #authorizing = new Set<AbortController>()
+  readonly #refreshRetries = new Map<string, RefreshRetry>()
   #probeTimer?: ReturnType<typeof setTimeout>
   #probing = false
   #lastProbeAt = -Infinity
@@ -1230,6 +1262,7 @@ export class ClaustrumScopedCustody {
     identity: ClaustrumScopedIdentity,
     signal?: AbortSignal,
     routeId = 'vault',
+    options?: ClaustrumScopedAuthorizeOptions,
   ): Promise<ClaustrumScopedAttempt> {
     this.#check(signal)
     const controller = new AbortController()
@@ -1240,6 +1273,7 @@ export class ClaustrumScopedCustody {
         identity,
         combined?.signal ?? controller.signal,
         routeId,
+        options?.refreshRetry !== false,
       )
     } finally {
       this.#authorizing.delete(controller)
@@ -1251,6 +1285,7 @@ export class ClaustrumScopedCustody {
     identity: ClaustrumScopedIdentity,
     signal: AbortSignal,
     routeId: string,
+    refreshRetry: boolean,
   ): Promise<ClaustrumScopedAttempt> {
     const { credentialId, credentialType, accountIdentity } = identity
     let kept = this.#kept.get(credentialId)
@@ -1282,13 +1317,53 @@ export class ClaustrumScopedCustody {
         this.#outage.error,
       )
     }
+    const binding = { credentialId, credentialType, accountIdentity }
+    const deadline = this.#now() + VAULT_RECEIPT_WAIT_MS
+    let handlingRefreshFailure = false
     try {
-      const attempt = await this.#authorizeFromVault(
-        { credentialId, credentialType, accountIdentity },
-        token,
-        kept !== undefined,
-        signal,
-      )
+      let attempt: ClaustrumScopedAttempt
+      // Existing waiters can recover together, but new arrivals during an
+      // outage must go through its single-attempt and cooldown checks.
+      const active =
+        refreshRetry && !this.#outage
+          ? this.#refreshRetries.get(credentialId)
+          : undefined
+      if (active && this.#matchesRefreshRetry(active, binding, token)) {
+        handlingRefreshFailure = true
+        attempt = await this.#joinRefreshRetry(active, signal)
+      } else {
+        try {
+          attempt = await this.#authorizeFromVault(
+            binding,
+            token,
+            kept !== undefined,
+            signal,
+            deadline,
+          )
+        } catch (error) {
+          this.#check(signal)
+          if (!refreshRetry || active || !isRetryableRefreshFailure(error))
+            throw error
+          const concurrent = this.#refreshRetries.get(credentialId)
+          if (
+            concurrent &&
+            !this.#matchesRefreshRetry(concurrent, binding, token)
+          )
+            throw error
+          handlingRefreshFailure = true
+          if (this.#kept.get(credentialId) === kept) {
+            if (kept && this.#usable(kept.attempt))
+              return this.#serveKept(credentialId, kept, token, routeId, error)
+            this.forget(credentialId)
+          }
+          kept = undefined
+          attempt = await this.#joinRefreshRetry(
+            concurrent ??
+              this.#startRefreshRetry(binding, token, deadline, error),
+            signal,
+          )
+        }
+      }
       this.#check(signal)
       const current = this.#kept.get(credentialId)
       // An older read can still serve its caller without replacing a newer
@@ -1316,7 +1391,13 @@ export class ClaustrumScopedCustody {
     } catch (error) {
       this.#check(signal)
       if (classifyVaultFailure(error) !== 'unreachable') {
-        this.forget(credentialId)
+        // A refusal after refresh retries must not drop a concurrently replaced receipt.
+        if (
+          !handlingRefreshFailure ||
+          !isRetryableRefreshFailure(error) ||
+          this.#kept.get(credentialId) === kept
+        )
+          this.forget(credentialId)
         throw error
       }
       return this.#serveKept(
@@ -1336,8 +1417,9 @@ export class ClaustrumScopedCustody {
     token: string,
     hasKept: boolean,
     signal: AbortSignal,
+    deadline: number,
+    refreshFailure?: ClaustrumCredentialError,
   ): Promise<ClaustrumScopedAttempt> {
-    const deadline = this.#now() + VAULT_RECEIPT_WAIT_MS
     if (this.#outage) {
       return this.#authorizeDuringOutage(
         this.#outage,
@@ -1348,7 +1430,15 @@ export class ClaustrumScopedCustody {
       )
     }
     try {
-      return await this.#authorizeFresh(identity, token, signal, deadline)
+      return refreshFailure
+        ? await this.#retryFreshReads(
+            identity,
+            token,
+            signal,
+            deadline,
+            refreshFailure,
+          )
+        : await this.#authorizeFresh(identity, token, signal, deadline)
     } catch (error) {
       this.#check(signal)
       const outage = this.#outage
@@ -1368,6 +1458,126 @@ export class ClaustrumScopedCustody {
         deadline,
         signal,
       )
+    }
+  }
+
+  #matchesRefreshRetry(
+    retry: RefreshRetry,
+    identity: ClaustrumScopedIdentity,
+    token: string,
+  ): boolean {
+    // Sharing a read must not bypass a changed enrollment or roster binding.
+    return (
+      retry.token === token &&
+      retry.identity.credentialType === identity.credentialType &&
+      retry.identity.accountIdentity === identity.accountIdentity
+    )
+  }
+
+  #startRefreshRetry(
+    identity: ClaustrumScopedIdentity,
+    token: string,
+    deadline: number,
+    error: ClaustrumCredentialError,
+  ): RefreshRetry {
+    const { credentialId } = identity
+    const controller = new AbortController()
+    const retry: RefreshRetry = {
+      identity,
+      token,
+      controller,
+      waiters: 0,
+      result: this.#authorizeFromVault(
+        identity,
+        token,
+        false,
+        controller.signal,
+        deadline,
+        error,
+      ).finally(() => {
+        if (this.#refreshRetries.get(credentialId) === retry)
+          this.#refreshRetries.delete(credentialId)
+      }),
+    }
+    this.#refreshRetries.set(credentialId, retry)
+    return retry
+  }
+
+  async #joinRefreshRetry(
+    retry: RefreshRetry,
+    signal: AbortSignal,
+  ): Promise<ClaustrumScopedAttempt> {
+    const { credentialId } = retry.identity
+    const attempt = await new Promise<ClaustrumScopedAttempt>(
+      (resolve, reject) => {
+        let waiting = true
+        retry.waiters++
+        const finish = () => {
+          if (!waiting) return false
+          waiting = false
+          signal.removeEventListener('abort', abort)
+          if (
+            --retry.waiters === 0 &&
+            this.#refreshRetries.get(credentialId) === retry
+          ) {
+            this.#refreshRetries.delete(credentialId)
+            retry.controller.abort(signal.reason)
+          }
+          return true
+        }
+        const abort = () => {
+          if (finish()) reject(signal.reason)
+        }
+        signal.addEventListener('abort', abort, { once: true })
+        void retry.result.then(
+          (value) => {
+            if (finish()) resolve(value)
+          },
+          (error: unknown) => {
+            if (finish()) reject(error)
+          },
+        )
+        if (signal.aborted) abort()
+      },
+    )
+    // Each send owns its receipt (and its own deduplicated 401 report).
+    return this.#copyAttempt(attempt, retry.token)
+  }
+
+  async #retryFreshReads(
+    identity: ClaustrumScopedIdentity,
+    token: string,
+    signal: AbortSignal,
+    deadline: number,
+    error: ClaustrumCredentialError,
+  ): Promise<ClaustrumScopedAttempt> {
+    const remaining = deadline - this.#now()
+    if (remaining <= 0) throw error
+    const budget = new AbortController()
+    const wait = combineAbortSignals([signal, budget.signal])
+    // A read already sent cannot be cancelled. When the retry is abandoned,
+    // #call observes its late answer only for reachability, not for a receipt.
+    const timer = this.#setTimeout(() => budget.abort(error), remaining)
+    timer.unref?.()
+    try {
+      let delay = 250
+      for (;;) {
+        await this.#receiptBackoff(delay, wait.signal)
+        this.#check(wait.signal)
+        if (this.#now() >= deadline) throw error
+        if (this.#outage) throw this.#outage.error
+        try {
+          return await this.#authorizeFresh(identity, token, wait.signal)
+        } catch (failure) {
+          this.#check(wait.signal)
+          if (!isRetryableRefreshFailure(failure)) throw failure
+          error = failure
+          delay = Math.min(delay * 2, 1_000)
+        }
+      }
+    } finally {
+      this.#clearTimeout(timer)
+      wait.dispose()
     }
   }
 
@@ -1470,7 +1680,7 @@ export class ClaustrumScopedCustody {
     kept: KeptReceipt | undefined,
     token: string,
     routeId: string,
-    error: ClaustrumUnreachableError,
+    error: ClaustrumUnreachableError | ClaustrumCredentialError,
   ): ClaustrumScopedAttempt {
     // Only discard this call's snapshot; a concurrent call may have replaced it.
     if (!kept || this.#kept.get(credentialId) !== kept) throw error
@@ -1479,18 +1689,24 @@ export class ClaustrumScopedCustody {
       throw error
     }
     if (kept.since === null) kept.since = this.#now()
-    const attempt: ClaustrumScopedAttempt = Object.freeze(
+    const attempt = this.#copyAttempt(kept.attempt, token, true)
+    this.#keptAttempts.set(attempt, routeId)
+    return attempt
+  }
+
+  #copyAttempt(
+    original: ClaustrumScopedAttempt,
+    token: string,
+    fromKeptReceipt?: true,
+  ): ClaustrumScopedAttempt {
+    const attempt = Object.freeze(
       Object.defineProperty(
-        { ...kept.attempt, fromKeptReceipt: true as const },
+        { ...original, ...(fromKeptReceipt && { fromKeptReceipt }) },
         'accessToken',
-        { value: kept.attempt.accessToken, enumerable: false },
+        { value: original.accessToken, enumerable: false },
       ),
     )
-    this.#provenance.set(
-      attempt,
-      this.#provenance.get(kept.attempt) ?? { token },
-    )
-    this.#keptAttempts.set(attempt, routeId)
+    this.#provenance.set(attempt, this.#provenance.get(original) ?? { token })
     return attempt
   }
 

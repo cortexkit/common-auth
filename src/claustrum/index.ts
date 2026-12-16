@@ -38,6 +38,7 @@ export {
   type ClaustrumRosterWatch,
   type ClaustrumRosterWatchOptions,
   type ClaustrumScopedAttempt,
+  type ClaustrumScopedAuthorizeOptions,
   type ClaustrumScopedClient,
   ClaustrumScopedCustody,
   type ClaustrumScopedIdentity,
