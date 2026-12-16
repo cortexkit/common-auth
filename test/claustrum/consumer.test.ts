@@ -146,6 +146,50 @@ function unauthorized() {
   return new Response(null, { status: 401 })
 }
 
+test.each(['key', 'token', 'basic', { other: 'future-scheme' }] as const)(
+  'send refuses unsupported served auth scheme %j before dispatch',
+  async (scheme) => {
+    const f = await fixture()
+    const getScoped = f.client.getScoped
+    f.client.getScoped = async (input) => ({
+      ...(await getScoped(input)),
+      auth: { header: 'authorization', scheme },
+    })
+    const roster = await f.consumer.refresh()
+    const dispatch = mock(async () => new Response('ok'))
+    await expect(
+      f.consumer.send(f.route(roster, 'oauth:test'), dispatch, {
+        site: 'model',
+      }),
+    ).rejects.toMatchObject({
+      name: 'ClaustrumCredentialError',
+      code: 'invalid_response',
+      class: 'permanent',
+      action: 'gone',
+    })
+    expect(dispatch).not.toHaveBeenCalled()
+  },
+)
+
+test.each(['bearer', 'raw'] as const)(
+  'send passes the unchanged access token for served auth scheme %s',
+  async (scheme) => {
+    const f = await fixture()
+    const getScoped = f.client.getScoped
+    f.client.getScoped = async (input) => ({
+      ...(await getScoped(input)),
+      auth: { header: 'authorization', scheme },
+    })
+    const roster = await f.consumer.refresh()
+    const response = await f.consumer.send(
+      f.route(roster, 'oauth:test'),
+      async (receipt) => new Response(receipt.accessToken),
+      { site: 'model' },
+    )
+    expect(await response.text()).toBe('vault-test-access')
+  },
+)
+
 test('send waits for a cold unreachable vault before dispatching', async () => {
   const f = await fixture()
   const timers = fakeTimers()

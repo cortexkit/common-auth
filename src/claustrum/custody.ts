@@ -1528,6 +1528,15 @@ export class ClaustrumScopedCustody {
       signal,
       { deadline },
     )
+    // Older clients may omit the descriptor. Keep the older decoder's
+    // refusal for schemes the dispatch path does not support.
+    const { auth } = served as typeof served & { auth?: { scheme: unknown } }
+    if (auth !== undefined && auth.scheme !== 'bearer' && auth.scheme !== 'raw')
+      throw new ClaustrumCredentialError(
+        'invalid_response',
+        'permanent',
+        'gone',
+      )
     if (
       served.credentialId !== undefined &&
       served.credentialId !== credentialId
