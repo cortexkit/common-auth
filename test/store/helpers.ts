@@ -1,7 +1,8 @@
 import { expect } from 'bun:test'
 import { spawn } from 'node:child_process'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { open, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -59,7 +60,15 @@ export interface Scenario {
 }
 
 export async function scenario(prefix = 'pool-store-'): Promise<Scenario> {
-  const dir = await makeTempDir(prefix)
+  return scenarioIn(await makeTempDir(prefix))
+}
+
+/** Let setup hooks assign the scenario without yielding to the test runner. */
+export function scenarioSync(prefix: string): Scenario {
+  return scenarioIn(mkdtempSync(join(tmpdir(), prefix)))
+}
+
+function scenarioIn(dir: string): Scenario {
   const configPath = join(dir, 'openai-auth.json')
   const statePath = join(dir, 'openai-auth-state.json')
   const read = async (path: string) =>

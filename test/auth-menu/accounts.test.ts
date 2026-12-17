@@ -14,15 +14,17 @@ import { quotaCodec } from '../../src/quota/index.js'
 import { POOL_KEY } from '../../src/store/index.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { phaseClock } from '../fixtures/phase-clock.js'
-import { oauth, type Scenario, scenario } from '../store/helpers.js'
+import { oauth, type Scenario, scenarioSync } from '../store/helpers.js'
 import { choose, fakeTerminal, KEY, NO, YES } from './helpers.js'
 
 const hooks = lifetimeHooks()
 const { afterEach, test } = hooks
 
 let s: Scenario
-beforeEach(async () => {
-  s = await scenario('auth-menu-')
+// Synchronous setup: an awaited setup can resume after Bun has moved on to
+// the next test and replace that test's scenario.
+beforeEach(() => {
+  s = scenarioSync('auth-menu-')
 })
 afterEach(() => s.cleanup())
 

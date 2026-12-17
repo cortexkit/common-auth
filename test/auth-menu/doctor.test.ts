@@ -8,15 +8,15 @@ import {
 } from '../../src/auth-menu/doctor.js'
 import { runMenu } from '../../src/auth-menu/menu.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
-import { oauth, type Scenario, scenario } from '../store/helpers.js'
+import { oauth, type Scenario, scenarioSync } from '../store/helpers.js'
 import { choose, fakeTerminal, NO, YES } from './helpers.js'
 
 const hooks = lifetimeHooks()
 const { afterEach, test } = hooks
 
 let s: Scenario
-beforeEach(async () => {
-  s = await scenario('auth-menu-doctor-')
+beforeEach(() => {
+  s = scenarioSync('auth-menu-doctor-')
 })
 afterEach(() => s.cleanup())
 
