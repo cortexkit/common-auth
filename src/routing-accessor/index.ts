@@ -14,6 +14,7 @@ import {
 import { routingHandle } from './handle.js'
 
 const REQUEST_ID_MAX_LENGTH = 128
+const ADMISSION_ID_MAX_LENGTH = 128
 // Give the bridge time to abandon the ask without waiting forever on a broken bridge.
 const ASK_JOIN_GRACE_MS = 500
 const CAPACITY_RETRY_MS = 1_000
@@ -155,6 +156,8 @@ export interface RoutingSelection<
   /** The original eligible candidate, including any plugin-specific metadata. */
   candidate: Candidate
   hold?: RoutingHold
+  /** Opaque id for this attempt's `model_retired` report, when routing supports it. */
+  admissionId?: string
 }
 
 export type RoutingRefusal = {
@@ -308,6 +311,17 @@ export type ReportRoutingInput =
       retryAtMs: number
       providerCode?: string
     })
+  | (RoutingReportIdentity & {
+      kind: 'model_retired'
+      credentialId: string
+      /** The exact id returned in this attempt's selection. Do not reuse another attempt's id. */
+      admissionId: string
+      provider: string
+      model: string
+      status: 410
+      /** The provider's structured error type as sent, never message text. */
+      providerCode: string
+    })
   | {
       sessionId: string
       kind: 'turn_notes_supported'
@@ -382,6 +396,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
+}
+
+function isAdmissionId(value: unknown): value is string {
+  return isNonEmptyString(value) && value.length <= ADMISSION_ID_MAX_LENGTH
 }
 
 function isBoundedControlFreeString(
@@ -660,6 +678,13 @@ function selectionFor<Candidate extends RoutingCandidate>(
       (credentialId === undefined || route.credentialId === credentialId),
   )
   if (!candidate) return undefined
+  const selection: RoutingSelection<Candidate> = { candidate }
+  try {
+    const admissionId = answer.admission_id
+    if (isAdmissionId(admissionId)) selection.admissionId = admissionId
+  } catch {
+    // An unreadable optional id must not discard the selected account.
+  }
   const hold = answer.hold
   const retryAfterMs = isObject(hold) ? hold.retry_after_ms : undefined
   if (
@@ -667,9 +692,9 @@ function selectionFor<Candidate extends RoutingCandidate>(
     Number.isFinite(retryAfterMs) &&
     retryAfterMs >= 0
   ) {
-    return { candidate, hold: { retry_after_ms: retryAfterMs } }
+    selection.hold = { retry_after_ms: retryAfterMs }
   }
-  return { candidate }
+  return selection
 }
 
 function refusalFor(value: unknown): RoutingRefusal | undefined {
@@ -986,23 +1011,92 @@ export async function askRoutingUntilCapacity<
   }
 }
 
+let warnedInvalidModelRetired = false
+
+function modelRetiredReport(
+  input: Extract<ReportRoutingInput, { kind: 'model_retired' }>,
+) {
+  try {
+    const {
+      sessionId,
+      accountId,
+      credentialId,
+      admissionId,
+      provider,
+      model,
+      status,
+      providerCode,
+    } = input
+    if (
+      isNonEmptyString(sessionId) &&
+      isNonEmptyString(accountId) &&
+      isNonEmptyString(credentialId) &&
+      isAdmissionId(admissionId) &&
+      isNonEmptyString(provider) &&
+      isNonEmptyString(model) &&
+      status === 410 &&
+      typeof providerCode === 'string' &&
+      /^[A-Za-z0-9._-]{1,64}$/.test(providerCode)
+    ) {
+      return {
+        sessionId,
+        payload: {
+          kind: 'model_retired',
+          admission_id: admissionId,
+          provider,
+          model,
+          account_id: accountId,
+          credential_id: credentialId,
+          status,
+          provider_code: providerCode,
+        },
+      }
+    }
+  } catch {
+    // Unreadable fields are invalid too; warn without logging input values.
+  }
+  if (!warnedInvalidModelRetired) {
+    warnedInvalidModelRetired = true
+    console.warn('[common-auth] Ignoring invalid model_retired routing report')
+  }
+}
+
+function reportTarget(
+  sessionId: string,
+): ((payload: unknown) => void) | undefined {
+  const handle = routingHandle(sessionId)
+  const report = handle?.report
+  if (typeof report !== 'function') return undefined
+  return (payload) => {
+    // A broken bridge may return a rejected promise despite its void contract.
+    const pending: unknown = report.call(handle, payload)
+    if (isObject(pending) && typeof pending.then === 'function') {
+      void Promise.resolve(pending).catch(() => {})
+    }
+  }
+}
+
 /**
- * Report a vault request, account backoff, billing result, fallback attempt,
- * plugin wait or turn-note event without waiting for routing. Only contract
- * fields are sent, and all accessor failures are ignored. Headers must already
- * be limited to rate-limit headers by the caller; values are not filtered or
- * redacted here.
+ * Report a vault request, account backoff, model retirement, billing result,
+ * fallback attempt, plugin wait or turn-note event without waiting for routing.
+ * Only contract fields are sent, and all accessor failures are ignored. Headers
+ * must already be limited to rate-limit headers by the caller; values are not
+ * filtered or redacted here.
  */
 export function reportRouting(input: ReportRoutingInput): void {
   try {
-    const sessionId = input.sessionId
-    const handle = routingHandle(sessionId)
-    if (!handle) return
-    const report = handle.report
-    if (typeof report !== 'function') return
-    let payload: unknown
     if ('kind' in input) {
-      switch (input.kind) {
+      const { kind } = input
+      if (kind === 'model_retired') {
+        const event = modelRetiredReport(input)
+        if (event) reportTarget(event.sessionId)?.(event.payload)
+        return
+      }
+      const sessionId = input.sessionId
+      const report = reportTarget(sessionId)
+      if (!report) return
+      let payload: unknown
+      switch (kind) {
         case 'transient_backoff': {
           const { accountId, credentialId, retryAtMs, providerCode } = input
           if (
@@ -1221,7 +1315,11 @@ export function reportRouting(input: ReportRoutingInput): void {
         default:
           return
       }
+      report(payload)
     } else {
+      const report = reportTarget(input.sessionId)
+      if (!report) return
+      let payload: unknown
       const identity = {
         account_id: input.accountId,
         ...(input.credentialId !== undefined
@@ -1266,11 +1364,7 @@ export function reportRouting(input: ReportRoutingInput): void {
         default:
           return
       }
-    }
-    // A broken bridge may return a rejected promise despite its void contract.
-    const pending: unknown = report.call(handle, payload)
-    if (isObject(pending) && typeof pending.then === 'function') {
-      void Promise.resolve(pending).catch(() => {})
+      report(payload)
     }
   } catch {
     // Reporting must never change the result of an auth request.

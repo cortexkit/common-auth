@@ -1798,12 +1798,13 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
-| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection's `candidate` is the original eligible input object with its inferred type | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
+| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection keeps the original `candidate` with its inferred type and may include `admissionId` for a model retirement report | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, exhausted }` to the base input | Sends `mode`, `request_id` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid continue fields return `undefined` without calling routing |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
 | `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
 | `reportRouting(input)` | `{ sessionId, accountId, credentialId?, outcome: 'served', headers: Record<string, string> }` or `{ sessionId, accountId, credentialId?, outcome: 'exhausted', window: '5h' \| '7d', pool?: string, resetsAt? }` or `{ sessionId, accountId, credentialId, outcome: 'credential_refused', providerCode: string }` | `void`; fire-and-forget, never awaits routing | never throws; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
 | `reportRouting(input)` (transient backoff) | `{ sessionId, accountId, credentialId?, kind: 'transient_backoff', retryAtMs, providerCode? }` | `void`; sends `{ kind: 'transient_backoff', account_id, credential_id?, retry_at_ms, provider_code? }` through the session handle | never throws; an invalid field, even an optional field if supplied, drops the report |
+| `reportRouting(input)` (model retired) | `{ sessionId, accountId, credentialId, admissionId, kind: 'model_retired', provider, model, status: 410, providerCode }`; all fields required | `void`; sends `{ kind: 'model_retired', admission_id, provider, model, account_id, credential_id, status: 410, provider_code }` through the session handle without waiting | never throws; invalid input is dropped, with one warning per process that includes no input values |
 | `turnNotes(sessionId)` | session id | `readonly { afterToolUseId: string, text: string }[]` in the order returned by `turn_notes()`; fresh objects | never throws; if no routing handle is available or reading it fails, returns `[]`; invalid entries are dropped |
 | `reportRouting(input)` (turn notes) | `{ sessionId, kind: 'turn_notes_supported', model: string, supported: boolean }` or `{ sessionId, kind: 'turn_note_skipped', after_tool_use_id: string, reason: 'anchor_missing' \| 'before_user_message' \| 'unsupported_model' \| 'not_oauth' }` | `void`; one fire-and-forget call per event, never batched | never throws; invalid payloads send nothing |
 | `reportRouting(input)` (billing) | `{ sessionId, kind: 'billing', attemptId, requestKind, credentialId, provider, model, outcome, accountId?, providerRequestId?, providerResponseId?, userMessageId?, status?, attempt?, chargeBasis?, usage?, usageByModel?, cache?, fallback? }` | `void`; synchronous and fire-and-forget, never waits for the handle | never throws; invalid required fields send nothing, invalid optional members are omitted |
@@ -1972,6 +1973,10 @@ account list. Plugins ship no floors of their own by default. Routing's pick is
 final: never reject it under a local floor or choose another account afterwards.
 The answer must name a candidate's `accountId`; if it names a credential too,
 it must match the same candidate's `credentialId`.
+On any selection, including a continue or an ask after a wait, the accessor
+copies `admission_id` to `selection.admissionId` unchanged if it is a non-empty
+string of at most 128 characters. An absent or invalid id is omitted without
+affecting the selection or its hold.
 
 The account question includes the provider and model id, with the deadline in
 the call options. The optional fields are `hold_wait_max_s`, `refusals` (only
@@ -2128,6 +2133,17 @@ instead. Use `credential_refused` for an API key refused for any use.
 If supplied, `credentialId` and `providerCode` must be non-empty strings with no
 control characters, at most 256 and 128 characters respectively. The provider
 code is sent verbatim. Any invalid field drops the whole report.
+
+**Model retirement.** When the provider answers HTTP 410 with a structured error
+type that means the model is retired, report `model_retired` only if that attempt's
+selection has an `admissionId`. Its presence is Thalamus's offer; there is no
+separate capability query. Use that exact id and the account, credential,
+provider and model used for the attempt. Do not generate an id or reuse one from
+another selection. `sessionId`, `accountId`, `credentialId`, `provider` and `model`
+must be non-empty strings. Pass the provider's error type verbatim as
+`providerCode` (for example `ModelDeprecated`, matching `^[A-Za-z0-9._-]{1,64}$`),
+never its error message or response body. Thalamus checks support again before
+forwarding the report.
 
 **Routing-outcome reporting and privacy.** These reports send only `account_id`,
 `outcome`, and either `headers` for `served`, `window` and optional `pool` and
