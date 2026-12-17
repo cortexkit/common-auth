@@ -72,6 +72,14 @@ export function inventoryRow(
  * Real vault list shapes, with the client's defaults for optional wire fields.
  * API-key id prefixes use `apikey`, not the internal serving type `api_key`.
  */
+// What claustrum-client 0.27 decodes when the vault sends no charge basis.
+// Spread, not written inline, so the same fixtures also typecheck against the
+// oldest supported client, whose row type has no such members.
+export const chargeBasisUnknown = {
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
+} as const
+
 export function realApiKeyRow(
   overrides: Partial<ScopedInventoryRow> = {},
 ): ScopedInventoryRow {
@@ -86,6 +94,7 @@ export function realApiKeyRow(
     operations: ['read'],
     serves: [],
     createdAtMs: null,
+    ...chargeBasisUnknown,
     ...overrides,
   }
 }
@@ -105,6 +114,7 @@ export function realOAuthRow(
     operations: ['read'],
     serves: [],
     createdAtMs: null,
+    ...chargeBasisUnknown,
     ...overrides,
   }
 }

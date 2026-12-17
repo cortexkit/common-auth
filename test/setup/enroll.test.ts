@@ -20,6 +20,7 @@ import {
   type SetupIO,
   setupEnrollment,
 } from '../../src/setup/index.js'
+import { chargeBasisUnknown } from '../claustrum/helpers.js'
 import {
   fakeIO,
   fakeSetupProfile,
@@ -103,6 +104,7 @@ test('undecodable vault row leaves its requested access unconfirmed', async () =
     state: 'active',
     recordVersion: 1,
     createdAtMs: null,
+    ...chargeBasisUnknown,
   }
   const grants = [
     { selector: { category: 'openai-native' }, operation: 'read' },
@@ -240,6 +242,7 @@ describe('setup enrollment wait', () => {
         state: 'ready',
         recordVersion: 1,
         createdAtMs: null,
+        ...chargeBasisUnknown,
       })
       io.connect = async () =>
         vault({
@@ -459,6 +462,7 @@ describe('setup enrollment wait', () => {
                       state: 'ready',
                       recordVersion: 1,
                       createdAtMs: null,
+                      ...chargeBasisUnknown,
                     },
                   ],
                   view: 'one',
