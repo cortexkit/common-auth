@@ -1937,8 +1937,11 @@ involved in refusal fallback. Every fallback row has:
 
 An `answer` row requires `cause`: `refused_here` for a retry after a refusal
 on this step or `round` for a later step in the fallback round. A `refused` row
-must not have `cause`. An invalid optional member (`category`, `credited` or
-`round`) is left out on its own. An invalid required member, or `cause` on a
+must not have `cause`. An `answer` row may add `answerModel` (wire
+`answer_model`): the non-empty name of the model that finally answered, when
+the plugin knows it. Leave it out when the answerer isn't known, and never put
+it on a `refused` row, where it is left out. An invalid optional member
+(`category`, `credited`, `answerModel` or `round`) is left out on its own. An invalid required member, or `cause` on a
 `refused` row, drops the whole `fallback`. In both cases the billing row is
 still sent.
 Optional members are copied only when valid: `category` must match

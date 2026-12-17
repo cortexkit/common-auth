@@ -211,9 +211,29 @@ type BillingFallbackInput = {
   category?: string
   round?: { steps: number; steps_left: number }
 } & (
-  | { role: 'refused'; by: FallbackBy; cause?: never; credited?: never }
-  | { role: 'answer'; by: 'client'; cause: FallbackCause; credited?: boolean }
-  | { role: 'answer'; by: 'provider'; cause: FallbackCause; credited?: never }
+  | {
+      role: 'refused'
+      by: FallbackBy
+      cause?: never
+      credited?: never
+      answerModel?: never
+    }
+  | {
+      role: 'answer'
+      by: 'client'
+      cause: FallbackCause
+      credited?: boolean
+      /** The model that finally answered, when known. */
+      answerModel?: string
+    }
+  | {
+      role: 'answer'
+      by: 'provider'
+      cause: FallbackCause
+      credited?: never
+      /** The model that finally answered, when known. */
+      answerModel?: string
+    }
 )
 
 /** Keep this closed list aligned with the routing contract when adding a reason. */
@@ -536,8 +556,16 @@ function billingFallbackRound(value: unknown) {
 
 function billingFallback(value: unknown): Record<string, unknown> | undefined {
   if (!isObject(value) || Array.isArray(value)) return
-  const { hostRequestId, role, by, requestedModel, category, cause, credited } =
-    value
+  const {
+    hostRequestId,
+    role,
+    by,
+    requestedModel,
+    answerModel,
+    category,
+    cause,
+    credited,
+  } = value
   if (
     !isBoundedControlFreeString(hostRequestId, 256) ||
     !isNonEmptyString(requestedModel) ||
@@ -559,6 +587,9 @@ function billingFallback(value: unknown): Record<string, unknown> | undefined {
     ...(role === 'answer' ? { cause } : {}),
     ...(role === 'answer' && by === 'client' && typeof credited === 'boolean'
       ? { credited }
+      : {}),
+    ...(role === 'answer' && isNonEmptyString(answerModel)
+      ? { answer_model: answerModel }
       : {}),
     ...(round ? { round } : {}),
   }

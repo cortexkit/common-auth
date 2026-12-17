@@ -139,6 +139,46 @@ describe('billing reports', () => {
     ])
   })
 
+  test('sends answer_model on an answer row and leaves it out when invalid or on a refused row', () => {
+    const report = mock((_payload: unknown) => {})
+    install(() => ({ report }))
+    const answer = {
+      ...refusedFallback,
+      role: 'answer',
+      cause: 'round',
+    } as const
+    const answerPayload = {
+      ...refusedFallbackPayload,
+      role: 'answer',
+      cause: 'round',
+    }
+    reportRouting({
+      ...billing,
+      fallback: { ...answer, answerModel: 'claude-sonnet' },
+    })
+    reportRouting({
+      ...billing,
+      fallback: { ...answer, answerModel: '' },
+    })
+    reportRouting({
+      ...billing,
+      fallback: {
+        ...refusedFallback,
+        answerModel: 'claude-sonnet',
+      } as unknown as typeof refusedFallback,
+    })
+    expect(report.mock.calls).toEqual([
+      [
+        {
+          ...minimalPayload,
+          fallback: { ...answerPayload, answer_model: 'claude-sonnet' },
+        },
+      ],
+      [{ ...minimalPayload, fallback: answerPayload }],
+      [{ ...minimalPayload, fallback: refusedFallbackPayload }],
+    ])
+  })
+
   test('projects a minimal refused fallback onto the billing report', () => {
     const report = mock((_payload: unknown) => {})
     install(() => ({ report }))
