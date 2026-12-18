@@ -32,6 +32,13 @@ export interface InsulaUsageWindow {
 export interface InsulaUsageEntry {
   provider: string
   account?: string
+  /**
+   * The person whose seat of `account` this entry reads (seats of one ChatGPT
+   * Business workspace). Absent means the entry covers the whole account:
+   * insula sends one merged entry while any sign-in of the account has no
+   * known person, and per-person entries only once every one has.
+   */
+  personId?: string
   fetchedAt?: string
   source?: string
   stale?: unknown
@@ -67,6 +74,15 @@ export type InsulaQuotaMiss =
 export interface InsulaQuotaReading {
   entry: InsulaUsageEntry
   context: InsulaQuotaContext
+}
+
+/**
+ * Per-person matching, for consumers that group by person: the route's
+ * person, or `personId` undefined when the route's person is not known.
+ * Without it an entry matches on provider and account alone, as before.
+ */
+export interface InsulaPersonMatch {
+  readonly personId?: string
 }
 
 /** A miss may retain a dated reading; it is not a current quota observation. */
@@ -572,18 +588,43 @@ export class InsulaQuotaSource {
       this.#later(WATCH_RETRY_MS)
   }
 
+  /**
+   * The entries that may read `accountId`, best first. Without `person`,
+   * every entry of the account in insula's order, as before. With it, the
+   * route's own person's entry, then an entry without a person (the merged
+   * whole account); never an entry naming another person, which is someone
+   * else's allowance. A route whose person is not known takes only the
+   * merged entry. An entry whose person is not a usable string is skipped.
+   */
+  #candidates(
+    provider: string,
+    accountId: string,
+    person: InsulaPersonMatch | undefined,
+  ): InsulaUsageEntry[] {
+    const forAccount = this.#entries.filter(
+      (entry) =>
+        entry.provider === provider &&
+        typeof entry.account === 'string' &&
+        entry.account.trim() === accountId,
+    )
+    if (!person) return forAccount
+    const own =
+      person.personId === undefined
+        ? []
+        : forAccount.filter((entry) => entry.personId === person.personId)
+    return [
+      ...own,
+      ...forAccount.filter((entry) => entry.personId === undefined),
+    ]
+  }
+
   current(
     provider: string,
     accountId: string,
     now: number,
+    person?: InsulaPersonMatch,
   ): { entry: InsulaUsageEntry; context: InsulaQuotaContext } | undefined {
-    for (const entry of this.#entries) {
-      if (
-        entry.provider !== provider ||
-        typeof entry.account !== 'string' ||
-        entry.account.trim() !== accountId
-      )
-        continue
+    for (const entry of this.#candidates(provider, accountId, person)) {
       if (
         entry.stale !== undefined ||
         entry.errorClass !== undefined ||
@@ -603,15 +644,18 @@ export class InsulaQuotaSource {
     return undefined
   }
 
-  /** Cache-only background lookup; current() retains its original miss behavior. */
-  lookup(provider: string, accountId: string, now: number): InsulaQuotaLookup {
+  /**
+   * Cache-only background lookup; current() retains its original miss
+   * behavior. `person` turns on per-person matching (see `#candidates`).
+   */
+  lookup(
+    provider: string,
+    accountId: string,
+    now: number,
+    person?: InsulaPersonMatch,
+  ): InsulaQuotaLookup {
     if (!this.#available) return { miss: 'unreachable' }
-    const entry = this.#entries.find(
-      (value) =>
-        value.provider === provider &&
-        typeof value.account === 'string' &&
-        value.account.trim() === accountId,
-    )
+    const [entry] = this.#candidates(provider, accountId, person)
     // An unlabelled error describes the provider's credential path, not an
     // unrelated labelled account. Never borrow another account's verdict.
     const errorClass = (

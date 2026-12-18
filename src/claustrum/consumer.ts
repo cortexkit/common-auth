@@ -29,6 +29,7 @@ import { connectVaultHost, hasVaultHost } from './host.js'
 import type { CustodyLease } from './hub.js'
 import {
   acquireInsulaQuotaSource,
+  type InsulaPersonMatch,
   type InsulaQuotaMiss,
   type InsulaQuotaOptions,
   type InsulaQuotaResult,
@@ -58,6 +59,7 @@ import {
   refreshVaultRoster,
   reorderVaultRoster,
   type VaultRosterFile,
+  type VaultRosterRow,
   vaultRoutingRows,
 } from './roster.js'
 import { drainShutdown, shutdownWarning } from './shutdown.js'
@@ -773,7 +775,10 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
    * Background polling should use cachedInsulaQuotaForRoute instead.
    */
   async cachedInsulaQuota(
-    receipt: Pick<ClaustrumScopedAttempt, 'assertedAccountIdentity'>,
+    receipt: Pick<
+      ClaustrumScopedAttempt,
+      'assertedAccountIdentity' | 'assertedPersonId'
+    >,
   ): Promise<Q | undefined> {
     if (
       !this.#options.insula ||
@@ -784,7 +789,10 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     try {
       if (!hasVaultHost())
         await readClaustrumEnrollmentToken(this.#options.tokenPath)
-      return this.#normalizeInsulaQuota(receipt.assertedAccountIdentity)
+      return this.#normalizeInsulaQuota(
+        receipt.assertedAccountIdentity,
+        receipt.assertedPersonId,
+      )
     } catch {
       return undefined
     }
@@ -805,9 +813,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     try {
       if (!hasVaultHost())
         await readClaustrumEnrollmentToken(this.#options.tokenPath)
-      return this.#normalizeInsulaQuota(
-        await this.#lookupRosterAccount(routeId),
-      )
+      const row = await this.#lookupRosterRow(routeId)
+      return this.#normalizeInsulaQuota(row?.accountIdentity, row?.personId)
     } catch {
       return undefined
     }
@@ -823,12 +830,14 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     try {
       if (!hasVaultHost())
         await readClaustrumEnrollmentToken(this.#options.tokenPath)
-      const account = await this.#lookupRosterAccount(routeId)
+      const row = await this.#lookupRosterRow(routeId)
+      const account = row?.accountIdentity
       if (!account || !this.#insula) return { miss: 'unreachable' }
       const result = this.#insula.source.lookup(
         options.provider,
         account,
         (this.#options.now ?? Date.now)(),
+        this.#insulaPerson(row?.personId),
       )
       const reading =
         result.reading &&
@@ -842,10 +851,22 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     }
   }
 
-  async #lookupRosterAccount(routeId: string): Promise<string | undefined> {
+  async #lookupRosterRow(
+    routeId: string,
+  ): Promise<Pick<VaultRosterRow, 'accountIdentity' | 'personId'> | undefined> {
     const path = this.#options.rosterPath
     const row = await readVaultRosterRowForRequest(path, routeId)
-    return pendingVaultQuotaRow(path, row)?.accountIdentity
+    return pendingVaultQuotaRow(path, row)
+  }
+
+  /**
+   * How insula entries match a route or receipt: on the account alone without
+   * per-person grouping, as before; with it, on the account and `personId`
+   * (undefined when the person is not known).
+   */
+  #insulaPerson(personId: string | undefined): InsulaPersonMatch | undefined {
+    if (!this.#options.groupByPerson) return undefined
+    return personId === undefined ? {} : { personId }
   }
 
   /** Skip the fallback poll while insula is cold or its upstream fetch failed. */
@@ -867,12 +888,16 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     return result.miss ? fallback() : result.reading
   }
 
-  #normalizeInsulaQuota(accountIdentity: string | undefined): Q | undefined {
+  #normalizeInsulaQuota(
+    accountIdentity: string | undefined,
+    personId: string | undefined,
+  ): Q | undefined {
     if (!this.#options.insula || !accountIdentity) return undefined
     const current = this.#insula?.source.current(
       this.#options.insula.provider,
       accountIdentity,
       (this.#options.now ?? Date.now)(),
+      this.#insulaPerson(personId),
     )
     return current
       ? this.#options.insula.normalize(current.entry, current.context)

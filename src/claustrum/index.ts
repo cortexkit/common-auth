@@ -120,6 +120,7 @@ export {
 } from './hub.js'
 export {
   acquireInsulaQuotaSource,
+  type InsulaPersonMatch,
   type InsulaQuotaContext,
   type InsulaQuotaLookup,
   type InsulaQuotaMiss,
