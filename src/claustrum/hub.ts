@@ -93,6 +93,12 @@ export interface ClaustrumDiscoveryHubOptions {
    * member). Part of the roster key by its source text.
    */
   mapAccount?: AccountMapper
+  /**
+   * As `ClaustrumConsumerOptions.groupByPerson`, for every member. Part of the
+   * roster key only when true, so turning it on moves members to a new roster
+   * file and leaves the key, and the files, of hubs without it as they were.
+   */
+  groupByPerson?: boolean
   /** This host's enrollment token, written by setup. */
   tokenPath: string
   /**
@@ -149,7 +155,8 @@ export interface ClaustrumDiscoveryHubOptions {
  * What one hub member takes: only what is per provider. The hub owns the
  * roster path, the enrollment token, the family, the connection, the
  * authority check, the poll timer and the projection inputs that are part of
- * the roster key (`routePrefix`, `mapAccount`), so none of them can be given
+ * the roster key (`routePrefix`, `mapAccount`, `groupByPerson`), so none of
+ * them can be given
  * here. The type parameter matches the consumer `member` returns; members
  * have no insula source.
  */
@@ -331,6 +338,8 @@ function rosterFingerprint(
     // A function cannot be compared across processes; its source text
     // changes with the plugin build that ships it.
     mapAccount: options.mapAccount ? String(options.mapAccount) : null,
+    // Rows split by person must never share a file with rows that are not.
+    ...(options.groupByPerson === true && { groupByPerson: true }),
   })
   if (input === undefined)
     throw new ClaustrumConsumerError(
@@ -548,6 +557,7 @@ export class ClaustrumDiscoveryHub {
       'pollIntervalMs',
       'routePrefix',
       'mapAccount',
+      'groupByPerson',
       'sameAccount',
     ])
       if (owned in options)
@@ -585,6 +595,7 @@ export class ClaustrumDiscoveryHub {
         routePrefix: this.#options.routePrefix,
       }),
       ...(this.#options.mapAccount && { mapAccount: this.#options.mapAccount }),
+      ...(this.#options.groupByPerson === true && { groupByPerson: true }),
       ...(this.#options.sameAccount && {
         sameAccount: this.#options.sameAccount,
       }),

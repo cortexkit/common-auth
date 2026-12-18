@@ -2,6 +2,7 @@
 // refresh for several provider consumers, each with its own roster. Every
 // test here runs in one process against a fake vault client.
 import { expect, spyOn } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import * as fsPromises from 'node:fs/promises'
 import {
@@ -2208,6 +2209,49 @@ test('hub keys: the roster directory is the host generation plus a fingerprint o
     expect(thrown(() => build({ classifierInput }))).toMatchObject({
       kind: 'invalid-state',
     })
+})
+
+test('hub keys: per-person grouping is part of the roster key only when on, so hubs grouping differently never share a roster file', async () => {
+  const dir = await tempDir('claustrum-hub-person-keys-')
+  const tokenPath = await writeToken(dir)
+  const build = (options: Partial<ClaustrumDiscoveryHubOptions> = {}) => {
+    const hub = new ClaustrumDiscoveryHub({
+      stateDir: dir,
+      hostGeneration: 'opencode2',
+      classifierInput: CLASSIFIER_INPUT,
+      members: MEMBERS,
+      tokenPath,
+      family: hubFamily,
+      connect: () => Promise.reject(new Error('never connects')),
+      ...options,
+    })
+    cleanups.push(() => hub.dispose())
+    return hub
+  }
+  const plain = build()
+  // The key a hub without the option has always had: sha256 of the canonical
+  // projection inputs, unchanged by the option's existence.
+  const canonical = `{"classifier":${JSON.stringify({
+    classifier: CLASSIFIER_INPUT.classifier,
+    providers: CLASSIFIER_INPUT.providers.map((provider) => ({
+      id: provider.id,
+      integration: provider.integration,
+    })),
+    version: CLASSIFIER_INPUT.version,
+  })},"format":1,"mapAccount":null,"members":${JSON.stringify(
+    [...MEMBERS].sort(),
+  )},"routePrefix":"vault:"}`
+  expect(rosterKey(plain)).toBe(
+    createHash('sha256').update(canonical).digest('hex').slice(0, 16),
+  )
+  expect(rosterKey(build({ groupByPerson: false }))).toBe(rosterKey(plain))
+  const byPerson = build({ groupByPerson: true })
+  expect(rosterKey(byPerson)).not.toBe(rosterKey(plain))
+  expect(byPerson.rosterPath('alpha')).not.toBe(plain.rosterPath('alpha'))
+  // A member cannot change what the hub's key says about its projection.
+  expect(
+    thrown(() => plain.member('alpha', { groupByPerson: true } as never)),
+  ).toMatchObject({ kind: 'wrong-consumer' })
 })
 
 test('hub keys: every lock of a member roster stays inside its key directory', async () => {

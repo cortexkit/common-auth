@@ -56,6 +56,12 @@ export interface VaultRosterRow {
   credentialId: string
   credentialType: VaultCredentialType
   accountIdentity?: string
+  /**
+   * The person whose seat this row is, written only under per-person grouping
+   * (`ProjectionOptions.groupByPerson`) when the row's members name exactly
+   * one person. Several rows can then share one `accountIdentity`.
+   */
+  personId?: string
   /** Other credential ids logged into the same provider account. */
   aliases?: string[]
   state: string
@@ -90,6 +96,15 @@ export interface VaultRosterFile {
   complete: boolean
   /** The unusable records of an incomplete reply: a safe id and a fixed reason. */
   rejected?: SkippedVaultRecord[]
+  /**
+   * Per-person grouping only: credential ids, sorted, of sign-ins listed in an
+   * account that holds two or more known people while the vault has not yet
+   * named their own person. Each could be any of those seats, so it joins no
+   * row and never routes; it joins its person's row on the first projection
+   * after the vault names that person. A plugin can show these as waiting for
+   * the vault to identify the sign-in.
+   */
+  heldUntilPersonKnown?: string[]
   /** Opaque limits data; roster-only writers preserve even newer schemas. */
   limits?: unknown
   rows: VaultRosterRow[]
@@ -113,6 +128,12 @@ export interface ProjectionOptions {
    * seed is ever projected, so a seed cannot make an account routable.
    */
   seed?: VaultRosterSeed
+  /**
+   * Split one provider account into one row per person signed in to it (two
+   * seats of one ChatGPT Business workspace). Off by default, and then the
+   * projection is exactly as without it. See `projectVaultRoster`.
+   */
+  groupByPerson?: boolean
 }
 
 /** The preferences one roster file can pass to a first projection elsewhere. */
@@ -185,8 +206,127 @@ function groupKey(member: Member): string {
     : `credential:${member.credential.credentialId}`
 }
 
+/**
+ * The key of one person's group inside an account group. It never takes the
+ * `identity:` or `credential:` form, and the JSON array keeps the person id
+ * apart from the account key, so no person id can spell another group's key.
+ */
+function personGroupKey(accountKey: string, personId: string): string {
+  return `person:${JSON.stringify([accountKey, personId])}`
+}
+
+/**
+ * Per-person grouping. An account group whose members name two or more
+ * distinct people becomes one group per person; a member that names no person
+ * could be any of them, so it is held out of every group. An account group
+ * naming exactly one person keeps its members that name none, as before, and
+ * records that person. Returns each grouped person by group key, and the held
+ * credential ids.
+ */
+function splitByPerson(groups: Map<string, Member[]>): {
+  persons: Map<string, string>
+  held: string[]
+} {
+  const persons = new Map<string, string>()
+  const held: string[] = []
+  for (const [key, group] of [...groups]) {
+    // A record with no account at all has nothing to share with a seat.
+    if (group[0]?.identity === undefined) continue
+    const people = new Set(
+      group.flatMap((member) =>
+        member.credential.personId === undefined
+          ? []
+          : [member.credential.personId],
+      ),
+    )
+    const [only] = people
+    if (people.size === 1 && only !== undefined) persons.set(key, only)
+    if (people.size < 2) continue
+    groups.delete(key)
+    for (const member of group) {
+      const person = member.credential.personId
+      if (person === undefined) {
+        held.push(member.credential.credentialId)
+        continue
+      }
+      const personKey = personGroupKey(key, person)
+      const personGroup = groups.get(personKey) ?? []
+      personGroup.push(member)
+      groups.set(personKey, personGroup)
+      persons.set(personKey, person)
+    }
+  }
+  return {
+    persons,
+    held: held.sort((left, right) => left.localeCompare(right)),
+  }
+}
+
 function memberIds(row: VaultRosterRow): string[] {
   return [row.credentialId, ...(row.aliases ?? [])]
+}
+
+/**
+ * Per-person grouping: which previous row each group keeps (its route id,
+ * position and quota). Each group lists the rows it may keep, best first;
+ * every group's first choice is settled before any group's second, so a
+ * person's group never loses its own row to another seat's weaker claim
+ * (one listed earlier that only shares an alias with it). A group with a
+ * person never keeps a row of another person. A group without a person
+ * matches as without per-person grouping.
+ */
+function assignPreviousRows(
+  previousRows: readonly VaultRosterRow[],
+  groups: readonly { key: string; ordered: readonly Member[] }[],
+  persons: ReadonlyMap<string, string>,
+): Map<string, VaultRosterRow> {
+  const plans = groups.map(({ key, ordered }) => {
+    const identity = ordered[0]?.identity
+    const person = persons.get(key)
+    const members = new Set(
+      ordered.map((entry) => entry.credential.credentialId),
+    )
+    const hasMember = (row: VaultRosterRow) =>
+      memberIds(row).some((id) => members.has(id))
+    const anonymous = (row: VaultRosterRow) =>
+      row.accountIdentity === undefined && hasMember(row)
+    const exact = (row: VaultRosterRow) =>
+      identity !== undefined && row.accountIdentity === identity
+    const own = (row: VaultRosterRow) => exact(row) && row.personId === person
+    const shared = (row: VaultRosterRow) =>
+      exact(row) && row.personId === undefined
+    const choices: Array<(row: VaultRosterRow) => boolean> =
+      identity === undefined
+        ? [anonymous]
+        : person === undefined
+          ? [(row) => exact(row) && hasMember(row), exact, anonymous]
+          : [
+              (row) => own(row) && hasMember(row),
+              own,
+              // The account's row from before it split: the seat whose
+              // credential served it keeps it before one that was an alias.
+              (row) => shared(row) && members.has(row.credentialId),
+              (row) => shared(row) && hasMember(row),
+              shared,
+              anonymous,
+            ]
+    return { key, choices }
+  })
+  const assigned = new Map<string, VaultRosterRow>()
+  const kept = new Set<VaultRosterRow>()
+  const depth = Math.max(0, ...plans.map((plan) => plan.choices.length))
+  for (let level = 0; level < depth; level++)
+    for (const { key, choices } of plans) {
+      const choice = choices[level]
+      if (!choice || assigned.has(key)) continue
+      const row = previousRows.find(
+        (entry) => !kept.has(entry) && choice(entry),
+      )
+      if (!row) continue
+      assigned.set(key, row)
+      kept.add(row)
+    }
+  return assigned
 }
 
 /**
@@ -205,6 +345,16 @@ function memberIds(row: VaultRosterRow): string[] {
  * and could be any of them) is kept, as an alias of its live account or as a
  * `stale` row. A missing account is removed only when none of its members
  * could be one of the rejected records.
+ *
+ * With `groupByPerson`, an account whose listed records name two or more
+ * distinct people (seats of one ChatGPT Business workspace) projects one row
+ * per person, each carrying `personId`. A record of that account that names
+ * no person is held: it joins no row, never routes, and is listed in
+ * `heldUntilPersonKnown` until the vault names its person. An account naming
+ * at most one person groups exactly as without the option (its row carries
+ * that one person, if any). A person's row keeps the previous row of the same
+ * person, else a previous row of that account that named no person, and never
+ * another person's row. Served-identity checks still compare the account.
  */
 export function projectVaultRoster(
   previous: VaultRosterFile | undefined,
@@ -257,6 +407,9 @@ export function projectVaultRoster(
     group.push(member)
     groups.set(key, group)
   }
+  const { persons, held } = options.groupByPerson
+    ? splitByPerson(groups)
+    : { persons: new Map<string, string>(), held: [] }
 
   const used = new Set<VaultRosterRow>()
   const taken = new Set<string>(reserved)
@@ -264,11 +417,19 @@ export function projectVaultRoster(
 
   const byId = (left: Member, right: Member) =>
     left.credential.credentialId.localeCompare(right.credential.credentialId)
-  const sortedGroups = [...groups.values()]
-    .map((group) => group.toSorted(byId))
-    .sort((left, right) => (left[0] && right[0] ? byId(left[0], right[0]) : 0))
-  for (const ordered of sortedGroups) {
+  const sortedGroups = [...groups.entries()]
+    .map(([key, group]) => ({ key, ordered: group.toSorted(byId) }))
+    .sort((left, right) =>
+      left.ordered[0] && right.ordered[0]
+        ? byId(left.ordered[0], right.ordered[0])
+        : 0,
+    )
+  const preassigned = options.groupByPerson
+    ? assignPreviousRows(previousRows, sortedGroups, persons)
+    : undefined
+  for (const { key, ordered } of sortedGroups) {
     const identity = ordered[0]?.identity
+    const person = persons.get(key)
     const active = ordered.filter(
       (entry) => entry.credential.state === 'active',
     )
@@ -287,15 +448,18 @@ export function projectVaultRoster(
     // position and quota rather than inheriting them from the anonymous row.
     const exact = (row: VaultRosterRow) =>
       available(row) && row.accountIdentity === identity
-    const existing =
-      (identity === undefined
-        ? undefined
-        : (previousRows.find((row) => exact(row) && hasMember(row)) ??
-          previousRows.find(exact))) ??
-      previousRows.find(
-        (row) =>
-          available(row) && row.accountIdentity === undefined && hasMember(row),
-      )
+    const existing = preassigned
+      ? preassigned.get(key)
+      : ((identity === undefined
+          ? undefined
+          : (previousRows.find((row) => exact(row) && hasMember(row)) ??
+            previousRows.find(exact))) ??
+        previousRows.find(
+          (row) =>
+            available(row) &&
+            row.accountIdentity === undefined &&
+            hasMember(row),
+        ))
     const chosen =
       choices.find(
         (entry) => entry.credential.credentialId === existing?.credentialId,
@@ -330,6 +494,7 @@ export function projectVaultRoster(
         credentialId: representative.credentialId,
         credentialType: representative.credentialType,
         ...(identity !== undefined && { accountIdentity: identity }),
+        ...(person !== undefined && { personId: person }),
         ...(aliases.length && { aliases }),
         state: representative.state,
         label: mapped.label?.trim() || defaultLabel(representative),
@@ -340,7 +505,7 @@ export function projectVaultRoster(
           orgName: representative.orgName,
         }),
         enabled: ![representative.credentialId, ...aliases].some((id) =>
-          isDeclined(declined, id, identity),
+          isDeclined(declined, id, identity, person),
         ),
         addedAt: existing?.addedAt ?? now,
         ...(existing?.quota !== undefined && { quota: existing.quota }),
@@ -397,6 +562,7 @@ export function projectVaultRoster(
         reason: record.reason,
       })),
     }),
+    ...(held.length > 0 && { heldUntilPersonKnown: held }),
     rows: projected.map((entry) => entry.row),
     declined,
   }
@@ -427,6 +593,12 @@ function optionalString(value: unknown): boolean {
   return value === undefined || typeof value === 'string'
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === 'string')
+  )
+}
+
 function decodeRow(value: unknown): VaultRosterRow | undefined {
   const quota = isRecord(value) ? decodeQuotaMap(value.quota) : undefined
   if (
@@ -439,6 +611,7 @@ function decodeRow(value: unknown): VaultRosterRow | undefined {
     typeof value.enabled !== 'boolean' ||
     typeof value.addedAt !== 'number' ||
     !optionalString(value.accountIdentity) ||
+    !optionalString(value.personId) ||
     !optionalString(value.email) ||
     !optionalString(value.orgName) ||
     (value.aliases !== undefined &&
@@ -486,7 +659,9 @@ function decodeRoster(value: unknown): VaultRosterFile {
     !Array.isArray(value.rows) ||
     !Array.isArray(value.declined) ||
     (value.complete !== undefined && typeof value.complete !== 'boolean') ||
-    (value.rejected !== undefined && !decodeRejected(value.rejected))
+    (value.rejected !== undefined && !decodeRejected(value.rejected)) ||
+    (value.heldUntilPersonKnown !== undefined &&
+      !isStringArray(value.heldUntilPersonKnown))
   )
     throw new ClaustrumConsumerError(
       'invalid-state',
@@ -507,7 +682,8 @@ function decodeRoster(value: unknown): VaultRosterFile {
     if (
       !isRecord(entry) ||
       typeof entry.credentialId !== 'string' ||
-      !optionalString(entry.accountIdentity)
+      !optionalString(entry.accountIdentity) ||
+      !optionalString(entry.personId)
     )
       throw new ClaustrumConsumerError(
         'invalid-state',
@@ -523,6 +699,9 @@ function decodeRoster(value: unknown): VaultRosterFile {
     // that was used whole, so it reads as complete.
     complete: value.complete !== false,
     ...(rejected && { rejected }),
+    ...(isStringArray(value.heldUntilPersonKnown) && {
+      heldUntilPersonKnown: value.heldUntilPersonKnown,
+    }),
     ...(value.limits !== undefined && { limits: value.limits }),
     rows,
     declined,
@@ -731,6 +910,7 @@ export function declineVaultRoute(path: string, routeId: string) {
       current.declined,
       row.credentialId,
       row.accountIdentity,
+      row.personId,
     )
     return {
       next: {
@@ -761,6 +941,7 @@ export function acceptVaultRoute(path: string, routeId: string) {
           current.declined,
           memberIds(row),
           row.accountIdentity,
+          row.personId,
         ),
         rows: current.rows.map((entry) =>
           entry === row ? { ...entry, enabled: true } : entry,

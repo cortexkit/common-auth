@@ -101,6 +101,23 @@ export interface ClaustrumConsumerOptions<Q = QuotaObservation>
   reservedRouteIds?: () => Iterable<string>
   routePrefix?: string
   mapAccount?: AccountMapper
+  /**
+   * Treat each person signed in to one provider account as their own account:
+   * the seats of one ChatGPT Business workspace share an `accountIdentity`,
+   * and only the vault's `personId` tells them apart. Off by default; then
+   * grouping, the roster file and every check are exactly as before.
+   *
+   * When on, an account whose sign-ins name two or more distinct people gets
+   * one route per person, each row carrying `personId`. A sign-in in such an
+   * account whose person the vault has not named yet could be any seat, so it
+   * never routes and is listed in the roster's `heldUntilPersonKnown` until
+   * its person is known. An account naming at most one person is grouped as
+   * before. A decline then covers only the declined seat's person, and insula
+   * readings match the route's person (see `insula`). Served-identity checks
+   * (fresh authorization, the 401 retry, `sameAccount`) still compare the
+   * account, not the person.
+   */
+  groupByPerson?: boolean
   parseIdentity?: IdentityParser
   /**
    * Synchronous, pure, and no I/O. Compares unequal identities for a fresh
@@ -560,6 +577,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           reservedRouteIds: new Set(this.#options.reservedRouteIds?.() ?? []),
           routePrefix: this.#options.routePrefix,
           mapAccount: this.#options.mapAccount,
+          ...(this.#options.groupByPerson && { groupByPerson: true }),
           now: (this.#options.now ?? Date.now)(),
         }),
       })
@@ -969,6 +987,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         reservedRouteIds: new Set(this.#options.reservedRouteIds?.() ?? []),
         routePrefix: this.#options.routePrefix,
         mapAccount: this.#options.mapAccount,
+        ...(this.#options.groupByPerson && { groupByPerson: true }),
         now: (this.#options.now ?? Date.now)(),
       }),
       onError: (error) => {

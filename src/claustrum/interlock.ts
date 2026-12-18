@@ -10,44 +10,71 @@
  * policy. While either side's account is unknown the entry falls back to the
  * credential id, so an adapter that makes no identity claim cannot slip past
  * it. Never keyed on the record version, so a token refresh cannot lift it.
+ *
+ * Under per-person grouping (`groupByPerson`) one workspace account can hold
+ * several people's seats, each its own route. A decline made there records
+ * the declined route's person, and then matches only that person's seat. An
+ * entry without a person (written before per-person grouping, or for a route
+ * whose person was not known) still covers the whole account, and a row whose
+ * person is not known is matched by every entry of its account, so a seat the
+ * vault has not identified yet cannot slip past a decline either.
  */
 export interface DeclinedAccount {
   readonly credentialId: string
   readonly accountIdentity?: string
+  /** The declined seat's person; written only under per-person grouping. */
+  readonly personId?: string
 }
 
 function matches(
   entry: DeclinedAccount,
   credentialId: string,
   accountIdentity: string | undefined,
+  personId: string | undefined,
 ): boolean {
   if (entry.accountIdentity !== undefined && accountIdentity !== undefined)
-    return entry.accountIdentity === accountIdentity
+    return (
+      entry.accountIdentity === accountIdentity &&
+      (personId === undefined ||
+        entry.personId === undefined ||
+        entry.personId === personId)
+    )
   return entry.credentialId === credentialId
 }
 
+/**
+ * `personId` is the row's person under per-person grouping; callers that do
+ * not group by person leave it undefined, which matches exactly as before.
+ */
 export function isDeclined(
   entries: readonly DeclinedAccount[],
   credentialId: string,
   accountIdentity?: string,
+  personId?: string,
 ): boolean {
-  return entries.some((entry) => matches(entry, credentialId, accountIdentity))
+  return entries.some((entry) =>
+    matches(entry, credentialId, accountIdentity, personId),
+  )
 }
 
 export function declineAccount(
   entries: readonly DeclinedAccount[],
   credentialId: string,
   accountIdentity?: string,
+  personId?: string,
 ): DeclinedAccount[] {
   const entry: DeclinedAccount = {
     credentialId,
     ...(accountIdentity !== undefined && { accountIdentity }),
+    ...(accountIdentity !== undefined &&
+      personId !== undefined && { personId }),
   }
   return [
     ...entries.filter(
       (existing) =>
-        existing.credentialId !== credentialId ||
-        existing.accountIdentity !== accountIdentity,
+        existing.credentialId !== entry.credentialId ||
+        existing.accountIdentity !== entry.accountIdentity ||
+        existing.personId !== entry.personId,
     ),
     entry,
   ]
@@ -58,14 +85,19 @@ export function declineAccount(
  * representative and its aliases) under the row's account. An entry for a
  * different known account is left alone even when it names one of these
  * credential ids, so accepting a replacement never re-enables the account the
- * user declined.
+ * user declined. Under per-person grouping `personId` is the row's person:
+ * an entry for another person of the same account is left alone too.
  */
 export function acceptAccount(
   entries: readonly DeclinedAccount[],
   credentialIds: readonly string[],
   accountIdentity?: string,
+  personId?: string,
 ): DeclinedAccount[] {
   return entries.filter(
-    (entry) => !credentialIds.some((id) => matches(entry, id, accountIdentity)),
+    (entry) =>
+      !credentialIds.some((id) =>
+        matches(entry, id, accountIdentity, personId),
+      ),
   )
 }
