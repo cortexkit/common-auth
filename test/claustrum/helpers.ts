@@ -175,9 +175,8 @@ export const claustrumClientVersion = await (async () => {
   }
 })()
 
-const [clientMajor = 0, clientMinor = 0] = claustrumClientVersion
-  .split('.')
-  .map(Number)
+const [clientMajor = 0, clientMinor = 0, clientPatch = 0] =
+  claustrumClientVersion.split('.').map(Number)
 
 /**
  * Whether the installed client decodes `listScoped`'s grant fields, added in
@@ -187,6 +186,16 @@ export const clientDecodesGrants = clientMajor > 0 || clientMinor >= 10
 
 /** Whether the installed client treats protocol failures as definitive (0.13+). */
 export const clientKeepsDefinitiveErrors = clientMajor > 0 || clientMinor >= 13
+
+/**
+ * Whether the installed client decodes the vault's `person_id` on inventory
+ * rows and served replies (0.27.2+). Older clients drop it, so every sign-in
+ * reads as having no known person.
+ */
+export const clientDecodesPersonId =
+  clientMajor > 0 ||
+  clientMinor > 27 ||
+  (clientMinor === 27 && clientPatch >= 2)
 
 /**
  * Timers the consumer arms are recorded and fired by the test, so polling

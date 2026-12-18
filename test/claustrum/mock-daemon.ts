@@ -79,6 +79,8 @@ export interface MockCredential {
   refuse?: string
   /** Served identity when it differs from the listed one; null omits it. */
   served_account_id?: string | null
+  /** The person the served reply names, as `person_id`; omitted when unset. */
+  served_person_id?: string
 }
 
 /**
@@ -372,6 +374,9 @@ export async function startMockDaemon(input: {
           payload: Array.from(new TextEncoder().encode(credential.payload)),
           credential_id: id,
           ...(served !== undefined && { account_id: served }),
+          ...(credential.served_person_id !== undefined && {
+            person_id: credential.served_person_id,
+          }),
           ...(credential.project_id !== undefined && {
             project_id: credential.project_id,
           }),

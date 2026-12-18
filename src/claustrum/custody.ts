@@ -115,6 +115,12 @@ export interface VaultRowFacts {
   readonly refreshAdapter?: string
   readonly providerIds?: readonly string[]
   readonly categories: readonly string[]
+  /**
+   * The person signed in on this record, when the vault knows it (one
+   * ChatGPT Business workspace can hold several people's seats). Absent means
+   * not known yet, never "the same person as another record".
+   */
+  readonly personId?: string
 }
 
 /** A policy that partitions one category without requiring one OAuth adapter. */
@@ -143,6 +149,14 @@ export interface VaultCredential {
    * claims one. Absent means the adapter makes no claim, not a mismatch.
    */
   readonly accountIdentity?: string
+  /**
+   * The person signed in on this record, when the vault knows it. Several
+   * people's seats can share one `accountIdentity` (a ChatGPT Business
+   * workspace). Absent means not known yet, never "the same person"; the vault
+   * learns it the next time it reads the record's token, and rows served from
+   * another computer's vault never carry it.
+   */
+  readonly personId?: string
   readonly state: string
   readonly email?: string
   readonly orgName?: string
@@ -284,6 +298,13 @@ export interface ClaustrumScopedAttempt {
    * in from the roster or from a token parse.
    */
   readonly assertedAccountIdentity?: string
+  /**
+   * The person the vault itself put in the served reply, if any (one seat of
+   * a shared workspace account). Never filled in from the roster or a token
+   * parse, and never compared by the served-identity checks, which compare
+   * the account. Used to match insula readings under per-person grouping.
+   */
+  readonly assertedPersonId?: string
   /**
    * The non-secret Google Cloud project id the vault served in get_scoped for
    * this attempt, if any. Never filled in from list_scoped, the roster or a
@@ -560,12 +581,14 @@ function credentialTypeOf(
       default:
         return { kind: 'refused', code: 'unknown-auth-method' }
     }
+    const personId = personIdOf(row)
     const facts: VaultRowFacts = {
       credentialId: row.id,
       credentialType: type,
       categories: row.categories,
       refreshAdapter: row.refreshAdapter,
       ...metadata,
+      ...(personId !== undefined && { personId }),
     }
     if (facts.providerIds === undefined)
       return { kind: 'refused', code: 'unmapped' }
@@ -622,6 +645,17 @@ function rowFactsOf(
     providerIds: includeProviderIds ? metadata.providerIds : undefined,
     authMethod: metadata.authMethod,
   }
+}
+
+/**
+ * The person a vault row or served reply names, or undefined when it names
+ * none. Clients before 0.27.2 never decode one; a blank value is treated as
+ * not known rather than as a person, since the vault never sends an empty
+ * person id.
+ */
+function personIdOf(value: object): string | undefined {
+  const personId = (value as { readonly personId?: unknown }).personId
+  return typeof personId === 'string' && personId.trim() ? personId : undefined
 }
 
 function isVaultConditionReason(
@@ -1145,6 +1179,7 @@ export class ClaustrumScopedCustody {
         continue
       }
       const condition = vaultConditionOf(row)
+      const personId = personIdOf(row)
       credentials.push(
         Object.freeze({
           credentialId: row.id,
@@ -1153,6 +1188,7 @@ export class ClaustrumScopedCustody {
           ...(row.accountId !== undefined && {
             accountIdentity: row.accountId,
           }),
+          ...(personId !== undefined && { personId }),
           state: row.state,
           ...(row.email !== undefined && { email: row.email }),
           ...(row.orgName !== undefined && { orgName: row.orgName }),
@@ -1780,6 +1816,7 @@ export class ClaustrumScopedCustody {
     const assertedIdentity = served.accountId?.trim()
       ? served.accountId
       : undefined
+    const assertedPersonId = personIdOf(served)
     if (
       this.#requireAssertion &&
       (served.credentialId === undefined || assertedIdentity === undefined)
@@ -1851,6 +1888,7 @@ export class ClaustrumScopedCustody {
           ...(assertedIdentity !== undefined && {
             assertedAccountIdentity: assertedIdentity,
           }),
+          ...(assertedPersonId !== undefined && { assertedPersonId }),
           ...(served.projectId !== undefined && {
             projectId: served.projectId,
           }),
