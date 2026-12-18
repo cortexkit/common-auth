@@ -1566,6 +1566,13 @@ export type VaultPrimary =
  * complete (defaults to the reply having no unusable records; pass the
  * roster's `complete` or false to override), the previous verified binding
  * and, on the request path, the account the chosen request expects.
+ *
+ * With `groupByPerson` (pass the value the plugin's consumer uses), an
+ * account whose records name two or more distinct people is several seats,
+ * and the fallback stays inside the primary record's own person: serving it
+ * with another seat's credential would spend that person's allowance under
+ * main's route. A record naming no person beside them could be any seat, so
+ * it is never a fallback, and a primary record naming no person has none.
  */
 export function resolveVaultPrimary(input: {
   inventory: VaultInventory
@@ -1574,6 +1581,7 @@ export function resolveVaultPrimary(input: {
   expectedAccountIdentity?: string
   primaryCredentialId: string
   routeId: string
+  groupByPerson?: boolean
 }): VaultPrimary {
   const { inventory, previous } = input
   const unavailable = (
@@ -1607,14 +1615,29 @@ export function resolveVaultPrimary(input: {
     input.expectedAccountIdentity !== identity
   )
     return unavailable('identity-changed')
+  const account = inventory.credentials.filter(
+    (credential) => credential.accountIdentity === identity,
+  )
+  const people = new Set(
+    account.flatMap((credential) =>
+      credential.personId === undefined ? [] : [credential.personId],
+    ),
+  )
+  // The same group `projectVaultRoster` puts the record in: the whole account
+  // unless per-person grouping splits it into seats.
+  const sameGroup =
+    input.groupByPerson && people.size >= 2
+      ? (credential: VaultCredential) =>
+          record.personId !== undefined &&
+          credential.personId === record.personId
+      : () => true
   const representative =
     record.state === 'active'
       ? record
-      : (inventory.credentials
+      : (account
           .filter(
             (credential) =>
-              credential.accountIdentity === identity &&
-              credential.state === 'active',
+              credential.state === 'active' && sameGroup(credential),
           )
           .toSorted((left, right) =>
             left.credentialId.localeCompare(right.credentialId),

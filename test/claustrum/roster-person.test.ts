@@ -7,6 +7,7 @@ import {
   projectVaultRoster,
   readVaultRoster,
   refreshVaultRoster,
+  resolveVaultPrimary,
   type VaultCredential,
   type VaultInventory,
   type VaultRosterFile,
@@ -392,4 +393,39 @@ test('without per-person grouping, Claude rows that carry a person write the sam
       { credentialId: 'oauth:anthropic:team', accountIdentity: 'acct-2:org-1' },
     ],
   })
+})
+
+test('per person: a main seat whose record is not active is never served by another seat of its workspace', () => {
+  const primary = (
+    credentials: readonly VaultCredential[],
+    groupByPerson?: boolean,
+  ) =>
+    resolveVaultPrimary({
+      inventory: list(credentials),
+      primaryCredentialId: 'chatgpt:openai:seat-a',
+      routeId: 'main',
+      ...(groupByPerson !== undefined && { groupByPerson }),
+    })
+  const servedBy = (result: ReturnType<typeof primary>) =>
+    result.status === 'ready' ? result.binding.credentialId : result.status
+  const inactiveA = { ...seatA, state: 'expired' }
+  // seat-b is another person's seat: spending it under seat-a's route would
+  // use the wrong allowance, so seat-a keeps its own record.
+  expect(servedBy(primary([inactiveA, seatB], true))).toBe(
+    'chatgpt:openai:seat-a',
+  )
+  // A sign-in with no known person beside two known people could be anyone.
+  expect(servedBy(primary([inactiveA, seatB, seatC], true))).toBe(
+    'chatgpt:openai:seat-a',
+  )
+  // Another credential of seat-a's own person still may serve it.
+  expect(
+    servedBy(primary([inactiveA, seatB, seat('seat-a2', 'user-a')], true)),
+  ).toBe('chatgpt:openai:seat-a2')
+  // With at most one known person the account is one group, as before.
+  expect(servedBy(primary([inactiveA, seatC], true))).toBe(
+    'chatgpt:openai:seat-c',
+  )
+  // Without the option the fallback is unchanged.
+  expect(servedBy(primary([inactiveA, seatB]))).toBe('chatgpt:openai:seat-b')
 })
