@@ -7,7 +7,7 @@ const SECRET_KEY_EXACT =
   /^(authorization|x-api-key|cookie|set-cookie|refresh|access|token)$/i
 const TOKEN_VALUE =
   /\b(Bearer\s+[\w.-]+|sk-[\w-]+|eyJ[\w.-]+)\b|ckh_[A-Za-z0-9_-]{20,}/g
-const MASK = '***REDACTED***'
+export const MASK = '***REDACTED***'
 // How many errors deep a cause chain is followed. A chain this long is
 // already unreadable in a log line, and an unbounded one (each cause a fresh
 // object, so the cycle check never trips) must not grow the line forever.

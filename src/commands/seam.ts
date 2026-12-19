@@ -10,6 +10,7 @@
 // the library or the plugin wrote for the user.
 
 import { createRedactor, type RedactionOptions } from '../logger/index.js'
+import { MASK } from '../logger/redact.js'
 import { type PoolFailureKind, PoolOperationError } from '../store/index.js'
 import type {
   ActionDefinition,
@@ -33,33 +34,107 @@ export interface SeamLogger {
   warn(message: string, data?: unknown): void
 }
 
-/** Masks the secret-shaped parts of one string. */
-export type TextRedactor = (text: string) => string
+/**
+ * Masks the secret-shaped parts of one string. `publicValues` names exact
+ * strings the caller vouches are public handles (an enrollment request id,
+ * say). The hex-run rule leaves such a value unmasked only when it is one
+ * whole run of 32 or more hex digits, is not 64 digits long (the shape of a
+ * request secret), and no other rule would mask it; every other rule still
+ * applies to it. Without `publicValues` the output is unchanged.
+ */
+export type TextRedactor = (
+  text: string,
+  publicValues?: readonly string[],
+) => string
+
+/**
+ * A value assigned to a secret-named field (`client_secret=…`,
+ * `"api_key": "…"`, `Authorization: …`).
+ */
+const SECRET_FIELD_VALUE =
+  /\b[\w-]*(?:secret|token|password|passwd|api[_-]?key|authorization|verifier)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic)\s+)?[^\s"'&,;}]+/gi
+
+/** A run of 32 or more hex digits, the shape of a minted request secret. */
+const HEX_RUN = /\b[0-9a-fA-F]{32,}\b/g
 
 /**
  * Secret shapes the seam masks on top of the logger's (bearer tokens, `sk-`
- * keys, JWTs, vault host tokens): a value assigned to a secret-named field
- * (`client_secret=…`, `"api_key": "…"`, `Authorization: …`), and a run of 32
- * or more hex digits, the shape of a minted request secret. A plugin adds its
+ * keys, JWTs, vault host tokens), in this order. A plugin adds its
  * provider's key shapes through `RedactionOptions.extraValuePatterns`.
  */
-const SEAM_VALUE_PATTERNS: readonly RegExp[] = [
-  /\b[\w-]*(?:secret|token|password|passwd|api[_-]?key|authorization|verifier)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic)\s+)?[^\s"'&,;}]+/gi,
-  /\b[0-9a-fA-F]{32,}\b/g,
-]
+const SEAM_VALUE_PATTERNS: readonly RegExp[] = [SECRET_FIELD_VALUE, HEX_RUN]
+
+/** A whole value made of hex digits only, long enough for the hex-run rule. */
+const WHOLE_HEX_RUN = /^[0-9a-fA-F]{32,}$/
+
+/**
+ * The exact length of an enrollment request secret (64 hex digits). A value
+ * of this length is never spared, even when a caller names it as public.
+ */
+const REQUEST_SECRET_LENGTH = 64
+
+/** A copy of `pattern` that replaces every match, as the logger compiles it. */
+function replacingAll(pattern: RegExp): RegExp {
+  return new RegExp(
+    pattern.source,
+    pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`,
+  )
+}
 
 /** The string redactor for text crossing the seam. */
 export function createTextRedactor(
   options: RedactionOptions = {},
 ): TextRedactor {
+  const extras = options.extraValuePatterns ?? []
   const { redactStrings } = createRedactor({
     ...options,
-    extraValuePatterns: [
-      ...SEAM_VALUE_PATTERNS,
-      ...(options.extraValuePatterns ?? []),
-    ],
+    extraValuePatterns: [...SEAM_VALUE_PATTERNS, ...extras],
   })
-  return (text) => redactStrings(text) as string
+  // The same rules split around the hex-run rule, so a text naming public
+  // values is masked in exactly the order `redactStrings` uses: the logger's
+  // token shapes and secret-named fields, then hex runs, then the plugin's.
+  const beforeHex = createRedactor({
+    ...options,
+    extraValuePatterns: [SECRET_FIELD_VALUE],
+  }).redactStrings
+  const afterHex = extras.map(replacingAll)
+  // Every rule except the hex-run one: a value any of them would mask on its
+  // own is token-shaped, so it is never spared.
+  const otherRules = createRedactor({
+    ...options,
+    extraValuePatterns: [SECRET_FIELD_VALUE, ...extras],
+  }).redactStrings
+
+  /**
+   * True when `value` may be spared by the hex-run rule: it is one whole hex
+   * run, it is not the length of a request secret, and no other rule masks
+   * it.
+   */
+  function isPublicHexValue(value: unknown): value is string {
+    return (
+      typeof value === 'string' &&
+      WHOLE_HEX_RUN.test(value) &&
+      value.length !== REQUEST_SECRET_LENGTH &&
+      otherRules(value) === value
+    )
+  }
+
+  return (text, publicValues) => {
+    // `publicValues` may come from plugin code built outside the type
+    // checker, so anything but an array of eligible strings spares nothing.
+    const spared = new Set(
+      Array.isArray(publicValues) ? publicValues.filter(isPublicHexValue) : [],
+    )
+    if (spared.size === 0) return redactStrings(text) as string
+    const hexMasked = (beforeHex(text) as string).replace(
+      replacingAll(HEX_RUN),
+      (run) => (spared.has(run) ? run : MASK),
+    )
+    return afterHex.reduce(
+      (masked, pattern) => masked.replace(pattern, MASK),
+      hexMasked,
+    )
+  }
 }
 
 /**
@@ -183,6 +258,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 interface ScrubReport {
   redact: TextRedactor
+  /** The public values the string at `path` may show; see `TextRedactor`. */
+  publicAt(path: string): readonly string[] | undefined
   /** Paths of the credential-shaped properties dropped. */
   dropped: string[]
   /** Paths of the string values the redactor changed. */
@@ -207,7 +284,7 @@ const CHOICE_DEFAULT =
 function scrub(value: unknown, path: string, report: ScrubReport): unknown {
   if (typeof value === 'string') {
     if (WIRE_STRINGS.some((pattern) => pattern.test(path))) return value
-    const clean = report.redact(value)
+    const clean = report.redact(value, report.publicAt(path))
     if (clean !== value) report.redacted.push(path)
     return clean
   }
@@ -244,9 +321,35 @@ export interface SeamContext {
   redact: TextRedactor
 }
 
-function sealed<T>(payload: T, command: string, seam: SeamContext): T {
+/** Where a payload's strings may name public values; see `TextRedactor`. */
+type PublicValuesAt = (path: string) => readonly string[] | undefined
+
+const SECTION_PATH = /^payload\.menu\.sections\[(\d+)\]\./
+
+/**
+ * The public values each section's content names, for every string the
+ * section shows. They are read here and never projected into the payload.
+ */
+function sectionPublicValues(
+  sections: readonly ResolvedSection[],
+): PublicValuesAt {
+  return (path) => {
+    const index = SECTION_PATH.exec(path)?.[1]
+    return index === undefined
+      ? undefined
+      : sections[Number(index)]?.content.publicValues
+  }
+}
+
+function sealed<T>(
+  payload: T,
+  command: string,
+  seam: SeamContext,
+  publicAt: PublicValuesAt,
+): T {
   const report: ScrubReport = {
     redact: seam.redact,
+    publicAt,
     dropped: [],
     redacted: [],
   }
@@ -401,6 +504,7 @@ export function dialogPayload(
     { command, menu: projectMenu(command, title, sections) },
     command,
     seam,
+    sectionPublicValues(sections),
   )
 }
 
@@ -411,6 +515,8 @@ export interface ApplyOutcome {
   /** Present on every failure. */
   code?: string
   needsConfirmation?: boolean
+  /** Public values `text` may show; see `ActionOutcome.publicValues`. */
+  publicValues?: readonly string[]
 }
 
 export const ACTION_CHANGED: ApplyOutcome = {
@@ -427,6 +533,7 @@ export function applyResult(
   outcome: ApplyOutcome,
   seam: SeamContext,
 ): CommandApplyResult {
+  const inSections = sectionPublicValues(sections)
   return sealed(
     {
       command,
@@ -440,5 +547,7 @@ export function applyResult(
     },
     command,
     seam,
+    (path) =>
+      path === 'payload.text' ? outcome.publicValues : inSections(path),
   )
 }

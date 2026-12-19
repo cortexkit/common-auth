@@ -399,6 +399,9 @@ export function createCommandMenu(options: CommandMenuOptions): CommandMenu {
                 ok: result.ok,
                 text: result.text,
                 ...(result.ok ? {} : { code: result.code ?? 'refused' }),
+                ...(result.publicValues !== undefined
+                  ? { publicValues: result.publicValues }
+                  : {}),
               }
       } catch (error) {
         // The raw text goes only to the log (redacted); the user sees the

@@ -213,6 +213,15 @@ export interface ActionOutcome {
   text: string
   /** The failure's stable code; a failure without one is `refused`. */
   code?: string
+  /**
+   * Exact strings in `text` that are public handles, not secrets (a vault
+   * enrollment request id the user must type into a command, say). The seam
+   * masks any run of 32 or more hex digits; a run listed here is shown in
+   * full instead. Only that rule is lifted: a value of exactly 64 hex digits
+   * (the shape of a request secret), or one any other redaction rule
+   * matches, stays masked. The list is never sent to the host or logged.
+   */
+  publicValues?: readonly string[]
 }
 
 export interface ActionInput {
@@ -261,6 +270,12 @@ export interface SectionContent {
   items?: ItemDefinition[]
   actions?: ActionDefinition[]
   facts?: Record<string, unknown>
+  /**
+   * Exact strings this section shows that are public handles, not secrets;
+   * they apply to every string of the section (lines, items, actions,
+   * facts). See `ActionOutcome.publicValues` for what is and is not spared.
+   */
+  publicValues?: readonly string[]
 }
 
 /** A section a plugin supplies for one of its slots. */
