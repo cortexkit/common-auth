@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { deletingMarkerFixture } from './deleting-marker-fixture.mjs'
+import { startHolder } from './lock-holder.mjs'
 
 const mode = process.argv[2]
 // Keep the Windows branch and backend injection isolated from other suites.
@@ -218,10 +219,6 @@ async function native() {
   assert.equal(process.platform, 'win32')
   await api.securePrivatePath(root, 'directory')
   await api.createPrivateFile(lockPath, heldBytes)
-  let failures = 0
-  let observed
-  let checkedRewrite = false
-  const steps = []
   const replacement = JSON.stringify({
     ownerId: 'successor',
     expiresAt: Date.now() + 30_000,
@@ -232,6 +229,24 @@ async function native() {
   const holderStarted = performance.now()
   const holder = await holdForChange(mode, replacement)
   const holderStartMs = Math.round(performance.now() - holderStarted)
+  try {
+    await contend(holder, replacement, holderStartMs)
+  } finally {
+    // Whatever failed, the holder must be gone before the caller removes the
+    // lock folder: a live holder keeps the lock file open and would turn the
+    // real failure into an unrelated folder-removal error.
+    await holder.kill().catch((error) => {
+      process.exitCode = 1
+      console.error(error.message)
+    })
+  }
+}
+
+async function contend(holder, replacement, holderStartMs) {
+  let failures = 0
+  let observed
+  let checkedRewrite = false
+  const steps = []
   setPrivateFilesBackendForTest({
     ...api,
     readOwnerOnly: async (path) => {
@@ -321,8 +336,8 @@ async function holdForChange(action, replacement) {
       }
     } finally { $file.Dispose() }
   `
-  const child = Bun.spawn(
-    [
+  return startHolder({
+    command: [
       'powershell.exe',
       '-NoLogo',
       '-NoProfile',
@@ -330,58 +345,22 @@ async function holdForChange(action, replacement) {
       '-Command',
       script,
     ],
-    {
-      env: {
-        ...process.env,
-        LOCK_READ_PATH: lockPath,
-        LOCK_READ_ACTION: action,
-        LOCK_READ_BYTES: replacement,
-      },
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
+    env: {
+      ...process.env,
+      LOCK_READ_PATH: lockPath,
+      LOCK_READ_ACTION: action,
+      LOCK_READ_BYTES: replacement,
     },
-  )
-  const stderr = new Response(child.stderr).text()
-  const reader = child.stdout.getReader()
-  const spawned = performance.now()
-  // A timed-out test kills this probe and keeps only what reached stderr, so
-  // say when PowerShell is slow to start; a fast start prints nothing.
-  const slowStart = setTimeout(() => {
-    process.stderr.write(
-      `holder still starting after ${Math.round(performance.now() - spawned)} ms\n`,
-    )
-  }, 2_000)
-  async function line() {
-    let text = ''
-    while (!text.includes('\n')) {
-      const result = await reader.read()
-      if (result.done) {
-        await child.exited
-        assert.fail(`holder exited before its handshake: ${await stderr}`)
-      }
-      text += new TextDecoder().decode(result.value)
-    }
-    return text.trim()
-  }
-  assert.equal(await line(), 'started')
-  clearTimeout(slowStart)
-  let finishing
-  return {
-    async open() {
-      child.stdin.write('open\n')
-      await child.stdin.flush()
-      assert.equal(await line(), 'ready')
+    // The test allows the probe 28 s of its 30 s. A cold PowerShell start on
+    // windows-2022 runners has measured up to about 14 s; once running, the
+    // holder answers `open` and `release` in well under a second. The start,
+    // ready and exit bounds total 26 s, so a holder stuck at any stage fails
+    // here with that stage named, and is killed, before the test gives up.
+    limits: { start: 20_000, ready: 3_000, exit: 3_000, kill: 3_000 },
+    // Each finished stage is noted on stderr, so a probe killed by the test
+    // still shows the last stage it got through.
+    onStage: (stage, ms) => {
+      process.stderr.write(`stage: holder ${stage} after ${ms} ms\n`)
     },
-    finish() {
-      finishing ??= (async () => {
-        child.stdin.write('release\n')
-        await child.stdin.end()
-        assert.equal(await child.exited, 0, await stderr)
-        assert.equal(await stderr, '')
-        reader.releaseLock()
-      })()
-      return finishing
-    },
-  }
+  })
 }

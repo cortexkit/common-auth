@@ -1,21 +1,22 @@
 import { expect, test } from 'bun:test'
+import { runProbe } from './lock-holder.mjs'
 
-async function probe(mode: string) {
-  const child = Bun.spawn(
+// The native probes get 28 s of their 30 s test timeout, so a stuck probe is
+// killed here and reported with its own output instead of being killed by
+// Bun's timeout with its result lost.
+async function probe(mode: string, limitMs = 28_000) {
+  const { exit, timedOut, stdout, stderr } = await runProbe(
     [process.execPath, 'test/fs/changing-lock-read-probe.mjs', mode],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { limitMs },
   )
-  const [stdout, stderr, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
+  if (timedOut)
+    throw new Error(
+      `${mode} probe still running after ${limitMs} ms; killed it\n${stdout}\n${stderr}`,
+    )
   if (exit !== 0) throw new Error(`${mode} failed\n${stdout}\n${stderr}`)
-  // The probe notes a slow PowerShell start on stderr; anything else fails.
+  // The probe notes each finished holder stage on stderr; anything else fails.
   expect(
-    stderr
-      .split('\n')
-      .filter((line) => line && !line.startsWith('holder still starting')),
+    stderr.split('\n').filter((line) => line && !line.startsWith('stage: ')),
   ).toEqual([])
   return JSON.parse(stdout)
 }
