@@ -88,6 +88,10 @@
       "types": "./dist/routing-accessor/index.d.ts",
       "import": "./dist/routing-accessor/index.js"
     },
+    "./catalog-trust": {
+      "types": "./dist/catalog-trust/index.d.ts",
+      "import": "./dist/catalog-trust/index.js"
+    },
     "./commands": {
       "types": "./dist/commands/index.d.ts",
       "import": "./dist/commands/index.js"

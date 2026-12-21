@@ -27,6 +27,7 @@
   "overrides": [
     {
       "includes": [
+        "test/catalog-trust/fixtures/*.json",
         "test/claustrum/fixtures/login-conditions-v1/*.json",
         "test/claustrum/fixtures/insula-person-id-v1/*.json"
       ],

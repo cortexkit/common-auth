@@ -2178,6 +2178,20 @@ through unchanged, not filtered or redacted by this client. Credential
 authorization remains the vault's responsibility, separate from these routing
 outcomes.
 
+### ./catalog-trust
+
+Create one `createCatalogTrustCheck()` per plugin at startup. The check is off
+outside Thalamus: without `CORTEXKIT_MODEL_FACTS_TRUST`, `enabled` is false and
+`check()` allows the request without reading a file. Under Thalamus the check
+reads Model Catalog's trust file and compares its id to the launch id
+(`CORTEXKIT_MODEL_FACTS_TRUST_ID`) when one was supplied.
+
+Await `check()` before every model send, including retries, side requests, keep-warm
+replays and sends on reused connections. Run it before asking routing, reading the
+vault or choosing an account. If the `CatalogTrustResult` has `ok: false`, don't
+send or retry. Surface `result.message`, or throw `new CatalogTrustRefusal(result.reason)`
+where the host expects an error. Quota checks and vault reads are not model sends.
+
 ### ./store
 
 Runtime exports: `openPoolStore(options)`, `PoolOperationError`, `PoolReentryError`, `POOL_LOCK_DEFAULTS`, `POOL_KEY` (`commonAuthPool`), `POOL_ROWS_KEY` (`rows`), `POOL_SCHEMA_VERSION` (1), `LEGACY_STORE_VERSION` (1), `REFRESH_STAMP_TOLERANCE_MS` (300 000), `DUPLICATE_IDENTITY_REASON`, `countUnknownIdentityRows(rows)`, `fingerprintOf(credential)`, `rowLockKey(row)`, `PROVIDER_STATE_KEY` (`commonAuthProviderState`, since 0.6.0), `DECLINE_TRANSITION` (since 0.7.0). Type exports (since 0.7.0 also `RowTransitionOptions`, `RowTransitionResult`, `RowTransitionMutator`; since 0.6.0 also `ProviderStateCodec`, `ProviderStateReplacement`, `ProviderStateDrop`, `ProviderStateMutator`, `UpdateProviderStateResult`, `CredentialWriteInput`): `OpenPoolStoreOptions`, `PoolStore`, `PoolLoad`, `PoolRow`, `PoolCredential`, `OAuthCredential`, `ApiKeyCredential`, `StoredCredential`, `CredentialStampStatus` (since 0.4.3), `QuotaCodec`, `Attribution`, `ReplaceAttribution`, `AddInput`, `AddResult`, `RowOperationOptions`, `ReplaceOptions`, `RowWriteOptions`, `RowToggleOptions`, `RemoveOptions`, `RemoveView`, `RemoveResult`, `FailureHook`, `RefreshOptions`, `RefreshOutcome`, `ProviderRefresh`, `ProviderRefreshResult`, `PullHook`, `PullRequest`, `PullReason`, `PoolLockSpec`, `PoolLockOptions`, `LockEvent`, `WriteStep`, `HoldPoint`, `PoolOperation`, `PoolFailurePhase`, `PoolFailureKind`, `PoolLogger`. Nothing in `/store` reads or writes the host login slot, and no API takes a host-slot adapter or a custody mode.
