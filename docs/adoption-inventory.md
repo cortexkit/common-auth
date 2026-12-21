@@ -2186,7 +2186,9 @@ outside Thalamus: without `CORTEXKIT_MODEL_FACTS_TRUST`, `enabled` is false and
 reads Model Catalog's trust file and compares its id to the launch id
 (`CORTEXKIT_MODEL_FACTS_TRUST_ID`) when one was supplied. Without a launch id the
 program runs on its own model tables, so only a readable withdrawal refuses; a
-missing or unreadable file then allows the request.
+missing or unreadable file then allows the request. Once the check has read a
+withdrawal, it keeps refusing if the file disappears, until a readable verified
+file returns (the hold lasts for the process).
 
 Await `check()` before every model send, including retries, side requests, keep-warm
 replays and sends on reused connections. Run it before asking routing, reading the

@@ -231,3 +231,34 @@ test('the default reader checks a real UTF-8 trust file', async () => {
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test.each([
+  ['with a launch id', verifiedId],
+  ['without a launch id', undefined],
+] as const)(
+  'a seen withdrawal holds when the file disappears, %s, until a verified file returns',
+  async (_label, launchId) => {
+    let time = 0
+    let text: string | undefined = await readFileFixture('withdrawn-file')
+    const readFile = mock(async () => {
+      if (text === undefined)
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      return text
+    })
+    const check = createCatalogTrustCheck({
+      env: env(launchId),
+      readFile,
+      now: () => time,
+      sleep: async () => {},
+    })
+    expect(await check.check()).toEqual(refused('withdrawn'))
+
+    text = undefined
+    time = 2_000
+    expect(await check.check()).toEqual(refused('withdrawn'))
+
+    text = verified
+    time = 4_000
+    expect(await check.check()).toEqual(allowed)
+  },
+)

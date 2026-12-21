@@ -69,6 +69,9 @@ export function createCatalogTrustCheck(options?: {
   const sleep = options?.sleep ?? delay
   let cached: { trust: TrustFile; readAt: number } | undefined
   let inFlight: Promise<TrustFile | undefined> | undefined
+  // A withdrawal holds until a readable verified file replaces it: the file
+  // disappearing (for example a Model Catalog downgrade) never releases it.
+  let withdrawnSeen = false
 
   async function readOnce(path: string): Promise<TrustFile | undefined> {
     try {
@@ -88,6 +91,7 @@ export function createCatalogTrustCheck(options?: {
       trust = await readOnce(path)
     }
     cached = trust ? { trust, readAt: now() } : undefined
+    if (trust) withdrawnSeen = trust.state === 'withdrawn'
     return trust
   }
 
@@ -106,7 +110,7 @@ export function createCatalogTrustCheck(options?: {
       // A program started without a launch id runs on its own model tables,
       // so it stops only on a readable withdrawal.
       const reason =
-        trust?.state === 'withdrawn'
+        trust?.state === 'withdrawn' || (!trust && withdrawnSeen)
           ? 'withdrawn'
           : !launchId
             ? undefined
