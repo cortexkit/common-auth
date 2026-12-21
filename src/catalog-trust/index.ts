@@ -80,7 +80,9 @@ export function createCatalogTrustCheck(options?: {
 
   async function refresh(path: string): Promise<TrustFile | undefined> {
     let trust = await readOnce(path)
-    if (!trust) {
+    // Without a launch id only a readable withdrawal refuses, so a failed read
+    // has nothing to wait for.
+    if (!trust && launchId) {
       // Catalog may be replacing the file, so retry before refusing to send.
       await sleep(100)
       trust = await readOnce(path)
@@ -101,13 +103,18 @@ export function createCatalogTrustCheck(options?: {
         trust = await inFlight
       }
 
-      const reason = !trust
-        ? 'unchecked'
-        : trust.state === 'withdrawn'
+      // A program started without a launch id runs on its own model tables,
+      // so it stops only on a readable withdrawal.
+      const reason =
+        trust?.state === 'withdrawn'
           ? 'withdrawn'
-          : launchId && launchId !== trust.id
-            ? 'changed'
-            : undefined
+          : !launchId
+            ? undefined
+            : !trust
+              ? 'unchecked'
+              : launchId !== trust.id
+                ? 'changed'
+                : undefined
       return reason
         ? { ok: false, reason, message: refusalMessage(reason) }
         : { ok: true }

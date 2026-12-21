@@ -2184,7 +2184,9 @@ Create one `createCatalogTrustCheck()` per plugin at startup. The check is off
 outside Thalamus: without `CORTEXKIT_MODEL_FACTS_TRUST`, `enabled` is false and
 `check()` allows the request without reading a file. Under Thalamus the check
 reads Model Catalog's trust file and compares its id to the launch id
-(`CORTEXKIT_MODEL_FACTS_TRUST_ID`) when one was supplied.
+(`CORTEXKIT_MODEL_FACTS_TRUST_ID`) when one was supplied. Without a launch id the
+program runs on its own model tables, so only a readable withdrawal refuses; a
+missing or unreadable file then allows the request.
 
 Await `check()` before every model send, including retries, side requests, keep-warm
 replays and sends on reused connections. Run it before asking routing, reading the

@@ -188,12 +188,37 @@ test.each([
 ] as const)('retries and refuses %s', async (_label, payload) => {
   const readFile = mock(async () => JSON.stringify(payload) ?? '{')
   const sleep = mock(async (_ms: number) => {})
-  const check = createCatalogTrustCheck({ env: env(), readFile, sleep })
+  const check = createCatalogTrustCheck({
+    env: env(verifiedId),
+    readFile,
+    sleep,
+  })
 
   expect(await check.check()).toEqual(unchecked)
   expect(readFile).toHaveBeenCalledTimes(2)
   expect(sleep.mock.calls).toEqual([[100]])
 })
+
+test.each([
+  ['missing file', undefined],
+  ['unknown state', { format, state: 'pending', id: verifiedId }],
+  ['invalid JSON', '{'],
+] as const)(
+  'without a launch id, %s still sends without waiting',
+  async (_label, payload) => {
+    const readFile = mock(async () => {
+      if (payload === undefined)
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      return typeof payload === 'string' ? payload : JSON.stringify(payload)
+    })
+    const sleep = mock(async (_ms: number) => {})
+    const check = createCatalogTrustCheck({ env: env(), readFile, sleep })
+
+    expect(await check.check()).toEqual(allowed)
+    expect(readFile).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+  },
+)
 
 test('the default reader checks a real UTF-8 trust file', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'common-auth-catalog-trust-'))
