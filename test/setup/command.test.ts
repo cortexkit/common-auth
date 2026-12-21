@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, mock, test } from 'bun:test'
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeEnrollmentTokenFile } from '@cortexkit/claustrum-client'
@@ -198,6 +198,13 @@ describe('setup flow', () => {
 
   test('enroll-only dry run plans only vault enrollment and consent', async () => {
     const io = fakeIO()
+    const active = [{ pid: 99, command: 'opencode' }]
+    const listRunningHosts = mock(async () => active)
+    const previewRunningHosts = mock(async () => ({
+      hosts: active,
+      uncheckedRuntimes: 0,
+    }))
+    io.fence = { listRunningHosts, previewRunningHosts }
     io.files.set('/bin/opencode', '')
     io.files.set('/bin/pi', '')
     io.files.set('/bin/ck', '')
@@ -217,7 +224,12 @@ describe('setup flow', () => {
     expect(result.mode).toBe('claustrum')
     expect(result.hosts).toEqual(['opencode', 'pi'])
     expect(io.files).toEqual(before)
+    expect(listRunningHosts).not.toHaveBeenCalled()
+    expect(previewRunningHosts).not.toHaveBeenCalled()
     const output = term.lines.join('')
+    expect(output).not.toContain(
+      'Checking that OpenCode and Pi are not running',
+    )
     expect(output).toContain('Would Connect opencode:')
     expect(output).toContain('Would Connect pi:')
     expect(output).toContain('Would run beforeSignIn(opencode, claustrum).')
@@ -240,11 +252,14 @@ describe('setup flow', () => {
     ).rejects.toThrow('Claustrum is not available.')
   })
 
-  test('enroll-only waits for approval without activation registration or migration', async () => {
-    for (const host of ['opencode', 'pi'] as const) {
+  for (const host of ['opencode', 'pi'] as const) {
+    test(`enroll-only waits for approval while ${host} is running without activation registration or migration`, async () => {
       const root = await profile()
       const p = plugin(root)
       const io = fakeIO()
+      const active = [{ pid: 99, command: host }]
+      const listRunningHosts = mock(async () => active)
+      io.fence = { listRunningHosts }
       io.env = { PATH: '/bin', OPENCODE_CONFIG_DIR: join(root, 'config') }
       for (const name of ['opencode', 'pi', 'ck'])
         io.files.set(`/bin/${name}`, '')
@@ -290,6 +305,7 @@ describe('setup flow', () => {
       expect(result.mode).toBe('claustrum')
       expect(calls).toEqual([`consent:${host}`])
       expect(polls).toBe(2)
+      expect(listRunningHosts).not.toHaveBeenCalled()
       expect(io.files).toEqual(before)
       expect(
         io.commands.some((command) => command.args.includes('install')),
@@ -308,13 +324,28 @@ describe('setup flow', () => {
         ).token,
       ).toBe('f'.repeat(64))
       const output = term.lines.join('')
+      expect(output).not.toContain(
+        'Checking that OpenCode and Pi are not running',
+      )
       expect(output).toContain('ck auth enroll approve')
       expect(output).toContain(`Enrolled Test Auth for ${host} (claustrum).`)
       expect(output).toContain('no host config or plugin registration')
       expect(output).toContain('register the plugin yourself')
       expect(output).not.toContain('start OpenCode and run')
-    }
-  })
+
+      await expect(
+        runSetup(
+          p,
+          ['--yes', '--claustrum', `--host=${host}`, '--opencode=2'],
+          {
+            ...io,
+            terminal: terminal(),
+          },
+        ),
+      ).rejects.toBeInstanceOf(ProcessFenceViolationError)
+      expect(listRunningHosts).toHaveBeenCalledTimes(1)
+    })
+  }
 
   test('enroll-only preserves per-host enrollment outcomes on a later refusal', async () => {
     const root = await profile()

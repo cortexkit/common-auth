@@ -204,25 +204,32 @@ export async function runSetup(
     return { hosts, dryRun: options.dryRun, mode: 'local', detection }
   }
   const { env, platform, state } = setupPaths(io)
-  const fence =
-    io.fence ??
-    createProcessFence(io.runner ?? defaultCommandRunner, {
-      platform,
-      isFile: io.fs?.isFile.bind(io.fs),
-      onProgress: (line) => printLine(terminal, line),
-    })
-  const stopped = async () => {
-    try {
-      await assertHostsStopped(fence, env)
-    } catch (error) {
-      if (error instanceof ProcessInspectionError)
-        printLine(terminal, error.refusalText)
-      throw error
-    }
-  }
-  const guard = new SetupProcessGuard(stopped, io.now)
-  printLine(terminal, 'Checking that OpenCode and Pi are not running…')
-  if (options.dryRun) {
+  // Enroll-only writes the same enrollment files as in-app Connect, which
+  // runs with the host open. It doesn't publish host config or register plugins.
+  const fence = options.enrollOnly
+    ? undefined
+    : (io.fence ??
+      createProcessFence(io.runner ?? defaultCommandRunner, {
+        platform,
+        isFile: io.fs?.isFile.bind(io.fs),
+        onProgress: (line) => printLine(terminal, line),
+      }))
+  const guard = new SetupProcessGuard(
+    fence &&
+      (async () => {
+        try {
+          await assertHostsStopped(fence, env)
+        } catch (error) {
+          if (error instanceof ProcessInspectionError)
+            printLine(terminal, error.refusalText)
+          throw error
+        }
+      }),
+    io.now,
+  )
+  if (fence)
+    printLine(terminal, 'Checking that OpenCode and Pi are not running…')
+  if (fence && options.dryRun) {
     try {
       const preview = fence.previewRunningHosts
         ? await fence.previewRunningHosts(env)
@@ -251,7 +258,7 @@ export async function runSetup(
       if (error instanceof ProcessInspectionError)
         printLine(terminal, error.refusalText)
     }
-  } else {
+  } else if (fence) {
     // Refuse before asking questions; the first write can reuse this check.
     await guard.check()
   }

@@ -177,11 +177,11 @@ Cancelling any setup question (Escape or Ctrl-C) stops setup with no change;
 at the vault question that is distinct from an explicit "No", which chooses
 local sign-in.
 
-A dry run changes nothing, so it previews running hosts with
+A full setup dry run changes nothing, so it previews running hosts with
 `previewRunningHosts`: on Windows that skips the PowerShell query for Node and
 Bun command lines, because PowerShell writes a startup cache into the user's
 profile, and only reports how many Node or Bun programs are running. A real
-run does the full inspection.
+full setup run does the full inspection. `--enroll-only` does neither.
 
 The process fence names a host from the program a process runs, or the script
 a Node or Bun runtime was started with (skipping runtime options and their
@@ -200,13 +200,13 @@ A dry run prints it instead of calling it. Provider category grants belong in
 only the enrollment ceremony.
 
 The shared flow detects and reports hosts and offers a toggle multiselect with
-found hosts preselected. A real run refuses while OpenCode, LiteCode or Pi is
-running; a dry run only reports the running processes. In a real run, setup then
-chooses vault or local sign-in, runs `beforeRegister(host, mode)`, registers,
-migrates (when the plugin supplies `migrate`), and prints a next step. The process check runs again between side
-effects and before atomic config publication. Failed/malformed process inspection refuses on
-a real run; a dry run only reports active hosts or inspection failure and proceeds
-with its no-mutation plan.
+found hosts preselected. Full setup refuses while OpenCode, LiteCode or Pi is
+running. It chooses vault or local sign-in, runs `beforeRegister(host, mode)`,
+registers, migrates (when the plugin supplies `migrate`), and prints a next step.
+The process check runs again between side effects and before atomic config
+publication. Failed or malformed process inspection stops a real full setup
+run; a full setup dry run only reports active hosts or inspection failure and
+proceeds with its no-mutation plan.
 
 Before replacing an OpenCode config, setup checks that its bytes (or absence)
 still match the registration plan. If the file has changed, setup plans again
@@ -296,8 +296,8 @@ The final report says that no host config or plugin registration was written
 and tells the user to register the plugin themselves and enable vault access
 as required by the plugin. A dry run reports just enrollment and preconditions,
 without any writes. Failure outcomes from `setupEnrollment` are unchanged.
-The existing process fence still applies, including enrollment-only runs:
-this flag does not yet allow setup while another OpenCode or Pi is running.
+It does not check for running hosts, even in a dry run. The enrollment state
+and token files are the same ones in-app Connect writes while the host is running.
 
 OpenCode uses `OPENCODE_CONFIG_DIR`, else `XDG_CONFIG_HOME/opencode`, else
 `~/.config/opencode` on **all** OSes. A config folder alone, an AFT Desktop

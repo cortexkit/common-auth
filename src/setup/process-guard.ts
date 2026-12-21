@@ -3,11 +3,12 @@ export class SetupProcessGuard {
   #checkedAt: number | undefined
 
   constructor(
-    private readonly inspect: () => Promise<void>,
+    private readonly inspect: (() => Promise<void>) | undefined,
     private readonly now: () => number = () => performance.now(),
   ) {}
 
   async check(options: { reuse?: boolean } = {}): Promise<void> {
+    if (!this.inspect) return
     if (options.reuse && this.#checkedAt !== undefined) {
       const age = this.now() - this.#checkedAt
       // Slow read-only RPCs must not extend an inspection indefinitely.
