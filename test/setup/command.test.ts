@@ -267,6 +267,7 @@ describe('setup flow', () => {
       const config = join(root, 'config', 'opencode.jsonc')
       io.files.set(config, 'invalid JSON')
       const calls: string[] = []
+      const enrollOnlyValues: boolean[] = []
       let polls = 0
       io.connect = async () => ({
         ...approvingVault(),
@@ -283,8 +284,9 @@ describe('setup flow', () => {
         },
       })
       io.wait = async () => {}
-      p.beforeSignIn = async (selected) => {
+      p.beforeSignIn = async (selected, context) => {
         calls.push(`consent:${selected}`)
+        enrollOnlyValues.push(context.enrollOnly)
       }
       p.signInLocal =
         p.beforeRegister =
@@ -304,6 +306,7 @@ describe('setup flow', () => {
       expect(result.hosts).toEqual([host])
       expect(result.mode).toBe('claustrum')
       expect(calls).toEqual([`consent:${host}`])
+      expect(enrollOnlyValues).toEqual([true])
       expect(polls).toBe(2)
       expect(listRunningHosts).not.toHaveBeenCalled()
       expect(io.files).toEqual(before)
@@ -623,6 +626,7 @@ describe('setup flow', () => {
     const context = {
       opencodeGeneration: '2',
       mode: 'local',
+      enrollOnly: false,
       hosts: ['opencode'],
       piAgentDir: join(root, '.pi', 'agent'),
     }
@@ -698,8 +702,10 @@ describe('setup flow', () => {
     const root = await profile()
     const p = plugin(root)
     const order: string[] = []
+    const enrollOnlyValues: boolean[] = []
     p.beforeSignIn = async (host, context) => {
       order.push(`consent:${host}:${context.mode}`)
+      enrollOnlyValues.push(context.enrollOnly)
       throw new Error('Consent was not given.')
     }
     p.signInLocal = async () => {
@@ -722,6 +728,7 @@ describe('setup flow', () => {
       'Consent was not given.',
     )
     expect(order).toEqual(['consent:opencode:local'])
+    expect(enrollOnlyValues).toEqual([false])
     expect(await readdir(root)).toEqual([])
 
     const dry = terminal()

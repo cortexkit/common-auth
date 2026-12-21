@@ -298,6 +298,7 @@ as required by the plugin. A dry run reports just enrollment and preconditions,
 without any writes. Failure outcomes from `setupEnrollment` are unchanged.
 It does not check for running hosts, even in a dry run. The enrollment state
 and token files are the same ones in-app Connect writes while the host is running.
+Callbacks receive `context.enrollOnly` and must avoid other changes a running host could observe.
 
 OpenCode uses `OPENCODE_CONFIG_DIR`, else `XDG_CONFIG_HOME/opencode`, else
 `~/.config/opencode` on **all** OSes. A config folder alone, an AFT Desktop

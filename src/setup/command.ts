@@ -357,6 +357,7 @@ export async function runSetup(
     const context: SetupCallbackContext = {
       opencodeGeneration: generation,
       mode,
+      enrollOnly: options.enrollOnly,
       hosts: Object.freeze([...hosts]),
       piAgentDir: detection.pi.directory,
     }

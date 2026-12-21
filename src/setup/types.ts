@@ -44,6 +44,13 @@ export interface SetupCallbackContext {
   opencodeGeneration: OpenCodeGeneration
   mode: 'local' | 'claustrum'
   /**
+   * Setup does not check for running hosts during enrollment only. Callbacks
+   * must not make changes a running host could observe beyond in-app Connect,
+   * such as data layout moves or recoveries, migrations, or credential writes.
+   * Consent and read-only precondition checks are fine.
+   */
+  enrollOnly: boolean
+  /**
    * Every host this run sets up, in order, so the first `beforeSignIn` can
    * check conditions across all of them (for example that their storage paths
    * do not overlap) before any host is changed.
@@ -82,6 +89,7 @@ export interface SetupPlugin {
    * chosen and before the vault ceremony or `signInLocal`, while nothing has
    * changed yet. Rejecting stops setup for that host, so a plugin can ask for
    * consent or check preconditions before any credential or authority change.
+   * See `context.enrollOnly` for restrictions when hosts may be running.
    */
   beforeSignIn?(host: SetupHost, context: SetupCallbackContext): Promise<void>
   signInLocal(host: SetupHost, context: SetupCallbackContext): Promise<void>
