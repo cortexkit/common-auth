@@ -116,7 +116,9 @@ export function createCatalogTrustCheck(options?: {
             ? undefined
             : !trust
               ? 'unchecked'
-              : launchId !== trust.id
+              : // Thalamus sets a launch id only for catalog data, so a launch
+                // id on a catalog that is still pending is refused as well.
+                trust.state !== 'verified' || launchId !== trust.id
                 ? 'changed'
                 : undefined
       return reason

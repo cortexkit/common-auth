@@ -42,7 +42,6 @@ function refused(reason: 'changed' | 'withdrawn'): CatalogTrustResult {
 test.each([
   ['verified-file', verifiedId, allowed],
   ['upgraded-file', '173606f05a72c4ea3aa76781a68c4c19', allowed],
-  ['first-release-pending-file', '1b6edc0665cce82dbdc4b0525845eec9', allowed],
   ['withdrawn-file', 'c7c97470c44bc940714e10b66cbe3f48', refused('withdrawn')],
   ['recovered-file', '598f601da6e7505aaeba4f0d3e481e32', allowed],
   ['restored-file-before', verifiedId, allowed],
@@ -262,3 +261,15 @@ test.each([
     expect(await check.check()).toEqual(allowed)
   },
 )
+
+test('a pending catalog refuses any launch id and allows a launch without one', async () => {
+  const text = await readFileFixture('first-release-pending-file')
+  const withLaunchId = (id?: string) =>
+    createCatalogTrustCheck({ env: env(id), readFile: async () => text })
+
+  expect(
+    await withLaunchId('1b6edc0665cce82dbdc4b0525845eec9').check(),
+  ).toEqual(refused('changed'))
+  expect(await withLaunchId(verifiedId).check()).toEqual(refused('changed'))
+  expect(await withLaunchId().check()).toEqual(allowed)
+})
