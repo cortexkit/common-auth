@@ -46,6 +46,8 @@ const ENROLLMENT_SCHEMA = 1
 const ENROLLMENT_FILE_MAX_BYTES = 16 * 1024
 const ENROLLMENT_LOCK_TTL_MS = 30_000
 const TOKEN_RE = /^[0-9a-f]{64}$/
+/** The vault already handed out this request's token, which it does only once. */
+const CONSUMED_ENROLLMENT_CODE = 'already_consumed'
 
 type EnrollmentFileOperation = 'read' | 'write'
 type EnrollmentTokenProgress = 'not-saved' | 'saved'
@@ -144,7 +146,7 @@ export const TERMINAL_ENROLLMENT_CODES: ReadonlySet<string> = new Set([
   'invalid_params',
   'pending_exists',
   'not_found',
-  'already_consumed',
+  CONSUMED_ENROLLMENT_CODE,
   'superseded',
   'stale_generation',
 ])
@@ -1389,6 +1391,68 @@ export async function resetClaustrumEnrollmentState(
     await lock.assertOwned()
     await unlink(paths.statePath)
     return 'reset'
+  } finally {
+    await lock.release()
+  }
+}
+
+/**
+ * @internal Whether the vault handed out this request's token but no token file
+ * exists here. Only a new request, approved again, can connect the host then.
+ */
+export function isConsumedEnrollment(
+  status: ClaustrumEnrollmentStatus,
+): boolean {
+  return status.state === 'blocked' && status.code === CONSUMED_ENROLLMENT_CODE
+}
+
+/**
+ * @internal Remove the state of a request whose token was handed out but never
+ * saved, so the next `reconcile()` sends a new request. Only setup calls this:
+ * a running host must not send new requests by itself. Everything is checked
+ * again under the ceremony lock, because a plugin in a running host can save a
+ * token or replace the request after setup read the status. A blocked state
+ * stores no request id, but a newer request is `pending` or `approved`, so its
+ * phase already protects it. Returns `changed` without deleting when anything
+ * else is there now.
+ */
+export async function resetConsumedEnrollment(
+  paths: ClaustrumEnrollmentPaths,
+  proposedName: string,
+): Promise<'reset' | 'changed' | 'busy'> {
+  const parent = dirname(paths.statePath)
+  await enrollmentFileOperation(parent, 'write', () =>
+    ensureClaustrumPrivateDirectory(parent),
+  )
+  const lock = await enrollmentFileOperation(
+    lockPathFor(paths.statePath, 'ceremony'),
+    'write',
+    () =>
+      acquireRefreshFileLock({
+        name: 'ceremony',
+        path: paths.statePath,
+        ttlMs: ENROLLMENT_LOCK_TTL_MS,
+        renew: true,
+      }),
+  )
+  if (!lock) return 'busy'
+  try {
+    const value = await readBoundedJson(paths.statePath)
+    if (value === undefined) return 'changed'
+    const state = decodeEnrollmentState(value)
+    if (
+      state.proposedName !== proposedName ||
+      !isConsumedEnrollment(statusFromState(state)) ||
+      (await readBoundedJson(paths.tokenPath)) !== undefined
+    )
+      return 'changed'
+    await lock.assertOwned()
+    const removed = await enrollmentFileOperation(
+      paths.statePath,
+      'write',
+      () => removeIfPresent(paths.statePath),
+    )
+    return removed ? 'reset' : 'changed'
   } finally {
     await lock.release()
   }

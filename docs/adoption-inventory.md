@@ -167,8 +167,17 @@ When setup cannot create, read or write an enrollment file or lock, it throws
 filesystem `code`. The message names the affected path without printing the
 underlying exception. `lastErrorCode` still describes vault or transport errors
 on the other reasons. A failure to save the one-time token after vault approval
-is reported separately in the message: rerunning setup alone cannot collect that
-token again.
+is reported separately in the message. The vault does not hand out that token
+again, so once the folder is fixed, the next setup run (full or `--enroll-only`)
+sends a new request that an operator approves again. Setup does this when the
+stored enrollment is `blocked` with `already_consumed`, or when its own poll
+learns that code, and no token file exists. It checks this again under the
+`ceremony` lock before it removes the state, prints one line about the new
+request, and does it at most once per host in a run; a second `already_consumed`
+ends in the usual refusal. Denials, other blocked codes, pending requests,
+existing token files and unreadable files are left as they are, and
+`ClaustrumEnrollmentManager.reconcile()` never replaces a blocked enrollment by
+itself.
 
 Since 0.17.0 each callback also receives a `SetupCallbackContext`:
 `{ opencodeGeneration: '1' | '2' | 'both', mode: 'local' | 'claustrum', hosts }`:

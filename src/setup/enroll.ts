@@ -7,6 +7,8 @@ import {
   enrollmentFileFailure,
   enrollmentFileOperation,
   hostEnrollmentPaths,
+  isConsumedEnrollment,
+  resetConsumedEnrollment,
   UNSUPPORTED_ENROLLMENT_CODE,
 } from '../claustrum/enrollment.js'
 import { hasVaultHost, VAULT_HOST_CONNECT_REFUSAL } from '../claustrum/host.js'
@@ -28,6 +30,9 @@ import type {
 
 const ENROLLMENT_INCOMPLETE_MESSAGE =
   'Claustrum enrollment did not complete. Inspect and approve with ck, then rerun setup.'
+
+const UNSAVED_APPROVAL_MESSAGE =
+  'The vault approved an earlier request, but its key was never saved here. Setup sends a new request; approve it again.'
 
 /** Fixed text: no version, host or account detail, so it is safe to print anywhere. */
 export const UNSUPPORTED_VAULT_MESSAGE =
@@ -120,7 +125,7 @@ function localEnrollmentError(
         : 'Make that folder writable for your user, or fix its permissions'
   const message =
     token === 'not-saved'
-      ? `The vault approved the connection, but setup couldn't save its token at ${where}, so ${host} isn't connected. ${fix}; the vault doesn't hand out the same token again, so a new request is needed.`
+      ? `The vault approved the connection, but setup couldn't save its token at ${where}, so ${host} isn't connected. ${fix}, then rerun setup and approve the new request.`
       : token === 'saved'
         ? `Setup can't ${action} ${where} after saving the token for ${host}. ${fix}, then rerun setup.`
         : `Setup can't ${action} ${where}, so it didn't connect ${host}. ${fix}, then rerun setup.`
@@ -214,10 +219,33 @@ export async function connectSetupHost(
     let lastCode: string | undefined
     let reportedCode: string | undefined
     let failedProposals = 0
+    let consumedHandled = false
     for (;;) {
       // Reconcile may create or update the host's enrollment state.
       await guard.check({ reuse: true })
-      const status = await guard.step(() => manager.reconcile())
+      let status = await guard.step(() => manager.reconcile())
+      // Once per run: a vault that answers every request this way must not make
+      // setup send requests in a loop.
+      if (!consumedHandled && isConsumedEnrollment(status)) {
+        // The reset deletes the host's enrollment state.
+        await guard.check({ reuse: true })
+        const reset = await guard.step(() =>
+          resetConsumedEnrollment(paths, name),
+        )
+        if (reset !== 'busy') {
+          consumedHandled = true
+          if (reset === 'reset') {
+            printLine(terminal, UNSAVED_APPROVAL_MESSAGE)
+            // Later messages must not name the used-up request or its errors.
+            printedRequest = undefined
+            lastCode = undefined
+            reportedCode = undefined
+          }
+          // Reconcile sends the new request, or reports what is there now.
+          continue
+        }
+        status = { state: 'busy' }
+      }
       if (status.state === 'approved') {
         printLine(terminal, `Connected ${host} to Claustrum.`)
         const access = await confirmEnrollmentAccess(

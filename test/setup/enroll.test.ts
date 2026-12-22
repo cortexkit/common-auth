@@ -100,6 +100,11 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
 const unsupported = () =>
   new ClaustrumCredentialError('unknown_method', 'transient', 'retry')
 
+const newRequestLine =
+  'The vault approved an earlier request, but its key was never saved here. Setup sends a new request; approve it again.'
+const refusedText =
+  'Claustrum enrollment refused; inspect its status with ck before rerunning setup.'
+
 describe('setup enrollment file failures', () => {
   const raw = 'private@example.test, a token, and /not-the-enrollment-path'
   const ioError = (code: string) =>
@@ -258,95 +263,86 @@ describe('setup enrollment file failures', () => {
     }
   })
 
-  test('names the token that could not be saved after the vault approved', async () => {
-    const root = await profile()
-    const setup = plugin(root)
-    const { name, paths: input } = setup.vault.hosts.opencode
-    const paths = hostEnrollmentPaths(input)
-    const token = 'ab'.repeat(32)
-    const daemon = await startMockDaemon({ directory: root })
-    setup.vault.connectionFile = daemon.connectionFile
-    const openClient = () =>
-      connectClaustrumEnrollmentClient({
-        connectionFile: daemon.connectionFile,
-        logger: () => {},
-      })
-    const connect = (afterWait?: () => void) => {
-      const time = clock(300)
-      return connectSetupHost(
-        setup,
-        'opencode',
-        {
+  for (const flag of ['--claustrum', '--enroll-only'])
+    test(`names the token that could not be saved after the vault approved, and a ${flag} rerun connects with a new request`, async () => {
+      const root = await profile()
+      const setup = plugin(root)
+      const paths = hostEnrollmentPaths(setup.vault.hosts.opencode.paths)
+      const token = 'ab'.repeat(32)
+      const newToken = 'cd'.repeat(32)
+      const daemon = await startMockDaemon({ directory: root })
+      setup.vault.connectionFile = daemon.connectionFile
+      const run = async (requestId: string, token: string, generation = 1) => {
+        const time = clock(300)
+        const io = fakeSetupProfile(root, ['opencode', 'ck'])
+        io.files.set(daemon.connectionFile, '{}')
+        const term = terminal()
+        const result = runSetup(setup, ['--yes', flag], {
+          ...io,
+          terminal: term,
           now: time.now,
           async wait(ms) {
             await time.wait(ms)
-            afterWait?.()
+            daemon.approve(requestId, token, generation)
           },
-          connect: openClient,
-        },
-        terminal(),
-        async () => {},
-      )
-    }
-    const rename = fs.rename
-    let writeFails = true
-    const spy = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
-      if (writeFails && to === paths.tokenPath) throw ioError('EACCES')
-      return rename(from, to)
-    })
-    try {
-      const error = await rejection(
-        connect(() => daemon.approve('request-1', token)),
-      )
-      expectLocal(error, paths.tokenPath, 'EACCES')
-      expect(error.message).toContain('The vault approved the connection')
-      expect(error.message).toContain("so opencode isn't connected")
-      expect(error.message).toContain('a new request is needed')
-      expect(error.message).not.toContain(token)
-      expect(error.message).not.toContain('rerun setup')
-      writeFails = false
-
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const refused = await rejection(connect())
-        expect(refused).toMatchObject({
-          reason: 'refused',
-          lastErrorCode: 'already_consumed',
+          connect: () =>
+            connectClaustrumEnrollmentClient({
+              connectionFile: daemon.connectionFile,
+              logger: () => {},
+            }),
         })
+        const error = await result.then(
+          () => undefined,
+          (error: Error) => error,
+        )
+        return { error, output: term.lines.join('') }
       }
-      expect(daemon.proposals).toHaveLength(1)
-      expect(daemon.polls).toBe(3)
-
-      const client = await openClient()
+      const rename = fs.rename
+      let writeFails = true
+      const spy = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (writeFails && to === paths.tokenPath) throw ioError('EACCES')
+        return rename(from, to)
+      })
       try {
-        const manager = new ClaustrumEnrollmentManager({
-          client,
-          paths,
-          proposedName: name,
-        })
-        await expect(manager.resetTerminal()).resolves.toBe('reset')
-        await expect(manager.reconcile()).resolves.toMatchObject({
-          state: 'pending',
-          requestId: 'request-2',
-        })
-        daemon.approve('request-2', 'cd'.repeat(32), 2)
-        await expect(manager.reconcile()).resolves.toMatchObject({
-          state: 'approved',
-          tokenGeneration: 2,
-        })
-        expect(daemon.proposals).toHaveLength(2)
-        expect(
-          JSON.parse(await readFile(paths.tokenPath, 'utf8')),
-        ).toMatchObject({
+        const { error } = await run('request-1', token)
+        if (!error) throw new Error('saving the token did not fail')
+        expectLocal(error, paths.tokenPath, 'EACCES')
+        expect(error.message).toContain('The vault approved the connection')
+        expect(error.message).toContain("so opencode isn't connected")
+        expect(error.message).toContain(
+          'then rerun setup and approve the new request.',
+        )
+        expect(error.message).not.toContain(token)
+        writeFails = false
+
+        const pending = JSON.parse(await readFile(paths.statePath, 'utf8'))
+        const rerun = await run('request-2', newToken, 2)
+        expect(rerun.error).toBeUndefined()
+        expect(rerun.output).toContain(`${newRequestLine}\n`)
+        expect(rerun.output.split(newRequestLine)).toHaveLength(2)
+        expect(rerun.output.indexOf(newRequestLine)).toBeLessThan(
+          rerun.output.indexOf('approve --request-id request-2'),
+        )
+        expect(rerun.output).not.toContain('request-1')
+        expect(rerun.output).toContain('Connected opencode to Claustrum.')
+        for (const secret of [token, newToken, pending.requestSecret])
+          expect(rerun.output).not.toContain(secret)
+        expect(daemon.proposals.map(({ name }) => name)).toEqual([
+          'test-auth-opencode',
+          'test-auth-opencode',
+        ])
+        expect(JSON.parse(await readFile(paths.tokenPath, 'utf8'))).toEqual({
+          token: newToken,
           token_generation: 2,
         })
+        expect(
+          JSON.parse(await readFile(paths.statePath, 'utf8')),
+        ).toMatchObject({ phase: 'approved', tokenGeneration: 2 })
       } finally {
-        client.close()
+        spy.mockRestore()
+        await daemon.stop()
       }
-    } finally {
-      spy.mockRestore()
-      await daemon.stop()
-    }
-  })
+    })
 
   test('a vault refusal with a file-like code still has the old refusal text', async () => {
     const { connect } = await localFixture()
@@ -378,6 +374,275 @@ describe('setup enrollment file failures', () => {
     })
     expect(error.message).toBe(
       'Claustrum enrollment did not complete. Inspect and approve with ck, then rerun setup.',
+    )
+  })
+})
+
+describe('an approved request whose token was never saved', () => {
+  const consumed = () =>
+    new ClaustrumCredentialError('already_consumed', 'permanent', 'gone')
+  const approved = {
+    status: 'approved' as const,
+    name: 'test-auth-opencode',
+    token: 'cd'.repeat(32),
+    tokenGeneration: 2,
+  }
+  const blocked = (fields: Record<string, unknown> = {}) => ({
+    version: 1,
+    phase: 'blocked',
+    proposedName: 'test-auth-opencode',
+    errorCode: 'already_consumed',
+    updatedAt: 1,
+    ...fields,
+  })
+
+  /** A host with `state` stored; each poll of a request takes its next answer. */
+  async function fixture(
+    state: Record<string, unknown> | undefined,
+    answer: (
+      requestId: string,
+      poll: number,
+    ) => Awaited<ReturnType<ClaustrumEnrollmentConnection['enrollPoll']>>,
+  ) {
+    const setup = plugin(await profile())
+    const paths = hostEnrollmentPaths(setup.vault.hosts.opencode.paths)
+    await fs.mkdir(dirname(paths.statePath), { mode: 0o700 })
+    const writeState = (value: unknown) =>
+      writeFile(paths.statePath, JSON.stringify(value), { mode: 0o600 })
+    if (state) await writeState(state)
+    const polled: string[] = []
+    let proposals = 0
+    const client = vault({
+      async enrollPropose() {
+        return { requestId: `new-${++proposals}` }
+      },
+      async enrollPoll({ requestId }) {
+        polled.push(requestId)
+        return answer(
+          requestId,
+          polled.filter((entry) => entry === requestId).length,
+        )
+      },
+    })
+    const term = terminal()
+    const time = clock(100)
+    const connect = () =>
+      connectSetupHost(
+        setup,
+        'opencode',
+        { ...time, connect: async () => client },
+        term,
+        async () => {},
+      )
+    return {
+      paths,
+      client,
+      polled,
+      time,
+      connect,
+      writeState,
+      proposals: () => proposals,
+      output: () => term.lines.join(''),
+    }
+  }
+
+  /** Run `before` just before setup's nth attempt to take the ceremony lock. */
+  function atCeremonyLock(
+    statePath: string,
+    before: (attempt: number) => Promise<'held' | undefined>,
+  ) {
+    const acquire = files.acquireRefreshFileLock
+    let attempts = 0
+    return spyOn(files, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.path === statePath && (await before(++attempts)) === 'held')
+          return null
+        return acquire(options)
+      },
+    )
+  }
+
+  test('a stored already_consumed state gets one new request', async () => {
+    const run = await fixture(blocked(), (_, poll) =>
+      poll === 1 ? { status: 'pending' } : approved,
+    )
+    await run.connect()
+    expect(run.proposals()).toBe(1)
+    expect(run.polled).toEqual(['new-1', 'new-1'])
+    expect(hasUnsafeWording(newRequestLine)).toBe(false)
+    expect(run.output()).toBe(
+      [
+        'Asking the vault to connect test-auth-opencode…',
+        newRequestLine,
+        'Waiting for approval. In another terminal, run:',
+        '  ck auth enroll approve --request-id new-1 --name test-auth-opencode',
+        `Enrollment files: ${run.paths.statePath}, ${run.paths.tokenPath}`,
+        'Connected opencode to Claustrum.',
+        '',
+      ].join('\n'),
+    )
+    expect(JSON.parse(await readFile(run.paths.tokenPath, 'utf8'))).toEqual({
+      token: approved.token,
+      token_generation: 2,
+    })
+  })
+
+  test('a run that learns already_consumed while waiting sends the new request itself', async () => {
+    const run = await fixture(undefined, (requestId, poll) => {
+      if (poll === 1) return { status: 'pending' }
+      if (requestId === 'new-1') throw consumed()
+      return approved
+    })
+    await run.connect()
+    expect(run.proposals()).toBe(2)
+    expect(run.polled).toEqual(['new-1', 'new-1', 'new-2', 'new-2'])
+    const output = run.output()
+    expect(output.split(newRequestLine)).toHaveLength(2)
+    expect(output.indexOf('--request-id new-1')).toBeLessThan(
+      output.indexOf(newRequestLine),
+    )
+    expect(output.indexOf(newRequestLine)).toBeLessThan(
+      output.indexOf('--request-id new-2'),
+    )
+  })
+
+  for (const stored of [true, false])
+    test(`a vault that always answers already_consumed gets one new request ${stored ? 'after a stored refusal' : 'in the run that learns it'}`, async () => {
+      const run = await fixture(stored ? blocked() : undefined, () => {
+        throw consumed()
+      })
+      const error = await rejection(run.connect())
+      expect(error).toMatchObject({
+        reason: 'refused',
+        lastErrorCode: 'already_consumed',
+        message: refusedText,
+      })
+      expect(run.proposals()).toBe(stored ? 1 : 2)
+      expect(run.output().split(newRequestLine)).toHaveLength(2)
+      expect(JSON.parse(await readFile(run.paths.statePath, 'utf8'))).toEqual(
+        blocked({ updatedAt: expect.any(Number) }),
+      )
+    })
+
+  test('a new request the vault never creates is not reported as waiting for approval', async () => {
+    const run = await fixture(undefined, (_, poll) => {
+      if (poll === 1) return { status: 'pending' }
+      throw consumed()
+    })
+    const propose = run.client.enrollPropose
+    run.client.enrollPropose = async (input) => {
+      if (run.proposals() > 0)
+        throw new ClaustrumCredentialError('store_error', 'transient', 'retry')
+      return propose(input)
+    }
+    expect(await rejection(run.connect())).toMatchObject({
+      reason: 'request-not-created',
+      lastErrorCode: 'store_error',
+    })
+  })
+
+  for (const [what, state] of [
+    ['a denial', blocked({ phase: 'denied', errorCode: undefined })],
+    // Setup itself never stores a denial with this code; the phase decides.
+    ['a denial with the code', blocked({ phase: 'denied' })],
+    ['superseded', blocked({ errorCode: 'superseded' })],
+    ['not_found', blocked({ errorCode: 'not_found' })],
+    ['missing_token', blocked({ errorCode: 'missing_token' })],
+    ['no code', blocked({ errorCode: undefined })],
+  ] as const)
+    test(`a stored refusal stays: ${what}`, async () => {
+      const run = await fixture(state, () => approved)
+      const before = await readFile(run.paths.statePath, 'utf8')
+      const error = await rejection(run.connect())
+      expect(error).toMatchObject({ reason: 'refused', message: refusedText })
+      expect(run.proposals()).toBe(0)
+      expect(run.polled).toEqual([])
+      expect(run.output()).toBe(
+        'Asking the vault to connect test-auth-opencode…\n',
+      )
+      expect(await readFile(run.paths.statePath, 'utf8')).toBe(before)
+    })
+
+  test('a token saved just before the reset connects the host', async () => {
+    const run = await fixture(blocked(), () => approved)
+    const saved = `${JSON.stringify({ token: 'ef'.repeat(32), token_generation: 7 })}\n`
+    const spy = atCeremonyLock(run.paths.statePath, async (attempt) => {
+      if (attempt === 2)
+        await writeFile(run.paths.tokenPath, saved, { mode: 0o600 })
+      return undefined
+    })
+    try {
+      await run.connect()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(await readFile(run.paths.tokenPath, 'utf8')).toBe(saved)
+    // The reset itself must not have touched the state either.
+    expect(JSON.parse(await readFile(run.paths.statePath, 'utf8'))).toEqual(
+      blocked(),
+    )
+    expect(run.proposals()).toBe(0)
+    expect(run.output()).not.toContain(newRequestLine)
+    expect(run.output()).toContain('Connected opencode to Claustrum.')
+  })
+
+  test('a request another process sent just before the reset is kept and awaited', async () => {
+    const run = await fixture(blocked(), () => approved)
+    const spy = atCeremonyLock(run.paths.statePath, async (attempt) => {
+      if (attempt === 2)
+        await run.writeState({
+          version: 1,
+          phase: 'pending',
+          proposedName: 'test-auth-opencode',
+          requestSecret: '01'.repeat(32),
+          requestId: 'theirs',
+          createdAt: 2,
+          updatedAt: 2,
+        })
+      return undefined
+    })
+    try {
+      await run.connect()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(run.polled).toEqual(['theirs'])
+    expect(run.proposals()).toBe(0)
+    expect(run.output()).not.toContain(newRequestLine)
+  })
+
+  test('a ceremony lock held elsewhere delays the reset', async () => {
+    const run = await fixture(blocked(), () => approved)
+    const spy = atCeremonyLock(run.paths.statePath, async (attempt) =>
+      attempt === 2 ? 'held' : undefined,
+    )
+    try {
+      await run.connect()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(run.time.waits).toEqual([1000])
+    expect(run.proposals()).toBe(1)
+    expect(run.output().split(newRequestLine)).toHaveLength(2)
+  })
+
+  test('reconcile alone never sends a new request', async () => {
+    const run = await fixture(blocked(), () => approved)
+    const manager = new ClaustrumEnrollmentManager({
+      client: run.client,
+      paths: run.paths,
+      proposedName: 'test-auth-opencode',
+    })
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect(await manager.reconcile()).toEqual({
+        state: 'blocked',
+        proposedName: 'test-auth-opencode',
+        code: 'already_consumed',
+      })
+    expect(run.proposals()).toBe(0)
+    expect(run.polled).toEqual([])
+    expect(JSON.parse(await readFile(run.paths.statePath, 'utf8'))).toEqual(
+      blocked(),
     )
   })
 })
