@@ -68,6 +68,11 @@ async function scenario() {
     await mkdir(marker)
     await expireMarker()
   }
+  // The displaced-marker orders need a contender that acts after its recovery
+  // turn has run out, as after a suspension.
+  const expireTurn = async () => {
+    await utimes(`${lockPath}.recovering`, new Date(0), new Date(0))
+  }
   const owner = async () =>
     JSON.parse(await readFile(lockPath, 'utf8')) as {
       ownerId: string
@@ -116,6 +121,7 @@ async function scenario() {
   return {
     start,
     staleMarker,
+    expireTurn,
     owner,
     lockPath,
     marker,
@@ -350,6 +356,49 @@ describe('deterministic stale acquisition orderings', () => {
     }
   }
 
+  it('only one contender at a time takes a stale marker away', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    const taking = barrier()
+    setEvictionMarkerTestHooksForTest({ beforeStaleRename: parkFirst(taking) })
+    const first = s.start([])
+    await observed(hooks.lifetime, taking.entered)
+    const steps: string[] = []
+    const second = await s.start(steps)
+    expect(second).toBeNull()
+    expect(steps).toContain('stale-marker-stat')
+    expect(steps).not.toContain('stale-marker-claimed')
+    taking.resume()
+    const winner = await first
+    expect(winner).not.toBeNull()
+    await winner!.assertOwned()
+    expect(
+      (await readdir(dir)).filter((n) => /evicting|recovering/.test(n)),
+    ).toEqual([])
+  })
+
+  it('contenders never share a recovery turn that a crash left behind', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    await mkdir(`${s.lockPath}.recovering`)
+    await s.expireTurn()
+    const taking = barrier()
+    setEvictionMarkerTestHooksForTest({ beforeStaleRename: parkFirst(taking) })
+    const first = s.start([])
+    await observed(hooks.lifetime, taking.entered)
+    const steps: string[] = []
+    // The old turn must not let a second contender in beside the first.
+    expect(await s.start(steps)).toBeNull()
+    expect(steps).not.toContain('stale-marker-claimed')
+    taking.resume()
+    const winner = await first
+    expect(winner).not.toBeNull()
+    await winner!.assertOwned()
+    expect(
+      (await readdir(dir)).filter((n) => /evicting|recovering/.test(n)),
+    ).toEqual([])
+  })
+
   it('leaves alone a live marker that replaced the stale one it measured', async () => {
     const s = await scenario()
     await s.staleMarker()
@@ -395,6 +444,7 @@ describe('deterministic stale acquisition orderings', () => {
     })
     const delayed = s.start(b)
     await observed(hooks.lifetime, checked.entered)
+    await s.expireTurn()
     const first = s.start([])
     await observed(hooks.lifetime, removing.entered)
     const live = await markerOwner(s.marker)
@@ -428,6 +478,7 @@ describe('deterministic stale acquisition orderings', () => {
     })
     const delayed = s.start([])
     await observed(hooks.lifetime, checked.entered)
+    await s.expireTurn()
     const first = s.start([])
     await observed(hooks.lifetime, writing.entered)
     checked.resume()
@@ -465,6 +516,7 @@ describe('deterministic stale acquisition orderings', () => {
     })
     const delayed = s.start([])
     await observed(hooks.lifetime, checked.entered)
+    await s.expireTurn()
     const first = s.start([], {
       step: 'stale-lock-confirmed',
       gate: confirmed,
@@ -509,6 +561,7 @@ describe('deterministic stale acquisition orderings', () => {
       })
       const delayed = s.start(b)
       await observed(hooks.lifetime, checked.entered)
+      await s.expireTurn()
       const first = s.start([])
       await observed(hooks.lifetime, removing.entered)
       checked.resume()

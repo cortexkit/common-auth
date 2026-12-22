@@ -53,6 +53,28 @@ try {
       stage: 'directory-create',
     })
     console.log(JSON.stringify({ deletionRaces: 1 }))
+  } else if (mode === 'turn') {
+    // Another contender's recovery turn is being deleted while the release
+    // wants to take the stale marker away.
+    const lease = await acquireRefreshFileLock(options)
+    assert.ok(lease)
+    await fs.mkdir(markerPath)
+    await fs.writeFile(ownerPath, bytes)
+    await fs.utimes(markerPath, new Date(0), new Date(0))
+    const turnPath = `${lockPath}.recovering`
+    let refusals = 0
+    privateFiles.setPrivateFilesBackendForTest({
+      ...base,
+      createOwnerOnly: async (path, ...args) => {
+        if (resolve(path) === turnPath && ++refusals <= 2)
+          throw errorAt(turnPath, 'directory-create')
+        return base.createOwnerOnly(path, ...args)
+      },
+    })
+    await lease.release()
+    for (const path of [lockPath, markerPath, turnPath])
+      await assert.rejects(fs.stat(path), { code: 'ENOENT' })
+    console.log(JSON.stringify({ refusals }))
   } else if (mode === 'lock') {
     for (const outer of [undefined, withLock]) {
       await deletingLockCreateFixture({

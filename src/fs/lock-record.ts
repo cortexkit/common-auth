@@ -49,6 +49,20 @@ export function isWindowsAccessDeniedCreate(
   )
 }
 
+/** The same refusal for the directories that evictors create beside a lock. */
+export function isWindowsAccessDeniedEvictionDirectory(
+  error: unknown,
+  lockPath: string,
+): error is PrivateFileError {
+  if (!(error instanceof PrivateFileError)) return false
+  const prefix = resolve(lockPath)
+  return (
+    error.path.startsWith(prefix) &&
+    /^\.(evicting|recovering(\.\d+)?)$/.test(error.path.slice(prefix.length)) &&
+    isWindowsAccessDeniedCreate(error, [error.path], 'directory-create')
+  )
+}
+
 export async function readLockRecord<T>(
   path: string,
   read: () => Promise<T>,

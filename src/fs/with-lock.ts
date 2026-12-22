@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path'
 import {
   isWindowsAccessDeniedCreate,
+  isWindowsAccessDeniedEvictionDirectory,
   isWindowsAccessDeniedRead,
 } from './lock-record.js'
 import {
@@ -85,11 +86,7 @@ export function isChangingLockRecordAtPath(
       paths.includes(error.path)) ||
     (windowsPrivateFiles &&
       (isWindowsAccessDeniedCreate(error, [path], 'create') ||
-        isWindowsAccessDeniedCreate(
-          error,
-          [`${path}.evicting`],
-          'directory-create',
-        )))
+        isWindowsAccessDeniedEvictionDirectory(error, path)))
   )
 }
 

@@ -19,6 +19,10 @@ test('lease release retries access-denied marker creates while its holder delete
   expect(await probe('marker')).toEqual({ deletionRaces: 1 })
 })
 
+test('lease release retries an access-denied recovery turn while another contender deletes it', async () => {
+  expect(await probe('turn')).toEqual({ refusals: 3 })
+})
+
 test('acquisition retries access-denied lock creates while its holder releases', async () => {
   expect(await probe('lock')).toEqual({ deletionRaces: 2 })
 })

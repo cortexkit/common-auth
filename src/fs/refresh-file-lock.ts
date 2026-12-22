@@ -17,6 +17,7 @@ import { createLogger } from '../logger/index.js'
 import {
   DisappearedLockRecordError,
   isWindowsAccessDeniedCreate,
+  isWindowsAccessDeniedEvictionDirectory,
   isWindowsAccessDeniedRead,
   readLockRecord,
 } from './lock-record.js'
@@ -580,7 +581,7 @@ async function acquireLease(
     return (
       windowsPrivateFiles &&
       (isWindowsAccessDeniedCreate(error, [lockPath], 'create') ||
-        isWindowsAccessDeniedCreate(error, [evictPath], 'directory-create'))
+        isWindowsAccessDeniedEvictionDirectory(error, lockPath))
     )
   }
 
@@ -1160,22 +1161,81 @@ async function acquireLease(
     }
 
     if (options.onStep) await options.onStep('stale-marker-stat')
+    const turn = await takeRecoveryTurn()
+    if (turn === undefined) return 'missing'
+    let outcome: 'fresh' | 'missing' | 'recovered' | undefined
+    try {
+      outcome = await takeStaleMarker(measured, deadline)
+      return outcome
+    } finally {
+      // Turns that a crash left behind stay until the marker they were for is
+      // gone. Removing one earlier would let a second contender take it.
+      for (
+        let number = outcome === 'recovered' ? 0 : turn;
+        number <= turn;
+        number++
+      )
+        await rm(recoveryTurnPath(number), {
+          recursive: true,
+          force: true,
+        }).catch(() => {})
+    }
+  }
+
+  function recoveryTurnPath(number: number): string {
+    return `${lockPath}.recovering${number === 0 ? '' : `.${number}`}`
+  }
+
+  /**
+   * Only one contender at a time may take a stale marker away. Several measure
+   * the same one, and the first to take it makes room for a live evictor's new
+   * marker at the same path. Without turns, a second contender could take that
+   * one right after its own last check. During a turn the measured marker can't
+   * be replaced: only its own long overdue holder could still remove it.
+   *
+   * A turn older than the marker's lifetime was left behind by a crash. It isn't
+   * removed, because two contenders could then remove and retake it in turn;
+   * the next number is taken instead, which only one of them can create.
+   *
+   * Versions of this library without turns can still take a marker at any time,
+   * so a taken marker is checked and put back if it is another one.
+   *
+   * Returns the number of the turn, or undefined while another one is taken.
+   */
+  async function takeRecoveryTurn(): Promise<number | undefined> {
+    for (let number = 0; ; number++) {
+      const path = recoveryTurnPath(number)
+      try {
+        if (windowsPrivateFiles) await createPrivateDirectoryExclusive(path)
+        else await mkdir(path)
+        return number
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      }
+      const turn = await stat(path).catch(() => undefined)
+      if (!turn || turn.mtimeMs + EVICT_TTL > now()) return undefined
+    }
+  }
+
+  async function takeStaleMarker(
+    measured: MarkerSnapshot,
+    deadline?: number,
+  ): Promise<'fresh' | 'missing' | 'recovered'> {
     const claimedPath = `${evictPath}.${randomUUID()}`
     const retryUntil = Math.min(
       deadline ?? Number.POSITIVE_INFINITY,
       performance.now() + WINDOWS_CLAIM_RETRY_MS,
     )
     for (;;) {
-      // Another contender can have recovered this marker since it was measured
+      // Another contender can have recovered this marker since it was measured,
       // and a live evictor can have created a new one at the same path. Taking
       // that one would let two processes act on the lock at once.
       //
-      // This check and the rename are not atomic: a marker replaced between
-      // them is still displaced, which the check of the claim below detects
-      // and undoes. Its owner is without a marker meanwhile, and if it is
-      // already past its last ownership check it can delete a lock that a
-      // contender acquires in that time. Only a kernel lock can close this
-      // window.
+      // The check and the rename are not atomic. A marker replaced between them,
+      // which the turn rules out except as described there, is displaced: the
+      // check of the claim below detects and undoes that. Its owner is without
+      // a marker meanwhile, and if it is already past its last ownership check
+      // it can delete a lock that a contender acquires in that time.
       let current: MarkerSnapshot
       try {
         current = await snapshotMarker(evictPath)
@@ -1503,9 +1563,10 @@ async function acquireLease(
           // With the marker still owned, cooperating users cannot replace the
           // lock in this window. The marker itself can be lost here in two ways:
           // this process is suspended past the marker's expiry, or a contender
-          // that measured an earlier stale marker renames this one away between
-          // its last identity check and its rename. In both cases this can delete
-          // a successor's lock; only a kernel lock gives an atomic guarantee.
+          // that measured an earlier stale marker takes this one by mistake (see
+          // takeRecoveryTurn for when that is still possible). In both cases
+          // this can delete a successor's lock; only a kernel lock gives an
+          // atomic guarantee.
           if (evictionMarkerTestHooks?.beforeStaleLockRemove)
             await evictionMarkerTestHooks.beforeStaleLockRemove(lockPath)
           await removeLeaseObject(lockPath)
