@@ -2348,7 +2348,8 @@ accounts.
 
 - *Which account keeps the row.* First the account that holds the row's own
   credential, under either spelling: a vault may rename its records one by one,
-  and until it is done an alias can still have the old identity. Then an exact
+  and until it is done an alias can still have the old identity. When two rows
+  join that way, the one listed first stays. Then an exact
   match, then an account that holds an alias of the row; all of them also keep
   the quota. An account that shares no credential with the
   row (a new sign-in) keeps it only if the two are each other's single

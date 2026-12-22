@@ -334,8 +334,8 @@ interface PreviousRowAssignment {
  * another group's weaker claim (one listed earlier that only shares an alias
  * with it). Used for per-person grouping, for `sameAccount`, or for both.
  *
- * The order is: a row whose own credential is in the group and whose identity
- * `also` accepts, then a row with the group's own identity, then a row whose
+ * The order is: once `also` accepts a changed identity, a row whose own
+ * credential is in the group; then a row with the group's own identity, then a row whose
  * identity `also` accepts and whose alias is in the group, then a row without an
  * identity. The credential comes before an equal identity because a vault can
  * rename an account's records one by one: the list in between still has the
@@ -372,11 +372,13 @@ function assignPreviousRows(
     const own = (row: VaultRosterRow) => exact(row) && row.personId === person
     const shared = (row: VaultRosterRow) =>
       exact(row) && row.personId === undefined
+    const samePerson = (row: VaultRosterRow) =>
+      !byPerson || row.personId === undefined || row.personId === person
     const respelled = (row: VaultRosterRow) =>
       also !== undefined &&
       identity !== undefined &&
       row.accountIdentity !== undefined &&
-      (!byPerson || row.personId === undefined || row.personId === person) &&
+      samePerson(row) &&
       also(row.accountIdentity, identity)
     const exactChoices: Array<(row: VaultRosterRow) => boolean> =
       identity === undefined
@@ -392,19 +394,28 @@ function assignPreviousRows(
               (row) => shared(row) && hasMember(row),
               shared,
             ]
+    // Two rows can join in one account when a single record changes. Both then
+    // serve a login of this group, and the one listed first stays, whichever
+    // of them recorded the other spelling.
+    const serving = (row: VaultRosterRow) =>
+      members.has(row.credentialId) &&
+      (respelled(row) || (exact(row) && samePerson(row)))
+    const renamed = previousRows.some(
+      (row) => members.has(row.credentialId) && respelled(row),
+    )
     // Under per-person grouping the least known group takes an anonymous row
     // first; without it the groups' own order decides.
     const anonymousRank =
       !byPerson || identity === undefined ? 0 : person === undefined ? 1 : 2
     const choices = [
-      (row: VaultRosterRow) => members.has(row.credentialId) && respelled(row),
+      renamed ? serving : never,
       ...exactChoices,
       ...Array.from({ length: 5 - exactChoices.length }, () => never),
       (row: VaultRosterRow) => hasMember(row) && respelled(row),
       ...Array.from({ length: anonymousRank }, () => never),
       anonymous,
     ]
-    return { key, choices, respelled }
+    return { key, members, choices, respelled }
   })
   const assigned = new Map<string, VaultRosterRow>()
   const kept = new Set<VaultRosterRow>()
@@ -425,11 +436,29 @@ function assignPreviousRows(
   if (!also) return { assigned, newSignIns }
   // Collect every pair before assigning any: an assignment made on the way
   // would make an ambiguous pair look like the only one left.
+  //
+  // A login that a row already had is no new sign-in, and a row with a login in
+  // this list was not replaced by one: both only lost their row to another
+  // login when accounts split or joined.
+  const known = new Set(previousRows.flatMap(memberIds))
+  const listed = new Set(
+    groups.flatMap(({ ordered }) =>
+      ordered.map((entry) => entry.credential.credentialId),
+    ),
+  )
   const pairs = plans
-    .filter((plan) => !assigned.has(plan.key))
+    .filter(
+      ({ key, members }) =>
+        !assigned.has(key) && ![...members].some((id) => known.has(id)),
+    )
     .flatMap(({ key, respelled }) =>
       previousRows
-        .filter((row) => !kept.has(row) && respelled(row))
+        .filter(
+          (row) =>
+            !kept.has(row) &&
+            respelled(row) &&
+            !memberIds(row).some((id) => listed.has(id)),
+        )
         .map((row) => ({ key, row })),
     )
   for (const { key, row } of pairs) {

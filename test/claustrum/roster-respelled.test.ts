@@ -605,3 +605,59 @@ for (const gains of [true, false])
             }
           }
     })
+
+test('from every mix of identities, any login that changes keeps its row and its on/off state', () => {
+  const spellings = [SHORT, ORG_1, ORG_2]
+  const accepted = (from: string, to: string) =>
+    from === to || sameAccount(from, to)
+  const mixes = spellings.flatMap((a) =>
+    spellings.flatMap((b) => spellings.map((c) => [a, b, c])),
+  )
+  const walk = (roster: VaultRosterFile, now: string[], depth: number) => {
+    if (depth === 0) return
+    for (const changed of [0, 1, 2])
+      for (const to of spellings) {
+        const from = now[changed]!
+        if (to === from || !accepted(from, to)) continue
+        const identities = now.with(changed, to)
+        const next = project(
+          roster,
+          names.map((name, index) => login(name, identities[index])),
+        )
+        const label = JSON.stringify({ rows: roster.rows, identities })
+        expect(new Set(next.rows.map((row) => row.routeId)).size, label).toBe(
+          next.rows.length,
+        )
+        for (const row of next.rows) {
+          const members = [row.credentialId, ...(row.aliases ?? [])]
+          // The first row whose own login is in this account.
+          const continued = roster.rows.find(
+            (entry) =>
+              members.includes(entry.credentialId) &&
+              accepted(entry.accountIdentity!, row.accountIdentity!),
+          )
+          if (continued) expect(row.routeId, label).toBe(continued.routeId)
+          // Off exactly when one of its logins was off.
+          expect(row.enabled, label).toBe(
+            members.every((id) => rowOf(roster, id.split(':')[2]!).enabled),
+          )
+        }
+        walk(next, identities, depth - 1)
+        // The person may change their mind between two lists.
+        for (const row of next.rows)
+          walk(
+            (row.enabled ? switchOff : switchOn)(
+              next,
+              row.credentialId.split(':')[2]!,
+            ),
+            identities,
+            depth - 1,
+          )
+      }
+  }
+  for (const mix of mixes)
+    for (const off of [undefined, ...names]) {
+      const roster = before(names.map((name, index) => login(name, mix[index])))
+      walk(off ? switchOff(roster, off) : roster, mix, 2)
+    }
+})
