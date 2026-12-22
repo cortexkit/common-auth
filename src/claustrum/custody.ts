@@ -1279,8 +1279,7 @@ export class ClaustrumScopedCustody {
     try {
       token = await this.#token(signal)
     } catch (error) {
-      this.#kept.clear()
-      this.#clearUsageOwnership()
+      if (!signal?.aborted) this.#dropAllReceipts()
       throw error
     }
     if (phaseDiagnostics.hasSubscribers)
@@ -1292,10 +1291,7 @@ export class ClaustrumScopedCustody {
       inventory = await this.#call(() => this.#client.listScoped(token), signal)
     } catch (error) {
       // The call already handled reachability; only apply the receipt drop here.
-      if (dropsReceipts(error)) {
-        this.#kept.clear()
-        this.#clearUsageOwnership()
-      }
+      if (!signal?.aborted && dropsReceipts(error)) this.#dropAllReceipts()
       throw error
     } finally {
       if (phaseDiagnostics.hasSubscribers)
@@ -1414,8 +1410,7 @@ export class ClaustrumScopedCustody {
     if (classifyVaultFailure(error) === 'unreachable') this.transportLost(error)
     else {
       this.reachable()
-      this.#kept.clear()
-      this.#clearUsageOwnership()
+      this.#dropAllReceipts()
     }
   }
 
@@ -1424,6 +1419,15 @@ export class ClaustrumScopedCustody {
     this.#kept.delete(credentialId)
     this.#usageServed.delete(credentialId)
     this.#usage.forget(credentialId)
+  }
+
+  /**
+   * After a refused or unreadable enrollment, no receipt may serve. A caller
+   * that cancels says nothing about the enrollment, so callers skip this then.
+   */
+  #dropAllReceipts(): void {
+    this.#kept.clear()
+    this.#clearUsageOwnership()
   }
 
   #clearUsageOwnership(): void {
@@ -1518,8 +1522,7 @@ export class ClaustrumScopedCustody {
     try {
       token = await this.#token(signal)
     } catch (error) {
-      this.#kept.clear()
-      this.#clearUsageOwnership()
+      if (!signal?.aborted) this.#dropAllReceipts()
       throw error
     }
     // Look the receipt up only now: the token read drops receipts of an earlier

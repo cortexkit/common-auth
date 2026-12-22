@@ -1053,6 +1053,39 @@ describe('scoped credential refresh failure', () => {
     },
   )
 
+  test.each(['send', 'listing'])(
+    'a %s cancelled during the enrollment read keeps every receipt',
+    async (kind) => {
+      const token = { token: '01'.repeat(32), token_generation: 1 }
+      let read = async () => token
+      const { custody, client } = fixture(
+        {},
+        { ...clock(), readToken: () => read() },
+      )
+      await custody.authorize(identity)
+      const reading = deferred<void>()
+      const held = deferred<typeof token>()
+      read = () => {
+        reading.resolve()
+        return held.promise
+      }
+      const controller = new AbortController()
+      const cancelled =
+        kind === 'send'
+          ? custody.authorize(identity, controller.signal)
+          : custody.discover(controller.signal)
+      await reading.promise
+      controller.abort()
+      held.resolve(token)
+      await expect(cancelled).rejects.toThrow()
+
+      read = async () => token
+      client.getScoped = failTransport
+      expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+      custody.close()
+    },
+  )
+
   test('a listing under a changed enrollment drops a receipt shown as active', async () => {
     const { custody, client, rotate } = fixture({}, clock())
     await custody.authorize(identity)
