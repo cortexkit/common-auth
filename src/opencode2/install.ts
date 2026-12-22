@@ -764,10 +764,12 @@ async function installAuth<Q, A>(
    * Owns selection through its transport handoff, not just the adapter calls.
    * Deleting a session's tokens revokes its old calls without poisoning reuse of
    * that id. Each await must recheck before calling the adapter or publishing.
+   * `interrupted` tells whether the user stopped the session's run since this
+   * call began. It does not revoke the call, which still records what it learned.
    */
   const withSelection = async <T>(
     scope: RequestScope,
-    run: (assertActive: () => void) => Promise<T>,
+    run: (assertActive: () => void, interrupted: () => boolean) => Promise<T>,
   ): Promise<T> => {
     if (disposal) throw selectionRevoked(scope)
     let selections = inFlight.get(scope.sessionID)
@@ -781,8 +783,14 @@ async function installAuth<Q, A>(
       if (disposal || !selections.tokens.has(token))
         throw selectionRevoked(scope)
     }
+    const generation = selections.interruptGeneration
+    // State created again for a reused session id counts its interrupts from
+    // zero, so an equal count proves nothing unless the state is the same one.
+    const interrupted = () =>
+      inFlight.get(scope.sessionID) !== selections ||
+      selections.interruptGeneration !== generation
     try {
-      return await run(assertActive)
+      return await run(assertActive, interrupted)
     } finally {
       selections.tokens.delete(token)
       // An old call may settle after a new call has reused the session id.
@@ -1739,7 +1747,11 @@ async function installAuth<Q, A>(
         }
         const rec = picked
         const vetoed = () => rec.hostRetry === 'veto'
-        await withSelection(rec.scope, async (assertActive) => {
+        // Nothing above awaits on the way here, so `interrupted` covers the
+        // whole hook. Once the user stops the run, the host discards this hook's
+        // decision: it may still record limits, but must queue no account for
+        // the next prompt to inherit.
+        await withSelection(rec.scope, async (assertActive, interrupted) => {
           const checkRetryActive = assertActive
           const retrySameAccount = adapter.retrySameAccount?.bind(adapter)
           const handle = rec.attempt
@@ -1813,6 +1825,7 @@ async function installAuth<Q, A>(
                 checkRetryActive()
                 const accountId = handle.accountId
                 const active = () =>
+                  !interrupted() &&
                   attempts.has(rec.id) &&
                   rec.accountId === accountId &&
                   pickForRetry(draft.sessionID) === rec &&
@@ -1915,7 +1928,8 @@ async function installAuth<Q, A>(
           }
           // Recheck after entering selection before attributing an identity-less error.
           if (mixed(draft.sessionID) && !pinned) {
-            await hostDecides()
+            if (interrupted()) draft.decision = { retry: false }
+            else await hostDecides()
             return
           }
           rec.judged = true
@@ -1942,15 +1956,20 @@ async function installAuth<Q, A>(
             retireRequest(rec.request)
             return { decision, reason: 'output-started' as const }
           }
-          const { decision, reason } = await inChoiceOrder(
+          // No outcome means the user stopped the run before a retry was queued.
+          const retryOutcome = await inChoiceOrder(
             rec.scope.sessionID,
             async () => {
               checkRetryActive()
+              // Any retry still held belongs to the interrupt's own cleanup, or
+              // to a newer run.
+              if (interrupted()) return undefined
               if (mixed(draft.sessionID) && !pinned) return mixedOutcome()
               const old = pendingRetries.get(rec.key)
               pendingRetries.delete(rec.key)
               if (old) await releaseRetry(old)
               checkRetryActive()
+              if (interrupted()) return undefined
               if (mixed(draft.sessionID)) return mixedOutcome()
               let decision: SessionRetryDecision = hostDecision
               let reason: RetryReason
@@ -2066,6 +2085,10 @@ async function installAuth<Q, A>(
                     if (next) await releaseChoice(next)
                     throw error
                   }
+                  if (interrupted()) {
+                    if (next) await releaseChoice(next)
+                    return undefined
+                  }
                   // A foreign transport may have arrived while choosing. Do not
                   // publish or retain a retry choice for an unidentified call.
                   if (mixed(draft.sessionID)) {
@@ -2162,6 +2185,11 @@ async function installAuth<Q, A>(
                 }
               }
               if (disposal) checkRetryActive()
+              // The user can also stop the run while an unused choice is released.
+              if (interrupted()) {
+                if (next) await releaseChoice(next)
+                return undefined
+              }
               draft.decision = decision
               // The host's retry runs `model.request` again for this attempt's
               // session and kind; that next attempt, and no other attempt of the
@@ -2196,6 +2224,12 @@ async function installAuth<Q, A>(
             },
           )
           checkRetryActive()
+          if (!retryOutcome) {
+            draft.decision = { retry: false }
+            retireRequest(rec.request)
+            return
+          }
+          const { decision, reason } = retryOutcome
           await emitRetry({
             sessionID: draft.sessionID,
             ...(rec.accountId === undefined
@@ -2250,9 +2284,9 @@ async function installAuth<Q, A>(
     const observedOrder = ++retryOrder
     // OpenCode does not identify which run ended. Keep output pins on other
     // terminals, but let the next prompt choose afresh after a user interrupt.
-    // A late interrupt could let a newer reply change accounts, but only if the
-    // installer falls far enough behind for the next run to start, show output,
-    // be cut off and queue its continuation before the interrupt is observed.
+    // A late interrupt could let a newer reply change accounts or lose its
+    // retry, but only if the installer falls far enough behind for the next run
+    // to start, fail and reach its retry hook before the interrupt is observed.
     if (userInterrupted) {
       const selections = inFlight.get(sessionID)
       if (selections) selections.interruptGeneration++
