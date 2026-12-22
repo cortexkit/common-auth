@@ -452,8 +452,7 @@ and sticky-ancestor acceptance. POSIX logger flushes remain synchronous.
 
 Reads use the backend's same-handle verify-and-read, not verify-then-Node-open.
 The exact published read policy (including elevated owners and file inheritance
-under a pinned protected parent) supersedes the earlier design; see the dated
-update in [Windows private-files design](../research/windows-private-files/DESIGN.md).
+under a pinned protected parent) supersedes the earlier design.
 New stages are protected and verified while empty by `createPrivateFile` before
 bytes are written. Windows replacement never unlinks its destination first:
 only rename gets six maximum attempts, with delays 10/20/40/80/100 ms and a
@@ -485,8 +484,7 @@ been readable and credentials may need rotation. Enrollment token cleanup is
 not part of migration. Enrollment token publication belongs to
 claustrum-client's coordinated adoption, not this common-auth change.
 
-The private-file writers/readers listed in the [Windows design adoption inventory](../research/windows-private-files/DESIGN.md#4-adoption-inventory)
-are implemented as follows:
+The private-file writers and readers are implemented as follows:
 
 | Site | Windows protection and caller obligation |
 | --- | --- |
@@ -534,8 +532,7 @@ passed on implementation/harness commit `9044ba1c033b8764c4d6c13eace5311bbb33e9e
 seven real tests on each runner/runtime. The job provisions and warms one
 standard-user profile before the suites, then reuses its masked credential while
 retaining a fresh public-read positive control for every denial; cleanup is an
-always-run required gate. Per-probe timeouts were not increased. See [qualification and limits](../research/windows-private-files/QUALIFICATION.md)
-for evidence paths and what this result does **not** establish. This qualifies
+always-run required gate. Per-probe timeouts were not increased. This qualifies
 the tested local-NTFS combinations, not arbitrary Windows volumes or consumers'
 direct writers.
 
@@ -2318,8 +2315,9 @@ it compares a kept receipt with the vault's listing after `refresh_failed`. The
 fresh receipt keeps the roster identity as its resolved identity so later
 exact checks still identify the row. The hook does not change corrupt legacy
 add handling, attribution fences (including a refresh already in flight),
-duplicate detection between rows, routing pins, or the exact checks of the
-roster that forget kept receipts and served usage.
+duplicate detection between rows, routing pins, or the roster's own
+exact checks, which decide when a kept receipt is forgotten and which row served
+usage belongs to.
 
 **Changing the recorded spelling.** Use `restampIdentity` to change a known
 identity in place. Supply the exact recorded `from`, the new `to`, and the
@@ -2861,7 +2859,7 @@ Set `groupByPerson: true` on `ClaustrumConsumer` (or on `ClaustrumDiscoveryHub`,
 
 ### ./opencode2
 
-Multi-account auth on OpenCode 2 (`@opencode/*` GA, built against `@opencode/plugin` 2.0.21, an optional peer) through the host's own provider drivers and session hooks. The host keeps the transport: its HTTP client, its WebSocket and its own `previous_response_id` chaining. Nothing here opens a connection. The recipe and its evidence are in `research/opencode2-thin/REPORT.md` (mock) and `research/opencode2-hooks-real/REPORT.md` (real backend, caching kept); the loopback proxy in `research/opencode2-loopback/` stays a fallback for the WebSocket path only.
+Multi-account auth on OpenCode 2 (`@opencode/*` GA, built against `@opencode/plugin` 2.0.21, an optional peer) through the host's own provider drivers and session hooks. The host keeps the transport: its HTTP client, its WebSocket and its own `previous_response_id` chaining. Nothing here opens a connection. The recipe was measured against a mock and against the real backend, where prompt caching was kept.
 
 Runtime exports: `installOpenCode2Auth(ctx, adapter, options?)`, `registerOpenCode2AuthMethods(ctx, options)`, `placeholderCredential`, `placeholderSecret`, `isPlaceholderCredential`, `PLACEHOLDER_PREFIX`, `PLACEHOLDER_LIFETIME_MS`, `PLACEHOLDER_METADATA_KEY`, `VAULT_ACTIVATION_INSTRUCTIONS`, `OpenCode2AuthError`, `applyHeaderEdits`, `watchServerSentEvents`, `DEFAULT_MAX_RECORDS` (512), `MAX_RETRY_HOLD_MS` (3,621,000), `MAX_TERMINAL_HOLD_MS` (691,200,000), `ATTEMPT_HEADER` (`x-common-auth-attempt`). Type exports: `OpenCode2AuthAdapter`, `Attempt`, `AttemptOutcome`, `AttemptEndReason`, `AccountHeadersResult`, `ResponseAccount`, `OpenCode2HookContext`, `OpenCode2AuthInstallation`, `OpenCode2AuthEvents`, `OpenCode2AuthEventName`, `InstallOpenCode2AuthOptions`, `OpenCode2AuthLogger`, `ChooseAccountInput`, `ChooseAccountResult`, `RetryHold`, `RetryWake`, `RetryDisposition`, `RetryWaitThenReselect`, `AccountRequest`, `RequestScope`, `RequestKind`, `HeaderEdits`, `LimitSignal`, `EventVerdict`, `HostError`, `Transport`, `RetryReason`, `SelectingHook`, `OpenCode2AuthFailureKind`, `PoolAuthorization`, `PoolLoginMethod`, `RegisterOpenCode2AuthMethodsOptions`, `VaultActivationMethod`, `LoginContext`, `FormAnswer`, `ServerSentEvent`.
 
@@ -3027,7 +3025,7 @@ The installer does not abort the host's request. Before disposal, an abandoned a
 
 Per-attempt values belong in `data`, not in headers: the host keys a session's WebSocket on its handshake headers, so a header that changes per attempt opens a new socket every turn and loses incremental continuation. With a per-attempt handshake header on 2.0.21, the second turn used a new socket with no `previous_response_id` and the full input. The attempt mark does not count: the host keys the socket on the headers the handshake hook leaves, and the installer removes the mark there (verified on 2.0.22).
 
-**WebSocket frame rewrite (library decision).** The host chains turns by diffing its own request as it was before `experimental.ws.send` ran (`research/opencode2-thin/REPORT.md` §4), so a rewrite applied uniformly to every frame keeps `previous_response_id` continuation incremental; a rewrite that alters, drops or reorders the host's `input` items, changes `previous_response_id`, or is applied to some frames and not others, leaves the server's view out of step. Items the rewrite adds become part of the server's history, which the host never re-reads on an incremental turn, so adding (for example a settings update just before a new user message) keeps the follow-up turn incremental. The hook therefore rewrites every frame of the provider, attributed or not.
+**WebSocket frame rewrite (library decision).** The host chains turns by diffing its own request as it was before `experimental.ws.send` ran, so a rewrite applied uniformly to every frame keeps `previous_response_id` continuation incremental; a rewrite that alters, drops or reorders the host's `input` items, changes `previous_response_id`, or is applied to some frames and not others, leaves the server's view out of step. Items the rewrite adds become part of the server's history, which the host never re-reads on an incremental turn, so adding (for example a settings update just before a new user message) keeps the follow-up turn incremental. The hook therefore rewrites every frame of the provider, attributed or not.
 
 That guarantee is narrower than history equivalence. "Add-only" keeps the host's order and its continuation; it does not make a history replayed in full after a reconnect equal the history accumulated incrementally. Incrementally, each frame carries only the new items, so a deterministic insertion made in every frame lands at every network boundary of the accumulated history; a full replay is one frame, and the same rewrite inserts the item once. The server-side histories, and their cache prefixes, then differ after every reconnect. A rewrite that only adds or changes settings fields is unaffected. An adapter that inserts `input` items must prove, for its own insertion, that the accumulated incremental history equals the rewritten full replay (including across tool loops), or accept the divergence and name its cost (a cache miss and a different prompt after each reconnect). The placement contract's frame-rewrite scenario checks continuation on a reused socket, not this equivalence.
 
@@ -3162,4 +3160,4 @@ A cancellation notification identifies a cleared pending timer, not completion o
 
 ### Awaited stale-lock removal barrier (0.10.0)
 
-`./fs` acquisition's optional `onStep` now includes `stale-lock-observed`, awaited after the first liveness check and before marker mkdir, and `stale-lock-removed`, awaited after stale removal and the post-removal marker check, before exclusive recreation. Plugins need not supply this callback; without it acquisition behavior is unchanged. A callback may pause acquisition but does not reserve the pathname. Both are new members of the awaited `onStep` union, control barriers like the existing steps, not fire-and-forget observers: an exhaustive switch over `onStep` steps fails typechecking until it handles them, and an observer must ignore steps it does not recognise rather than read them as completion. A rejected `stale-lock-observed` callback ends the acquisition before the eviction marker is taken; a rejected `stale-lock-removed` callback ends it after the stale file is removed and before recreation, with the marker released. The deterministic acquisition tests verify refusal of a fresh occupied marker and preservation of a replacement lock owner during the second liveness check, exclusive-recreation failure and delayed retry. See `research/load-probe/ACQUISITION-ORDERINGS.md`; the existing 512-round contention smoke count is unchanged.
+`./fs` acquisition's optional `onStep` now includes `stale-lock-observed`, awaited after the first liveness check and before marker mkdir, and `stale-lock-removed`, awaited after stale removal and the post-removal marker check, before exclusive recreation. Plugins need not supply this callback; without it acquisition behavior is unchanged. A callback may pause acquisition but does not reserve the pathname. Both are new members of the awaited `onStep` union, control barriers like the existing steps, not fire-and-forget observers: an exhaustive switch over `onStep` steps fails typechecking until it handles them, and an observer must ignore steps it does not recognise rather than read them as completion. A rejected `stale-lock-observed` callback ends the acquisition before the eviction marker is taken; a rejected `stale-lock-removed` callback ends it after the stale file is removed and before recreation, with the marker released. The deterministic acquisition tests verify refusal of a fresh occupied marker and preservation of a replacement lock owner during the second liveness check, exclusive-recreation failure and delayed retry. The existing 512-round contention smoke count is unchanged.

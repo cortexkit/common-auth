@@ -11,7 +11,6 @@ test/windows/    scripts the Windows CI jobs run against real owner-only files a
 test/tooling/    tests of the scripts in scripts/
 scripts/         gate.sh, build-time dependency checks, the source-evidence check
 docs/            adoption-inventory.md, sources.md, host-vault.md, session-cache-policy.md
-research/        spike reports behind the OpenCode 2 design
 ```
 
 `bun run build` checks installed dependency ranges, compiles `src/` to `dist/` with `tsc -p tsconfig.build.json`, and checks that `@cortexkit/private-files` stayed external. `tsc` never deletes outputs of removed sources, so pack release candidates from a clean checkout.
