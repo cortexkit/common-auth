@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Stats } from 'node:fs'
+import type { BigIntStats, Stats } from 'node:fs'
 import {
   link,
   lstat,
@@ -319,11 +319,21 @@ export interface EvictionMarkerTestHooks {
     evictPath: string,
     ownerPath: string,
   ) => Promise<unknown> | unknown
+  /** Runs after stale recovery's last identity check, before its rename. */
+  beforeStaleRename?: (evictPath: string) => Promise<void> | void
+  /** Runs after stale recovery's rename, before the claim is checked. */
+  afterStaleRename?: (
+    evictPath: string,
+    claimedPath: string,
+  ) => Promise<void> | void
+  /** Runs after an evictor's last ownership check, before it deletes the lock. */
+  beforeStaleLockRemove?: (lockPath: string) => Promise<void> | void
 }
 let evictionMarkerTestHooks: EvictionMarkerTestHooks | undefined
 /**
- * Tests only: inject a failure or a directory replacement between the
- * eviction-marker mkdir and its owner.json write. Production never sets this.
+ * Tests only: inject failures, pauses or directory replacements between the
+ * filesystem steps of eviction and stale-marker recovery. Production never
+ * sets this.
  * Not exported from the fs entry point, so it is not part of the public API.
  */
 export function setEvictionMarkerTestHooksForTest(
@@ -349,6 +359,51 @@ function sameMarkerDirectory(
     return false
   return true
 }
+
+/** One observation of a marker directory: which directory it is, and whose. */
+type MarkerSnapshot = {
+  // Nanosecond and 64-bit values: rounded ones could make two markers equal.
+  stats: Pick<
+    BigIntStats,
+    'dev' | 'ino' | 'birthtimeNs' | 'mtimeNs' | 'ctimeNs'
+  >
+  /** The text of owner.json, or why there is none. */
+  owner: string
+}
+
+/**
+ * Whether nothing replaced or changed the marker between two observations.
+ * `renamed` says that this process renamed it in between.
+ */
+function sameMarkerSnapshot(
+  measured: MarkerSnapshot,
+  current: MarkerSnapshot,
+  renamed = false,
+): boolean {
+  const before = measured.stats
+  const after = current.stats
+  // An inode number can be reused at once for a replacement, and a holder
+  // that was slow to write owner.json changes a directory it never replaced.
+  // The times and the owner record cover both.
+  return (
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.mtimeNs === after.mtimeNs &&
+    // Where the filesystem or runtime records no creation time, the change
+    // time can be reported in its place, and a rename updates that one. After
+    // a rename such a value says nothing about the directory.
+    (before.birthtimeNs === after.birthtimeNs ||
+      (renamed && after.birthtimeNs === after.ctimeNs)) &&
+    measured.owner === current.owner
+  )
+}
+
+/**
+ * How long stale recovery repeats a rename that Windows refuses. Windows can
+ * refuse to rename a directory while another process has a file in it open, and
+ * every contender briefly opens owner.json to read who holds the marker.
+ */
+const WINDOWS_CLAIM_RETRY_MS = 250
 
 /**
  * An ownerless marker older than this is recoverable without waiting for the
@@ -504,9 +559,9 @@ async function acquireLease(
   let terminalIOError: unknown
   let renewalInFlight: Promise<void> | null = null
   // Only the owner of this exclusively-created marker may remove or renew a
-  // lock. A contender recovering a stale marker can accidentally rename a newer
-  // marker instead; checking its owner file before each mutation prevents the
-  // displaced owner from continuing to act on the lock.
+  // lock. A contender recovering a stale marker can, in a very small window,
+  // rename a newer marker instead. Checking its owner file before each mutation
+  // stops a displaced owner at its next check, but not one already past it.
   const evictPath = `${lockPath}.evicting`
   const evictOwnerPath = join(evictPath, 'owner.json')
   const evictOwnerId = randomUUID()
@@ -955,12 +1010,69 @@ async function acquireLease(
     return true
   }
 
+  async function readMarkerOwner(markerPath: string): Promise<string> {
+    const ownerPath = join(markerPath, 'owner.json')
+    try {
+      const text = await readLockRecord(ownerPath, () =>
+        readPrivateText(ownerPath, windowsPrivateFiles),
+      )
+      return `record:${text}`
+    } catch (error) {
+      // An owner that can't be read doesn't block recovery of a stale marker,
+      // but it only matches a marker whose owner can't be read either.
+      return (error as NodeJS.ErrnoException).code === 'ENOENT'
+        ? 'absent'
+        : 'unreadable'
+    }
+  }
+
+  async function snapshotMarker(markerPath: string): Promise<MarkerSnapshot> {
+    // The stat comes last, so a replacement during the owner read shows in it.
+    const owner = await readMarkerOwner(markerPath)
+    return { owner, stats: await stat(markerPath, { bigint: true }) }
+  }
+
+  /**
+   * Move a marker taken by mistake back to the marker path, if that is free.
+   * Returns false when it could not be put back; never replaces a marker.
+   */
+  async function restoreDisplacedMarker(claimedPath: string): Promise<boolean> {
+    try {
+      if (windowsPrivateFiles) {
+        // Windows does not rename a directory over one that has contents. Under
+        // a runtime that replaces an empty one, a marker created since this
+        // check loses its directory before its owner is written: that write
+        // then finds the restored owner.json and its creator backs off.
+        const free = await lstat(evictPath).then(
+          () => false,
+          (error) => (error as NodeJS.ErrnoException).code === 'ENOENT',
+        )
+        if (!free) return false
+      } else {
+        // POSIX rename silently replaces an empty directory, which is what a
+        // marker is until its owner is written. Creating the path exclusively
+        // proves it is free, and the rename then replaces only this directory
+        // or fails. One left by a failed rename has no owner, so any contender
+        // can recover it after the short grace.
+        await mkdir(evictPath)
+      }
+      await rename(claimedPath, evictPath)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 'fresh' means the marker belongs, or may belong, to a live holder and the
+   * caller must back off. It includes a marker replaced after it was measured.
+   */
   async function recoverStaleEvictionMarker(
     deadline?: number,
   ): Promise<'fresh' | 'missing' | 'recovered'> {
-    let evictStat: Awaited<ReturnType<typeof stat>>
+    let evictStat: BigIntStats
     try {
-      evictStat = await stat(evictPath)
+      evictStat = await stat(evictPath, { bigint: true })
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
       throw error
@@ -978,7 +1090,8 @@ async function acquireLease(
         throw error
       }
     }
-    if (evictStat.mtimeMs + EVICT_TTL > now()) {
+    const markerMtimeMs = Number(evictStat.mtimeNs) / 1e6
+    if (markerMtimeMs + EVICT_TTL > now()) {
       // A fresh marker with no owner is either this process's orphan (its
       // owner write just failed) or a holder that crashed between mkdir and
       // owner write. Honest holders publish owner.json within tens of
@@ -994,18 +1107,76 @@ async function acquireLease(
         else return 'fresh'
       }
       if (hasOwner) return 'fresh'
-      if (evictStat.mtimeMs + OWNERLESS_MARKER_GRACE_MS > now()) return 'fresh'
+      if (markerMtimeMs + OWNERLESS_MARKER_GRACE_MS > now()) return 'fresh'
+    }
+
+    const measured: MarkerSnapshot = {
+      stats: evictStat,
+      owner: await readMarkerOwner(evictPath),
     }
 
     if (options.onStep) await options.onStep('stale-marker-stat')
     const claimedPath = `${evictPath}.${randomUUID()}`
-    try {
-      await rename(evictPath, claimedPath)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
-      throw error
+    const retryUntil = Math.min(
+      deadline ?? Number.POSITIVE_INFINITY,
+      performance.now() + WINDOWS_CLAIM_RETRY_MS,
+    )
+    for (;;) {
+      // Another contender can have recovered this marker since it was measured
+      // and a live evictor can have created a new one at the same path. Taking
+      // that one would let two processes act on the lock at once.
+      //
+      // This check and the rename are not atomic: a marker replaced between
+      // them is still displaced, which the check of the claim below detects
+      // and undoes. Its owner is without a marker meanwhile, and if it is
+      // already past its last ownership check it can delete a lock that a
+      // contender acquires in that time. Only a kernel lock can close this
+      // window.
+      let current: MarkerSnapshot
+      try {
+        current = await snapshotMarker(evictPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+        throw error
+      }
+      if (!sameMarkerSnapshot(measured, current)) return 'fresh'
+      if (evictionMarkerTestHooks?.beforeStaleRename)
+        await evictionMarkerTestHooks.beforeStaleRename(evictPath)
+      try {
+        await rename(evictPath, claimedPath)
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') return 'missing'
+        if (
+          !windowsPrivateFiles ||
+          (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') ||
+          performance.now() >= retryUntil
+        )
+          throw error
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    if (evictionMarkerTestHooks?.afterStaleRename)
+      await evictionMarkerTestHooks.afterStaleRename(evictPath, claimedPath)
+    // Checked before anything else, so that a displaced marker is back in
+    // place as soon as possible. A claim that can't be inspected may belong to
+    // a live holder, so it counts as displaced too.
+    const claimed = await snapshotMarker(claimedPath).catch(() => undefined)
+    if (!claimed || !sameMarkerSnapshot(measured, claimed, true)) {
+      if (!(await restoreDisplacedMarker(claimedPath))) {
+        // Best effort: a copy left behind blocks nobody, and its removal
+        // failing must not turn this back-off into an error.
+        await removeClaimedMarker(claimedPath, deadline).catch(() => {})
+      }
+      return 'fresh'
     }
     if (options.onStep) await options.onStep('stale-marker-claimed')
+    await removeClaimedMarker(claimedPath, deadline)
+    return 'recovered'
+  }
+
+  async function removeClaimedMarker(claimedPath: string, deadline?: number) {
     const claimedIdentity = windowsPrivateFiles
       ? await lstat(claimedPath)
       : undefined
@@ -1023,7 +1194,6 @@ async function acquireLease(
       },
       deadline,
     )
-    return 'recovered'
   }
 
   async function withEvictionMarker(
@@ -1280,9 +1450,14 @@ async function acquireLease(
           // exists, exclusive creation cannot publish a successor; the marker
           // excludes other evictors and release/renewal. An expired holder cannot
           // renew: renewal rechecks expiry and marker ownership before publishing.
-          // With the marker still owned, cooperating users cannot replace it in
-          // this window. Arbitrary suspension across marker expiry or filesystem
-          // changes still need a kernel lock for an atomic guarantee.
+          // With the marker still owned, cooperating users cannot replace the
+          // lock in this window. The marker itself can be lost here in two ways:
+          // this process is suspended past the marker's expiry, or a contender
+          // that measured an earlier stale marker renames this one away between
+          // its last identity check and its rename. In both cases this can delete
+          // a successor's lock; only a kernel lock gives an atomic guarantee.
+          if (evictionMarkerTestHooks?.beforeStaleLockRemove)
+            await evictionMarkerTestHooks.beforeStaleLockRemove(lockPath)
           await removeLeaseObject(lockPath)
           // Fence check 3: re-verify ownership after removing the stale lock.
           if (!(await ownsEvictionMarker())) return null

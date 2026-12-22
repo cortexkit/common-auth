@@ -2,14 +2,17 @@ import { mock } from 'bun:test'
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 // Keep the simulated Windows backend, filesystem faults and clock in a child.
 const originalRm = fs.rm
 let remove = originalRm
+const originalRename = fs.rename
+let move = originalRename
 mock.module('node:fs/promises', () => ({
   ...fs,
   rm: (path, options) => remove(path, options),
+  rename: (from, to) => move(from, to),
 }))
 Object.defineProperty(process, 'platform', { value: 'win32' })
 const api = await import('@cortexkit/private-files')
@@ -63,6 +66,7 @@ async function context(onStep) {
   elapsed = 0
   sleeps = []
   remove = originalRm
+  move = originalRename
   const path = join(root, `state-${serial++}`)
   const lockPath = `${path}.release.lock`
   const evictPath = `${lockPath}.evicting`
@@ -420,6 +424,76 @@ async function cleanupCases() {
       await absent(c.lockPath)
       await absent(c.evictPath)
     }
+  }
+  await recoveryCases()
+}
+
+async function recoveryCases() {
+  const stale = async (c) => {
+    await fs.mkdir(c.evictPath)
+    await owner(c.ownerPath, 'stale-marker')
+    await fs.utimes(c.evictPath, new Date(0), new Date(0))
+  }
+  const refused = () => Object.assign(new Error('refused'), { code: 'EPERM' })
+  for (const persistent of [false, true]) {
+    // Another process that has owner.json open makes Windows refuse the rename.
+    const c = await context()
+    await stale(c)
+    const original = refused()
+    let attempts = 0
+    move = async (from, to) => {
+      if (from === c.evictPath && (++attempts === 1 || persistent))
+        throw original
+      return originalRename(from, to)
+    }
+    if (persistent) {
+      await assert.rejects(c.lease.release(), (error) => error === original)
+      assert.ok(attempts > 1)
+      assert.ok(elapsed <= 300, `the retry stays short: ${elapsed}`)
+      await fs.stat(c.ownerPath)
+    } else {
+      await c.lease.release()
+      assert.equal(attempts, 2)
+      await absent(c.lockPath)
+      await absent(c.evictPath)
+    }
+  }
+  for (const restorable of [true, false]) {
+    // A live marker replaces the stale one after its last identity check.
+    const c = await context()
+    await stale(c)
+    let taken = 0
+    let restores = 0
+    move = async (from, to) => {
+      if (from === c.evictPath && ++taken === 1) {
+        await originalRm(from, { recursive: true })
+        await fs.mkdir(from)
+        await owner(c.ownerPath)
+      } else if (to === c.evictPath) {
+        restores++
+        if (!restorable) throw refused()
+        await originalRename(from, to)
+        assert.equal(
+          JSON.parse(await fs.readFile(c.ownerPath)).ownerId,
+          'successor',
+        )
+        // Its holder finishes, which frees the marker for the release.
+        await originalRm(to, { recursive: true })
+        return
+      }
+      return originalRename(from, to)
+    }
+    await c.lease.release()
+    assert.equal(taken, 1)
+    assert.equal(restores, 1)
+    await absent(c.lockPath)
+    await absent(c.evictPath)
+    const names = await fs.readdir(root)
+    const claims = `${basename(c.evictPath)}.`
+    assert.deepEqual(
+      names.filter((name) => name.startsWith(claims)),
+      [],
+    )
   }
 }
 

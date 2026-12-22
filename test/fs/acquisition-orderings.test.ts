@@ -1,7 +1,18 @@
 import { beforeEach, describe, expect } from 'bun:test'
-import { mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { join } from 'node:path'
-import { acquireRefreshFileLockWithClock as acquireRefreshFileLock } from '../../src/fs/refresh-file-lock.js'
+import {
+  acquireRefreshFileLockWithClock as acquireRefreshFileLock,
+  setEvictionMarkerTestHooksForTest,
+} from '../../src/fs/refresh-file-lock.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { observed } from '../fixtures/observed.js'
 import { makeTempDir } from '../fixtures/scratch.js'
@@ -13,6 +24,7 @@ beforeEach(async () => {
   dir = await makeTempDir('acquisition-orderings-')
 })
 afterEach(async () => {
+  setEvictionMarkerTestHooksForTest()
   await rm(dir, { recursive: true, force: true })
 })
 type Step = Parameters<
@@ -321,5 +333,193 @@ describe('deterministic stale acquisition orderings', () => {
     ])
     expect(await s.owner()).toEqual(successor)
     await winner!.assertOwned()
+  })
+
+  const markerOwner = async (marker: string) =>
+    JSON.parse(await readFile(join(marker, 'owner.json'), 'utf8'))
+      .ownerId as string
+  const displacedCopies = async () =>
+    (await readdir(dir)).filter((name) => name.includes('.evicting.'))
+  /** A hook that parks its first caller and lets every later one through. */
+  const parkFirst = (gate: ReturnType<typeof barrier>) => {
+    let parked = false
+    return async () => {
+      if (parked) return
+      parked = true
+      await gate.park()
+    }
+  }
+
+  it('leaves alone a live marker that replaced the stale one it measured', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    const a: string[] = [],
+      b: string[] = []
+    const measured = barrier(),
+      removing = barrier()
+    const delayed = s.start(b, { step: 'stale-marker-stat', gate: measured })
+    await observed(hooks.lifetime, measured.entered)
+    // The first evictor recovers the old marker, creates its own, and stops
+    // after its last ownership check, just before it deletes the stale lock.
+    setEvictionMarkerTestHooksForTest({
+      beforeStaleLockRemove: parkFirst(removing),
+    })
+    const first = s.start(a)
+    await observed(hooks.lifetime, removing.entered)
+    const live = await markerOwner(s.marker)
+    measured.resume()
+    const second = await delayed
+    const afterSecond = await markerOwner(s.marker).catch(() => undefined)
+    removing.resume()
+    const winner = await first
+    const newcomer = await s.start([])
+    // No lease has expired, so every lock returned here is a valid holder.
+    expect(
+      [second, winner, newcomer].filter((lock) => lock !== null),
+    ).toHaveLength(1)
+    expect(winner).not.toBeNull()
+    await winner!.assertOwned()
+    expect(afterSecond).toBe(live)
+    expect(b).toEqual(['stale-lock-observed', 'stale-marker-stat'])
+  })
+
+  it('puts back a live marker displaced after the last identity check', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    const b: string[] = []
+    const checked = barrier(),
+      removing = barrier()
+    setEvictionMarkerTestHooksForTest({
+      beforeStaleRename: parkFirst(checked),
+      beforeStaleLockRemove: parkFirst(removing),
+    })
+    const delayed = s.start(b)
+    await observed(hooks.lifetime, checked.entered)
+    const first = s.start([])
+    await observed(hooks.lifetime, removing.entered)
+    const live = await markerOwner(s.marker)
+    const before = await stat(s.marker)
+    checked.resume()
+    const second = await delayed
+    const restored = await markerOwner(s.marker).catch(() => undefined)
+    const after = await stat(s.marker).catch(() => undefined)
+    removing.resume()
+    const winner = await first
+    const newcomer = await s.start([])
+    expect(
+      [second, winner, newcomer].filter((lock) => lock !== null),
+    ).toHaveLength(1)
+    expect(winner).not.toBeNull()
+    await winner!.assertOwned()
+    expect(restored).toBe(live)
+    expect(after?.ino).toBe(before.ino)
+    expect(b).toEqual(['stale-lock-observed', 'stale-marker-stat'])
+    expect(await displacedCopies()).toEqual([])
+  })
+
+  for (const written of [true, false]) {
+    it(`drops a displaced marker when ${written ? 'an owned' : 'a still ownerless'} marker took its place`, async () => {
+      const s = await scenario()
+      await s.staleMarker()
+      const b: string[] = []
+      const checked = barrier(),
+        removing = barrier()
+      let taken: number | undefined
+      let renames = 0
+      setEvictionMarkerTestHooksForTest({
+        beforeStaleRename: parkFirst(checked),
+        beforeStaleLockRemove: parkFirst(removing),
+        afterStaleRename: async (evictPath) => {
+          // The first evictor's own recovery comes first; the second rename
+          // is the one that displaces its live marker.
+          if (++renames !== 2) return
+          await mkdir(evictPath)
+          if (written)
+            await writeFile(
+              join(evictPath, 'owner.json'),
+              JSON.stringify({ ownerId: 'third', createdAt: Date.now() }),
+            )
+          taken = (await stat(evictPath)).ino
+        },
+      })
+      const delayed = s.start(b)
+      await observed(hooks.lifetime, checked.entered)
+      const first = s.start([])
+      await observed(hooks.lifetime, removing.entered)
+      checked.resume()
+      const second = await delayed
+      const current = await stat(s.marker)
+      const owner = await markerOwner(s.marker).catch((error) => error.code)
+      removing.resume()
+      expect(second).toBeNull()
+      // Its marker is gone, so the displaced evictor must not take the lock.
+      expect(await first).toBeNull()
+      expect(renames).toBe(2)
+      expect(taken).toBeNumber()
+      expect(current.ino).toBe(taken!)
+      expect(owner).toBe(written ? 'third' : 'ENOENT')
+      expect(b).toEqual(['stale-lock-observed', 'stale-marker-stat'])
+      expect(await displacedCopies()).toEqual([])
+    })
+  }
+
+  it('release waits for a live marker it displaced and put back', async () => {
+    const s = await scenario()
+    await rm(s.lockPath)
+    const steps: string[] = []
+    const lock = await s.start(steps)
+    expect(lock).not.toBeNull()
+    await s.staleMarker()
+    let restored: string | undefined
+    let replaced = false
+    setEvictionMarkerTestHooksForTest({
+      beforeStaleRename: async (evictPath) => {
+        if (replaced) return
+        replaced = true
+        await rm(evictPath, { recursive: true })
+        await mkdir(evictPath)
+        await writeFile(
+          join(evictPath, 'owner.json'),
+          JSON.stringify({ ownerId: 'live', createdAt: Date.now() }),
+        )
+      },
+    })
+    const released = lock!.release()
+    for (let wait = 0; wait < 200 && !restored; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      if (replaced && (await displacedCopies()).length === 0)
+        restored = await markerOwner(s.marker).catch(() => undefined)
+    }
+    // The live holder still works under its marker, so the lock must stay.
+    expect(restored).toBe('live')
+    expect((await s.owner()).ownerId).toBe(lock!.ownerId)
+    await rm(s.marker, { recursive: true })
+    const started = performance.now()
+    await released
+    expect(performance.now() - started).toBeLessThan(6_000)
+    expect(steps).not.toContain('stale-marker-claimed')
+    expect(await stat(s.lockPath).catch((error) => error.code)).toBe('ENOENT')
+    expect(await stat(s.marker).catch((error) => error.code)).toBe('ENOENT')
+  })
+
+  it('recovers a stale marker that still names its crashed owner', async () => {
+    const s = await scenario()
+    await mkdir(s.marker)
+    await writeFile(
+      join(s.marker, 'owner.json'),
+      JSON.stringify({ ownerId: 'crashed', createdAt: 0 }),
+    )
+    await utimes(s.marker, new Date(0), new Date(0))
+    const steps: string[] = []
+    const winner = await s.start(steps)
+    expect(winner).not.toBeNull()
+    await winner!.assertOwned()
+    expect(steps).toEqual([
+      'stale-lock-observed',
+      'stale-marker-stat',
+      'stale-marker-claimed',
+      ...stolen,
+    ])
+    expect(await displacedCopies()).toEqual([])
   })
 })
