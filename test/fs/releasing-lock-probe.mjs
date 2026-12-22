@@ -317,11 +317,16 @@ async function markerCases() {
 }
 
 async function cleanupCases() {
-  for (const behavior of ['transient', 'persistent', 'replacement']) {
+  // Windows can refuse a write inside our own directory with ENOENT, for
+  // example past its path length limit. That is a failure, not a lost race.
+  for (const [behavior, code] of [
+    ['transient', 'EIO'],
+    ['transient', 'ENOENT'],
+    ['persistent', 'EIO'],
+    ['replacement', 'EIO'],
+  ]) {
     const c = await context()
-    const writeError = Object.assign(new Error('owner write refused'), {
-      code: 'EIO',
-    })
+    const writeError = Object.assign(new Error('owner write refused'), { code })
     setEvictionMarkerTestHooksForTest({ failOwnerWrite: () => writeError })
     let attempts = 0
     remove = async (path, options) => {

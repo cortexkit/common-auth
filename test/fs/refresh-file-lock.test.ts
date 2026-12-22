@@ -1036,7 +1036,7 @@ describe('acquireRefreshFileLock', () => {
     expect(existsSync(lockPath)).toBe(false)
   })
 
-  it('reports an owner write that fails with ENOENT while its own marker is still in place', async () => {
+  it('backs off when an owner write finds no directory, and leaves a marker that looks like its own', async () => {
     const path = join(dir, 'owner-enoent.json')
     const name = 'owner-enoent'
     const lockPath = `${path}.${name}.lock`
@@ -1046,9 +1046,11 @@ describe('acquireRefreshFileLock', () => {
       `${JSON.stringify({ ownerId: 'stale', expiresAt: Date.now() - 1_000 })}\n`,
       { encoding: 'utf8', mode: 0o600 },
     )
-    // ENOENT is a lost race only when a contender took the directory away.
-    // With our directory still in place it is a real failure, and retrying it
-    // would only end in a timeout that hides the cause.
+    // On POSIX the write can only fail this way when our directory was gone.
+    // The directory still there stands for a contender's new marker that got
+    // the same inode number, which Linux does and a test can't force.
+    // Windows can also refuse a write inside our own directory with ENOENT.
+    // Retrying that would only end in a timeout that hides the cause.
     const failure = Object.assign(new Error('injected owner write failure'), {
       code: 'ENOENT',
     })
@@ -1058,15 +1060,22 @@ describe('acquireRefreshFileLock', () => {
       },
     })
     let caught: unknown
+    let lock: unknown
     try {
-      await acquireRefreshFileLock({ name, path, ttlMs: 10_000 })
+      lock = await acquireRefreshFileLock({ name, path, ttlMs: 10_000 })
     } catch (error) {
       caught = error
     } finally {
       setEvictionMarkerTestHooksForTest(undefined)
     }
-    expect(caught).toBe(failure)
-    expect(existsSync(markerPath)).toBe(false)
+    if (process.platform === 'win32') {
+      expect(caught).toBe(failure)
+      expect(existsSync(markerPath)).toBe(false)
+    } else {
+      expect(caught).toBeUndefined()
+      expect(lock).toBeNull()
+      expect(existsSync(markerPath)).toBe(true)
+    }
   })
 
   it('leaves a replaced eviction marker alone when cleaning up after a failed owner write', async () => {

@@ -994,6 +994,18 @@ async function acquireLease(
       // A race code while our own directory is still in place is not a lost
       // race but a write that fails here every time: report it, rather than
       // retrying the same failure until a deadline hides the cause.
+      //
+      // Except for ENOENT on POSIX, which an exclusive create in an existing
+      // directory never returns: ours was gone at the write. A directory at the
+      // path now can be a contender's new marker and still look like ours,
+      // because Linux can give it the inode number that ours freed. Leave it
+      // alone. If it is ours after all, put back by a contender that had
+      // renamed it, it is recovered as an ownerless marker after its grace.
+      if (
+        !windowsPrivateFiles &&
+        (error as NodeJS.ErrnoException).code === 'ENOENT'
+      )
+        return false
       const stillOurs = await removeOwnMarkerAfterFailedOwnerWrite(
         created,
         deadline,
