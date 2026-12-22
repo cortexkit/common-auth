@@ -417,6 +417,71 @@ describe('deterministic stale acquisition orderings', () => {
     expect(await displacedCopies()).toEqual([])
   })
 
+  it('drops a displaced marker whose owner was not written yet', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    const checked = barrier(),
+      writing = barrier()
+    setEvictionMarkerTestHooksForTest({
+      beforeStaleRename: parkFirst(checked),
+      beforeOwnerWrite: parkFirst(writing),
+    })
+    const delayed = s.start([])
+    await observed(hooks.lifetime, checked.entered)
+    const first = s.start([])
+    await observed(hooks.lifetime, writing.entered)
+    checked.resume()
+    // Put back, the marker would block this contender and give it no lock.
+    const second = await delayed
+    expect(second).not.toBeNull()
+    writing.resume()
+    expect(await first).toBeNull()
+    await second!.assertOwned()
+    expect(await stat(s.marker).catch((error) => error.code)).toBe('ENOENT')
+    expect(await displacedCopies()).toEqual([])
+  })
+
+  it('an evictor that gave up while its marker was displaced still removes it', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    const checked = barrier(),
+      confirmed = barrier(),
+      displaced = barrier()
+    let renames = 0
+    let looked = false
+    setEvictionMarkerTestHooksForTest({
+      beforeStaleRename: parkFirst(checked),
+      // The second rename is the one that displaces the first evictor.
+      afterStaleRename: async () => {
+        if (++renames === 2) await displaced.park()
+      },
+      beforeMarkerReturnCheck: async () => {
+        if (looked) return
+        looked = true
+        displaced.resume()
+        expect(await delayed).toBeNull()
+        expect(await stat(s.marker)).toBeDefined()
+      },
+    })
+    const delayed = s.start([])
+    await observed(hooks.lifetime, checked.entered)
+    const first = s.start([], {
+      step: 'stale-lock-confirmed',
+      gate: confirmed,
+    })
+    await observed(hooks.lifetime, confirmed.entered)
+    checked.resume()
+    await observed(hooks.lifetime, displaced.entered)
+    confirmed.resume()
+    expect(await first).toBeNull()
+    expect(looked).toBe(true)
+    // Nothing is left behind that would block the next contender.
+    expect(await stat(s.marker).catch((error) => error.code)).toBe('ENOENT')
+    const next = await s.start([])
+    expect(next).not.toBeNull()
+    await next!.assertOwned()
+  })
+
   for (const written of [true, false]) {
     it(`drops a displaced marker when ${written ? 'an owned' : 'a still ownerless'} marker took its place`, async () => {
       const s = await scenario()

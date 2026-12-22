@@ -326,6 +326,8 @@ export interface EvictionMarkerTestHooks {
     evictPath: string,
     claimedPath: string,
   ) => Promise<void> | void
+  /** Runs before a holder looks again for a marker it missed at release. */
+  beforeMarkerReturnCheck?: (evictPath: string) => Promise<void> | void
   /** Runs after an evictor's last ownership check, before it deletes the lock. */
   beforeStaleLockRemove?: (lockPath: string) => Promise<void> | void
 }
@@ -404,6 +406,9 @@ function sameMarkerSnapshot(
  * every contender briefly opens owner.json to read who holds the marker.
  */
 const WINDOWS_CLAIM_RETRY_MS = 250
+
+/** Pauses before each further look for a marker that is missing at release. */
+const MARKER_RETURN_CHECKS_MS = [5, 25] as const
 
 /**
  * An ownerless marker older than this is recoverable without waiting for the
@@ -565,6 +570,9 @@ async function acquireLease(
   const evictPath = `${lockPath}.evicting`
   const evictOwnerPath = join(evictPath, 'owner.json')
   const evictOwnerId = randomUUID()
+  // Whether this process has published itself as the owner of a marker that it
+  // hasn't released yet.
+  let markerHeld = false
   const EVICT_TTL = 5_000
   const MAX_STEAL_ATTEMPTS = 8
 
@@ -882,11 +890,32 @@ async function acquireLease(
   }
 
   async function releaseEvictionMarker(deadline?: number) {
+    const held = markerHeld
+    markerHeld = false
+    if ((await removeOwnEvictionMarker(deadline)) || !held) return
+    // The marker isn't at its path. A contender that displaced it by mistake
+    // puts it back within milliseconds, but then nobody would remove it and it
+    // would block everyone until it is stale. So look again before leaving.
+    for (const delayMs of MARKER_RETURN_CHECKS_MS) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      if (evictionMarkerTestHooks?.beforeMarkerReturnCheck)
+        await evictionMarkerTestHooks.beforeMarkerReturnCheck(evictPath)
+      if (await removeOwnEvictionMarker(deadline)) return
+    }
+  }
+
+  /** Returns whether this process's marker was at the path. */
+  async function removeOwnEvictionMarker(deadline?: number): Promise<boolean> {
+    let found = false
     let ownedDirectory: MarkerDirectoryIdentity | undefined
     await removeOwnedLeaseObject(
       evictPath,
       async () => {
-        if (!windowsPrivateFiles) return ownsEvictionMarker()
+        if (!windowsPrivateFiles) {
+          const owned = await ownsEvictionMarker()
+          found ||= owned
+          return owned
+        }
         const current = await lstat(evictPath).catch((error) => {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
           return undefined
@@ -898,6 +927,7 @@ async function acquireLease(
           return false
         if (await ownsEvictionMarker()) {
           ownedDirectory = current
+          found = true
           return true
         }
         if (!ownedDirectory) return false
@@ -913,6 +943,7 @@ async function acquireLease(
       },
       deadline,
     )
+    return found
   }
 
   // Returns whether the directory at the marker path was still the one this
@@ -1018,6 +1049,7 @@ async function acquireLease(
       }
       throw error
     }
+    markerHeld = true
     if (options.onStep) await options.onStep('eviction-marker-acquired')
     return true
   }
@@ -1176,12 +1208,18 @@ async function acquireLease(
     // a live holder, so it counts as displaced too.
     const claimed = await snapshotMarker(claimedPath).catch(() => undefined)
     if (!claimed || !sameMarkerSnapshot(measured, claimed, true)) {
-      if (!(await restoreDisplacedMarker(claimedPath))) {
+      // A marker without an owner record is not held yet, and its creator can no
+      // longer write one: the marker path is gone. It backs off and tries
+      // again. Put back, the marker would belong to nobody and block everyone
+      // until its grace is over, so drop it and leave the path free.
+      const abandoned = claimed?.owner === 'absent'
+      const restored = !abandoned && (await restoreDisplacedMarker(claimedPath))
+      if (!restored) {
         // Best effort: a copy left behind blocks nobody, and its removal
         // failing must not turn this back-off into an error.
         await removeClaimedMarker(claimedPath, deadline).catch(() => {})
       }
-      return 'fresh'
+      return abandoned ? 'missing' : 'fresh'
     }
     if (options.onStep) await options.onStep('stale-marker-claimed')
     await removeClaimedMarker(claimedPath, deadline)
