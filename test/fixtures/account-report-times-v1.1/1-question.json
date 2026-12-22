@@ -1,0 +1,17 @@
+{
+  "provider": "openai",
+  "modelId": "gpt-example",
+  "request_id": "req-1",
+  "candidates": {
+    "accounts": [
+      {
+        "account_id": "acct-example-a",
+        "credential_id": "oauth:example-a"
+      },
+      {
+        "account_id": "acct-example-b",
+        "credential_id": "oauth:example-b"
+      }
+    ]
+  }
+}

@@ -1108,8 +1108,12 @@ describe('askRoutingUntilCapacity', () => {
       )
       install(() => ({ accountFor }))
       const sleep = mock<CapacitySleep>(async () => {})
+      const after = 'previous-question'
       expect(
-        await askRoutingUntilCapacity(continueAsk, { now: () => now, sleep }),
+        await askRoutingUntilCapacity(
+          { ...continueAsk, after },
+          { now: () => now, sleep },
+        ),
       ).toEqual({ candidate })
       expect(sleep.mock.calls).toEqual([
         [waitMs, undefined, { reason: 'capacity' }],
@@ -1119,6 +1123,7 @@ describe('askRoutingUntilCapacity', () => {
         expect(request).toMatchObject({
           mode: 'continue',
           request_id: continueAsk.requestId,
+          after,
           refusals: true,
           waits_for_capacity: true,
         })

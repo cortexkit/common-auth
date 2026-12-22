@@ -1803,11 +1803,11 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
 | `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection keeps the original `candidate` with its inferred type and may include `admissionId` for a model retirement report | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
-| `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, exhausted }` to the base input | Sends `mode`, `request_id` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid continue fields return `undefined` without calling routing |
+| `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, after?, exhausted }` to the base input | Sends `mode`, `request_id`, optional `after` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid `after` or `exhausted.startedAtMs` is omitted; validation of the rest of the proof is unchanged |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
 | `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
-| `reportRouting(input)` | `{ sessionId, accountId, credentialId?, outcome: 'served', headers: Record<string, string> }` or `{ sessionId, accountId, credentialId?, outcome: 'exhausted', window: '5h' \| '7d', pool?: string, resetsAt? }` or `{ sessionId, accountId, credentialId, outcome: 'credential_refused', providerCode: string }` | `void`; fire-and-forget, never awaits routing | never throws; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
-| `reportRouting(input)` (transient backoff) | `{ sessionId, accountId, credentialId?, kind: 'transient_backoff', retryAtMs, providerCode? }` | `void`; sends `{ kind: 'transient_backoff', account_id, credential_id?, retry_at_ms, provider_code? }` through the session handle | never throws; an invalid field, even an optional field if supplied, drops the report |
+| `reportRouting(input)` | `{ sessionId, accountId, credentialId?, requestId?, startedAtMs? }` with `served` (`headers`), `exhausted` (`window: '5h' \| '7d', pool?, resetsAt?, observedAtMs?`), or `credential_refused` (`credentialId` required, `providerCode`) as `outcome` | `void`; fire-and-forget, never awaits routing | never throws; invalid request ids or times are omitted; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
+| `reportRouting(input)` (transient backoff) | `{ sessionId, accountId, credentialId?, kind: 'transient_backoff', retryAtMs, providerCode?, requestId?, startedAtMs? }` | `void`; sends `{ kind: 'transient_backoff', account_id, credential_id?, retry_at_ms, provider_code?, request_id?, started_at_ms? }` through the session handle | never throws; invalid `requestId` and `startedAtMs` are omitted; other invalid fields drop the report |
 | `reportRouting(input)` (model retired) | `{ sessionId, accountId, credentialId, admissionId, kind: 'model_retired', provider, model, status: 410, providerCode }`; all fields required | `void`; sends `{ kind: 'model_retired', admission_id, provider, model, account_id, credential_id, status: 410, provider_code }` through the session handle without waiting | never throws; invalid input is dropped, with one warning per process that includes no input values |
 | `turnNotes(sessionId)` | session id | `readonly { afterToolUseId: string, text: string }[]` in the order returned by `turn_notes()`; fresh objects | never throws; if no routing handle is available or reading it fails, returns `[]`; invalid entries are dropped |
 | `reportRouting(input)` (turn notes) | `{ sessionId, kind: 'turn_notes_supported', model: string, supported: boolean }` or `{ sessionId, kind: 'turn_note_skipped', after_tool_use_id: string, reason: 'anchor_missing' \| 'before_user_message' \| 'unsupported_model' \| 'not_oauth' }` | `void`; one fire-and-forget call per event, never batched | never throws; invalid payloads send nothing |
@@ -2002,21 +2002,24 @@ sent.
 
 **Continuing a run.** For a proved quota limit, report `exhausted` with its
 window and ask with `mode: 'continue'`. A definite sign-in signal can also
-justify a continue, with `limitWindow: 'signed_out'`. A continue requires both
-`requestId` and `exhausted`; an ordinary ask may send `requestId` but does not
-send `exhausted`. Thalamus derives `selection_id` from
+justify a continue, with `limitWindow: 'signed_out'`. Give the continue question
+its own `requestId` and, if known, set `after` to the question id behind the
+failed model request. The accessor sends `after` under the same name and with
+the same validation as `requestId`. An ordinary ask may send `requestId` but
+does not send `after` or `exhausted`. Thalamus derives `selection_id` from
 the session and `request_id` and fills in `run_id`, `admission_id`,
 `conversation_key` and `previous_decision_id`.
 
 `exhausted` carries `accountId` (the vault account id) and `credentialId`,
 each non-empty, control-free and at most 256 characters. It also requires
 `limitWindow` (`five_hour`, `seven_day` or `signed_out`) and `observedAtMs`
-(a positive safe integer in Unix milliseconds). For a quota window, `pool`
+(a positive safe integer in Unix milliseconds). Optionally include `startedAtMs`
+from the failed model request, not the continue question. For a quota window, `pool`
 may name a group matching `^[a-z0-9._-]{1,64}$`, `resetsAtMs` may give the
 reset as a positive safe integer in Unix milliseconds, and `retryAfterS` may
 give a finite, non-negative retry delay in seconds, rounded down. These three
 optional fields must be absent for `signed_out`. On the wire the member is
-`{ account, credential_id, limit_window, observed_at_ms, pool?, resets_at_ms?, retry_after_s? }`.
+`{ account, credential_id, limit_window, observed_at_ms, started_at_ms?, pool?, resets_at_ms?, retry_after_s? }`.
 
 Send to the account routing selects, or wait on it if the answer includes a
 hold. Pass `refusals: true` to receive `{refused}`. On a continue refusal,
@@ -2057,8 +2060,10 @@ second type parameter defaults to `false` for existing typed inputs.
 flag, so the relay maps a capacity refusal to `account_selection_final` rather
 than letting a caller that cannot wait send past the cap. The helper pauses the
 same run until `resetsAtMs` (or waits one second if the reset is in the past),
-then re-asks with the same `requestId`. If a first ask has no valid id, the
-helper creates a UUID. A missing answer after a capacity refusal prompts another
+then re-asks with the same `requestId` and, on a continue, the same `after`.
+Supply a valid `requestId` so later reports can carry the id of the question
+that picked the login. If a first ask has no valid id, the helper creates a UUID.
+A missing answer after a capacity refusal prompts another
 ask after one second, because it does not show the cap has opened. An injected
 `sleep(ms, signal, { reason })` receives the `RoutingCapacityWaitReason` value
 `capacity` after a capacity refusal, `no_answer` after a missing answer during
@@ -2139,7 +2144,8 @@ instead. Use `credential_refused` for an API key refused for any use.
 `sessionId` (used to look up the handle) and `accountId` must be non-empty strings.
 If supplied, `credentialId` and `providerCode` must be non-empty strings with no
 control characters, at most 256 and 128 characters respectively. The provider
-code is sent verbatim. Any invalid field drops the whole report.
+code is sent verbatim. Invalid backoff fields drop the report; invalid
+`requestId` and `startedAtMs` are omitted instead.
 
 **Model retirement.** When the provider answers HTTP 410 with a structured error
 type that means the model is retired, report `model_retired` only if that attempt's
@@ -2152,7 +2158,21 @@ must be non-empty strings. Pass the provider's error type verbatim as
 never its error message or response body. Thalamus checks support again before
 forwarding the report.
 
-**Routing-outcome reporting and privacy.** These reports send only `account_id`,
+**Correlating account reports.** For each model request, record `startedAtMs`
+(the local Unix time in milliseconds right before sending it) and the
+`requestId` of the routing question whose answer picked that login. Several
+model requests may share one question id, but each has its own send time.
+Report these values on `served`, `exhausted`, `credential_refused` and
+`transient_backoff` as `request_id` and `started_at_ms`. For keep-warm traffic
+or a login chosen locally, omit the id when there was no routing question but
+still include the send time. For `exhausted`, also record `observedAtMs` when
+you see the limit and report it as `observed_at_ms`. On the same login and
+model, Thalamus clears a limit on `served` only if that model request started
+after the limit was observed. The new times must be positive finite numbers
+and are rounded to whole milliseconds; invalid values are omitted individually.
+
+**Routing-outcome reporting and privacy.** In addition to the optional fields
+above, these reports send only `account_id`,
 `outcome`, and either `headers` for `served`, `window` and optional `pool` and
 `resets_at` for `exhausted`, or `provider_code` for `credential_refused`.
 `credential_id` is required for `credential_refused` and optional for the other

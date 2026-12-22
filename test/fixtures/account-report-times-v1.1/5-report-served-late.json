@@ -1,0 +1,7 @@
+{
+  "outcome": "served",
+  "account_id": "acct-example-a",
+  "credential_id": "oauth:example-a",
+  "request_id": "req-1",
+  "started_at_ms": 1797900055000
+}

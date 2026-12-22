@@ -1,0 +1,27 @@
+{
+  "provider": "openai",
+  "modelId": "gpt-example",
+  "request_id": "req-2",
+  "mode": "continue",
+  "after": "req-1",
+  "candidates": {
+    "accounts": [
+      {
+        "account_id": "acct-example-a",
+        "credential_id": "oauth:example-a"
+      },
+      {
+        "account_id": "acct-example-b",
+        "credential_id": "oauth:example-b"
+      }
+    ]
+  },
+  "exhausted": {
+    "account": "acct-example-a",
+    "credential_id": "oauth:example-a",
+    "limit_window": "five_hour",
+    "observed_at_ms": 1797900061000,
+    "resets_at_ms": 1797910000000,
+    "started_at_ms": 1797900060000
+  }
+}

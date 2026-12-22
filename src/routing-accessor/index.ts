@@ -54,6 +54,8 @@ type ContinueExhaustion = {
   /** Vault account id, not the plugin's route id. */
   accountId: string
   credentialId: string
+  /** Unix milliseconds recorded just before sending the failed model request. */
+  startedAtMs?: number
   /** When the limit or sign-in signal was observed, in Unix milliseconds. */
   observedAtMs: number
 } & (
@@ -114,6 +116,7 @@ export type AskRoutingInput<
       mode?: never
       /** One id per question (e.g. a fresh UUID); reuse it only to retry that same question. */
       requestId?: string
+      after?: never
       exhausted?: never
       /**
        * Set this only when the run holds no account yet. Routing then answers
@@ -138,6 +141,8 @@ export type AskRoutingInput<
       mode: 'continue'
       /** One id per question (e.g. a fresh UUID); reuse it only to retry that same question. */
       requestId: string
+      /** The question id that selected the login for the failed model request. */
+      after?: string
       /** Required on a continue: a proved usage limit or a definite sign-in signal. */
       exhausted: ContinueExhaustion
       /** A continue ask always comes from a run that already holds an account. */
@@ -178,6 +183,17 @@ interface RoutingReportIdentity {
   sessionId: string
   accountId: string
   credentialId?: string
+}
+
+interface RoutingRequestMetadata {
+  /**
+   * The question id that selected the login. Several model requests can share it.
+   * Leave it out when this request uses another model than the question named, or
+   * its success would clear a limit of that other model.
+   */
+  requestId?: string
+  /** Unix milliseconds just before sending this model request, even without a question id. */
+  startedAtMs?: number
 }
 
 export type BillingRequestKind =
@@ -273,6 +289,7 @@ export const SIGN_IN_REQUIRED_MESSAGE =
 
 export type ReportRoutingInput =
   | (RoutingReportIdentity &
+      RoutingRequestMetadata &
       (
         | {
             outcome: 'served'
@@ -296,6 +313,8 @@ export type ReportRoutingInput =
             pool?: string
             /** Optional reset time in epoch milliseconds. */
             resetsAt?: number
+            /** When the plugin saw the limit, in Unix milliseconds. */
+            observedAtMs?: number
           }
         | {
             /**
@@ -316,21 +335,22 @@ export type ReportRoutingInput =
             providerCode: string
           }
       ))
-  | (RoutingReportIdentity & {
-      /**
-       * Report a 429 or similar response that isn't a proved quota limit. With
-       * no provider retry time, use the final attempt's receipt time + 5,000 ms.
-       * Routing blocks only new admissions on the account until `retryAtMs`.
-       * The session's pin stays: wait until `retryAtMs` and retry the run on
-       * the same account. For a proved quota limit, report `exhausted` and ask
-       * routing to continue with the exhausted window. Use `credential_refused`
-       * for an API key refused for any use.
-       */
-      kind: 'transient_backoff'
-      /** Absolute retry time in Unix milliseconds. */
-      retryAtMs: number
-      providerCode?: string
-    })
+  | (RoutingReportIdentity &
+      RoutingRequestMetadata & {
+        /**
+         * Report a 429 or similar response that isn't a proved quota limit. With
+         * no provider retry time, use the final attempt's receipt time + 5,000 ms.
+         * Routing blocks only new admissions on the account until `retryAtMs`.
+         * The session's pin stays: wait until `retryAtMs` and retry the run on
+         * the same account. For a proved quota limit, report `exhausted` and ask
+         * routing to continue with the exhausted window. Use `credential_refused`
+         * for an API key refused for any use.
+         */
+        kind: 'transient_backoff'
+        /** Absolute retry time in Unix milliseconds. */
+        retryAtMs: number
+        providerCode?: string
+      })
   | (RoutingReportIdentity & {
       kind: 'model_retired'
       credentialId: string
@@ -445,6 +465,23 @@ function isFallbackCause(value: unknown): value is FallbackCause {
   return value === 'refused_here' || value === 'round'
 }
 
+function roundedEpochMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : undefined
+}
+
+function routingRequestMetadata(input: RoutingRequestMetadata) {
+  const { requestId } = input
+  const startedAtMs = roundedEpochMs(input.startedAtMs)
+  return {
+    ...(isBoundedControlFreeString(requestId, REQUEST_ID_MAX_LENGTH)
+      ? { request_id: requestId }
+      : {}),
+    ...(startedAtMs !== undefined ? { started_at_ms: startedAtMs } : {}),
+  }
+}
+
 function continueExhaustion(value: unknown) {
   if (!isObject(value) || Array.isArray(value)) return undefined
   const { accountId, credentialId, limitWindow, observedAtMs } = value
@@ -460,11 +497,13 @@ function continueExhaustion(value: unknown) {
   )
     return undefined
 
+  const startedAtMs = roundedEpochMs(value.startedAtMs)
   const exhausted = {
     account: accountId,
     credential_id: credentialId,
     limit_window: limitWindow,
     observed_at_ms: observedAtMs,
+    ...(startedAtMs !== undefined ? { started_at_ms: startedAtMs } : {}),
   }
   if (limitWindow === 'signed_out') {
     if ('pool' in value || 'resetsAtMs' in value || 'retryAfterS' in value)
@@ -815,6 +854,9 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
       if (!exhausted) return undefined
       request.mode = 'continue'
       request.request_id = requestId
+      const { after } = input
+      if (isBoundedControlFreeString(after, REQUEST_ID_MAX_LENGTH))
+        request.after = after
       request.exhausted = exhausted
     } else if (
       input.mode === undefined &&
@@ -944,6 +986,9 @@ export type RoutingCapacityWaitReason = 'capacity' | 'no_answer' | 'selection'
 /**
  * Retry the same routing question until capacity opens or routing gives a
  * different answer. An initial missing answer returns undefined as usual.
+ * Every retry keeps the original `requestId` and, for a continue, `after`.
+ * Supply a `requestId` and use that same id in later account reports for model
+ * requests sent on the login selected by this question.
  * After a capacity refusal, retry a missing answer after one second: routing
  * already reported a full cap, and silence does not show capacity has opened.
  * A custom `sleep(ms, signal, { reason })` gets `capacity` after a capacity
@@ -1151,6 +1196,7 @@ export function reportRouting(input: ReportRoutingInput): void {
             ...(providerCode !== undefined
               ? { provider_code: providerCode }
               : {}),
+            ...routingRequestMetadata(input),
           }
           break
         }
@@ -1356,6 +1402,7 @@ export function reportRouting(input: ReportRoutingInput): void {
         ...(input.credentialId !== undefined
           ? { credential_id: input.credentialId }
           : {}),
+        ...routingRequestMetadata(input),
       }
       switch (input.outcome) {
         case 'served':
@@ -1366,6 +1413,7 @@ export function reportRouting(input: ReportRoutingInput): void {
           if (window !== '5h' && window !== '7d') return
           // An undefined pool means the whole account, as an omitted one does.
           if (pool !== undefined && !isRoutingCode(pool)) return
+          const observedAtMs = roundedEpochMs(input.observedAtMs)
           payload = {
             ...identity,
             outcome: 'exhausted',
@@ -1373,6 +1421,9 @@ export function reportRouting(input: ReportRoutingInput): void {
             ...(pool ? { pool } : {}),
             ...(input.resetsAt !== undefined
               ? { resets_at: input.resetsAt }
+              : {}),
+            ...(observedAtMs !== undefined
+              ? { observed_at_ms: observedAtMs }
               : {}),
           }
           break
