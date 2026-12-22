@@ -1,12 +1,24 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import { readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   ClaustrumCredentialError,
   type ScopedInventoryRow,
 } from '@cortexkit/claustrum-client'
 import type { ClaustrumEnrollmentConnection } from '../../src/claustrum/index.js'
-import { VAULT_HOST_CONNECT_REFUSAL } from '../../src/claustrum/index.js'
+import {
+  ClaustrumEnrollmentManager,
+  connectClaustrumEnrollmentClient,
+  hostEnrollmentPaths,
+  VAULT_HOST_CONNECT_REFUSAL,
+} from '../../src/claustrum/index.js'
+import * as files from '../../src/fs/index.js'
+import {
+  PrivateFileError,
+  setPrivateFilesBackendForTest,
+} from '../../src/fs/private-files.js'
+import { hasUnsafeWording } from '../../src/limits/wording.js'
 import {
   connectSetupHost,
   HostNotEnrolledError,
@@ -21,6 +33,7 @@ import {
   setupEnrollment,
 } from '../../src/setup/index.js'
 import { chargeBasisUnknown } from '../claustrum/helpers.js'
+import { startMockDaemon } from '../claustrum/mock-daemon.js'
 import {
   fakeIO,
   fakeSetupProfile,
@@ -86,6 +99,288 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
 
 const unsupported = () =>
   new ClaustrumCredentialError('unknown_method', 'transient', 'retry')
+
+describe('setup enrollment file failures', () => {
+  const raw = 'private@example.test, a token, and /not-the-enrollment-path'
+  const ioError = (code: string) =>
+    Object.assign(new Error(raw), { code, path: '/not-the-enrollment-path' })
+
+  async function localFixture() {
+    const setup = plugin(await profile())
+    const paths = hostEnrollmentPaths(setup.vault.hosts.opencode.paths)
+    const propose = mock(async () => ({ requestId: 'request-1' }))
+    const poll = mock(async () => ({ status: 'pending' as const }))
+    const term = terminal()
+    const connect = (overrides: Partial<ClaustrumEnrollmentConnection> = {}) =>
+      connectSetupHost(
+        setup,
+        'opencode',
+        {
+          ...clock(300),
+          connect: async () =>
+            vault({ enrollPropose: propose, enrollPoll: poll, ...overrides }),
+        },
+        term,
+        async () => {},
+      )
+    return { paths, propose, poll, term, connect }
+  }
+
+  function expectLocal(error: Error, path: string, code: string) {
+    expect(error).toBeInstanceOf(HostNotEnrolledError)
+    expect(error).toMatchObject({ reason: 'local-files', path, code })
+    expect(error.message).toContain(`${path} (${code})`)
+    expect(error.message).not.toContain(raw)
+    expect(error.message).not.toContain('/not-the-enrollment-path')
+    expect(hasUnsafeWording(error.message)).toBe(false)
+  }
+
+  test('names an unwritable enrollment folder before a proposal', async () => {
+    const { paths, propose, poll, term, connect } = await localFixture()
+    const folder = dirname(paths.statePath)
+    const mkdir = fs.mkdir
+    const spy = spyOn(fs, 'mkdir').mockImplementation((async (
+      path,
+      options,
+    ) => {
+      if (path === folder) throw ioError('EACCES')
+      return mkdir(path, options)
+    }) as typeof fs.mkdir)
+    if (process.platform === 'win32') {
+      const api = await import('@cortexkit/private-files')
+      setPrivateFilesBackendForTest({
+        ...api,
+        async createOwnerOnly(path, options) {
+          if (path === folder) throw ioError('EACCES')
+          return api.createOwnerOnly(path, options)
+        },
+      })
+    }
+    try {
+      const error = await rejection(connect())
+      expectLocal(error, folder, 'EACCES')
+      expect(error.message).toContain("Setup can't write")
+      expect(error.message).toContain('rerun setup')
+      expect(propose).not.toHaveBeenCalled()
+      expect(poll).not.toHaveBeenCalled()
+      expect(term.lines.join('')).not.toContain('approve')
+    } finally {
+      spy.mockRestore()
+      setPrivateFilesBackendForTest()
+    }
+  })
+
+  test('names the ceremony lock when it cannot be created', async () => {
+    const { paths, propose, poll, term, connect } = await localFixture()
+    const acquire = files.acquireRefreshFileLock
+    const spy = spyOn(files, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.path === paths.statePath) throw ioError('EROFS')
+        return acquire(options)
+      },
+    )
+    try {
+      expectLocal(
+        await rejection(connect()),
+        `${paths.statePath}.ceremony.lock`,
+        'EROFS',
+      )
+      expect(propose).not.toHaveBeenCalled()
+      expect(poll).not.toHaveBeenCalled()
+      expect(term.lines.join('')).not.toContain('approve')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'names an unreadable enrollment file with its open error',
+    async () => {
+      const { paths, propose, connect } = await localFixture()
+      const open = fs.open
+      const spy = spyOn(fs, 'open').mockImplementation(
+        async (path, flags, mode) => {
+          if (path === paths.tokenPath) throw ioError('EACCES')
+          return open(path, flags, mode)
+        },
+      )
+      try {
+        const error = await rejection(connect())
+        expectLocal(error, paths.tokenPath, 'EACCES')
+        expect(error.message).toContain("Setup can't read")
+        expect(propose).not.toHaveBeenCalled()
+      } finally {
+        spy.mockRestore()
+      }
+    },
+  )
+
+  test('an unsafe Windows folder needs a private location, not more write access', async () => {
+    const { paths, propose, term, connect } = await localFixture()
+    const folder = dirname(paths.statePath)
+    await fs.mkdir(folder, { mode: 0o700 })
+    const code = 'ERR_PRIVATE_FILES_SECURITY'
+    let spy: ReturnType<typeof mock> | undefined
+    if (process.platform === 'win32') {
+      const api = await import('@cortexkit/private-files')
+      setPrivateFilesBackendForTest({
+        ...api,
+        async verifySafeParent(path, options) {
+          if (path === folder)
+            return {
+              ok: false,
+              reason: api.WRITABLE_BY_OTHERS,
+              path,
+              level: path,
+            }
+          return api.verifySafeParent(path, options)
+        },
+      })
+    } else {
+      // Exercise the same native refusal shape on Unix runners.
+      spy = spyOn(fs, 'mkdir').mockRejectedValue(
+        new PrivateFileError('/not-the-enrollment-path', 'safe-parent', {
+          code,
+          reason: 'unsafe-ancestor',
+        }),
+      )
+    }
+    try {
+      const error = await rejection(connect())
+      expectLocal(error, folder, code)
+      expect(error.message).toContain('folder that only you')
+      expect(error.message).not.toContain('Make that folder writable')
+      expect(term.lines.join('')).not.toContain('approve')
+      expect(propose).not.toHaveBeenCalled()
+    } finally {
+      spy?.mockRestore()
+      setPrivateFilesBackendForTest()
+    }
+  })
+
+  test('names the token that could not be saved after the vault approved', async () => {
+    const root = await profile()
+    const setup = plugin(root)
+    const { name, paths: input } = setup.vault.hosts.opencode
+    const paths = hostEnrollmentPaths(input)
+    const token = 'ab'.repeat(32)
+    const daemon = await startMockDaemon({ directory: root })
+    setup.vault.connectionFile = daemon.connectionFile
+    const openClient = () =>
+      connectClaustrumEnrollmentClient({
+        connectionFile: daemon.connectionFile,
+        logger: () => {},
+      })
+    const connect = (afterWait?: () => void) => {
+      const time = clock(300)
+      return connectSetupHost(
+        setup,
+        'opencode',
+        {
+          now: time.now,
+          async wait(ms) {
+            await time.wait(ms)
+            afterWait?.()
+          },
+          connect: openClient,
+        },
+        terminal(),
+        async () => {},
+      )
+    }
+    const rename = fs.rename
+    let writeFails = true
+    const spy = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (writeFails && to === paths.tokenPath) throw ioError('EACCES')
+      return rename(from, to)
+    })
+    try {
+      const error = await rejection(
+        connect(() => daemon.approve('request-1', token)),
+      )
+      expectLocal(error, paths.tokenPath, 'EACCES')
+      expect(error.message).toContain('The vault approved the connection')
+      expect(error.message).toContain("so opencode isn't connected")
+      expect(error.message).toContain('a new request is needed')
+      expect(error.message).not.toContain(token)
+      expect(error.message).not.toContain('rerun setup')
+      writeFails = false
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const refused = await rejection(connect())
+        expect(refused).toMatchObject({
+          reason: 'refused',
+          lastErrorCode: 'already_consumed',
+        })
+      }
+      expect(daemon.proposals).toHaveLength(1)
+      expect(daemon.polls).toBe(3)
+
+      const client = await openClient()
+      try {
+        const manager = new ClaustrumEnrollmentManager({
+          client,
+          paths,
+          proposedName: name,
+        })
+        await expect(manager.resetTerminal()).resolves.toBe('reset')
+        await expect(manager.reconcile()).resolves.toMatchObject({
+          state: 'pending',
+          requestId: 'request-2',
+        })
+        daemon.approve('request-2', 'cd'.repeat(32), 2)
+        await expect(manager.reconcile()).resolves.toMatchObject({
+          state: 'approved',
+          tokenGeneration: 2,
+        })
+        expect(daemon.proposals).toHaveLength(2)
+        expect(
+          JSON.parse(await readFile(paths.tokenPath, 'utf8')),
+        ).toMatchObject({
+          token_generation: 2,
+        })
+      } finally {
+        client.close()
+      }
+    } finally {
+      spy.mockRestore()
+      await daemon.stop()
+    }
+  })
+
+  test('a vault refusal with a file-like code still has the old refusal text', async () => {
+    const { connect } = await localFixture()
+    const error = await rejection(
+      connect({
+        async enrollPropose() {
+          throw new ClaustrumCredentialError('EACCES', 'permanent', 'gone')
+        },
+      }),
+    )
+    expect(error).toMatchObject({ reason: 'refused', lastErrorCode: 'unknown' })
+    expect(error.message).toBe(
+      'Claustrum enrollment refused; inspect its status with ck before rerunning setup.',
+    )
+  })
+
+  test('an unexpected vault exception is not mistaken for a filesystem error', async () => {
+    const { connect } = await localFixture()
+    const error = await rejection(
+      connect({
+        async enrollPropose() {
+          throw ioError('EACCES')
+        },
+      }),
+    )
+    expect(error).toMatchObject({
+      reason: 'incomplete',
+      lastErrorCode: 'unknown',
+    })
+    expect(error.message).toBe(
+      'Claustrum enrollment did not complete. Inspect and approve with ck, then rerun setup.',
+    )
+  })
+})
 
 test('undecodable vault row leaves its requested access unconfirmed', async () => {
   const tokenPath = join(await profile(), 'token.json')

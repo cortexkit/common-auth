@@ -4,6 +4,8 @@ import { type MenuTerminal, printLine } from '../auth-menu/terminal.js'
 import {
   ClaustrumEnrollmentManager,
   connectClaustrumEnrollmentClient,
+  enrollmentFileFailure,
+  enrollmentFileOperation,
   hostEnrollmentPaths,
   UNSUPPORTED_ENROLLMENT_CODE,
 } from '../claustrum/enrollment.js'
@@ -59,32 +61,74 @@ export type HostNotEnrolledReason =
   | 'approval-pending'
   | 'refused'
   | 'invalid-request'
+  | 'local-files'
   | 'incomplete'
 
 /**
- * Thrown when the enrollment ended without writing the host's token: the vault
- * could not be reached, it cannot enroll plugins, it refused the request, it
- * never created one, approval never came before setup stopped waiting, or
- * the enrollment failed in some other way (`incomplete`).
+ * Thrown when setup could not finish the host's enrollment: the vault could
+ * not be reached, it cannot enroll plugins, it refused the request, it never
+ * created one, approval never came before setup stopped waiting, a local file
+ * operation failed (`local-files`), or enrollment failed in another way (`incomplete`).
  * Setup can then report the host as not connected without reading its files.
  * The message is fixed text built only from vetted values, never from what
  * the vault or client threw. `lastErrorCode` is the last enrollment error code
  * setup saw, from the vault or from the client's transport (for example
  * `transport_error`), for diagnostics; it carries no secret.
+ * `path` and `code` are the enrollment path and filesystem code for `local-files`.
  */
 export class HostNotEnrolledError extends Error {
   readonly reason: HostNotEnrolledReason
   readonly lastErrorCode?: string
+  readonly path?: string
+  readonly code?: string
   constructor(
     message: string,
-    details: { reason: HostNotEnrolledReason; lastErrorCode?: string },
+    details:
+      | {
+          reason: Exclude<HostNotEnrolledReason, 'local-files'>
+          lastErrorCode?: string
+        }
+      | { reason: 'local-files'; path: string; code: string },
   ) {
     super(message)
     this.name = 'HostNotEnrolledError'
     this.reason = details.reason
-    if (details.lastErrorCode !== undefined)
+    if (details.reason === 'local-files') {
+      this.path = details.path
+      this.code = details.code
+    } else if (details.lastErrorCode !== undefined) {
       this.lastErrorCode = safeCode(details.lastErrorCode)
+    }
   }
+}
+
+function localEnrollmentError(
+  error: unknown,
+  host: SetupHost,
+): HostNotEnrolledError | undefined {
+  const failure = enrollmentFileFailure(error)
+  if (!failure) return undefined
+  const { path, code, operation, unsafe, token } = failure
+  const where = `${path} (${code})`
+  const action = unsafe ? 'use' : operation
+  const fix = unsafe
+    ? 'Use a local folder that only you, the system or administrators can change, on a drive that keeps file permissions, and make sure the path does not go through a link'
+    : code === 'EROFS'
+      ? 'Use a folder on a writable drive'
+      : operation === 'read'
+        ? 'Make sure your user can read the file and reach its folder'
+        : 'Make that folder writable for your user, or fix its permissions'
+  const message =
+    token === 'not-saved'
+      ? `The vault approved the connection, but setup couldn't save its token at ${where}, so ${host} isn't connected. ${fix}; the vault doesn't hand out the same token again, so a new request is needed.`
+      : token === 'saved'
+        ? `Setup can't ${action} ${where} after saving the token for ${host}. ${fix}, then rerun setup.`
+        : `Setup can't ${action} ${where}, so it didn't connect ${host}. ${fix}, then rerun setup.`
+  return new HostNotEnrolledError(message, {
+    reason: 'local-files',
+    path,
+    code,
+  })
 }
 
 function approveCommand(requestId: string, name: string): string {
@@ -137,7 +181,14 @@ export async function connectSetupHost(
       writeTokenFile: async (path, file) => {
         // Writing the token is what connects the host: check once more.
         await guard.check()
-        await guard.step(() => writeEnrollmentTokenFile(path, file))
+        await guard.step(() =>
+          enrollmentFileOperation(
+            path,
+            'write',
+            () => writeEnrollmentTokenFile(path, file),
+            'not-saved',
+          ),
+        )
       },
     })
     const initial = await manager.status()
@@ -258,6 +309,8 @@ export async function connectSetupHost(
       error instanceof HostNotEnrolledError
     )
       throw error
+    const local = localEnrollmentError(error, host)
+    if (local) throw local
     // Enrollment exceptions can carry request secrets or bearer tokens; never
     // display them. Only a vetted error code goes into the diagnostics.
     const code = (error as { code?: unknown } | null)?.code

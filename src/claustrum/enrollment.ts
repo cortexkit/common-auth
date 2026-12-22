@@ -26,7 +26,7 @@ import {
   writeEnrollmentTokenFile,
 } from '@cortexkit/claustrum-client'
 import { FileReadCache } from '../fs/file-read-cache.js'
-import { acquireRefreshFileLock } from '../fs/index.js'
+import { acquireRefreshFileLock, lockPathFor } from '../fs/index.js'
 import {
   ensurePrivateDirectory as ensureWindowsDirectory,
   PrivateFileError,
@@ -46,6 +46,83 @@ const ENROLLMENT_SCHEMA = 1
 const ENROLLMENT_FILE_MAX_BYTES = 16 * 1024
 const ENROLLMENT_LOCK_TTL_MS = 30_000
 const TOKEN_RE = /^[0-9a-f]{64}$/
+
+type EnrollmentFileOperation = 'read' | 'write'
+type EnrollmentTokenProgress = 'not-saved' | 'saved'
+
+interface EnrollmentFileFailure {
+  path: string
+  code: string
+  operation: EnrollmentFileOperation
+  unsafe: boolean
+  token?: EnrollmentTokenProgress
+}
+
+// Keep the original errors for callers outside setup. Only file operations
+// record diagnostics, so a vault reply with a matching code is not enough.
+const enrollmentFileFailures = new WeakMap<Error, EnrollmentFileFailure>()
+
+/** @internal The path is from the operation, never from the exception. */
+export function enrollmentFileFailure(
+  error: unknown,
+): EnrollmentFileFailure | undefined {
+  return error instanceof Error ? enrollmentFileFailures.get(error) : undefined
+}
+
+function rememberFileFailure(
+  error: unknown,
+  path: string,
+  operation: EnrollmentFileOperation,
+  token?: EnrollmentTokenProgress,
+  cause = error,
+): void {
+  if (!(error instanceof Error)) return
+  const recorded = enrollmentFileFailures.get(error)
+  if (recorded) {
+    if (token) enrollmentFileFailures.set(error, { ...recorded, token })
+    return
+  }
+  const rawCode = (cause as { code?: unknown } | null)?.code
+  const unsafeConsumer =
+    cause instanceof ClaustrumConsumerError && cause.kind === 'unsafe-file'
+  const code =
+    typeof rawCode === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(rawCode)
+      ? rawCode
+      : unsafeConsumer
+        ? 'ERR_UNSAFE_ENROLLMENT_PATH'
+        : undefined
+  if (code === undefined) return
+  const unsafe =
+    unsafeConsumer ||
+    code === 'ELOOP' ||
+    code === 'ENOTDIR' ||
+    code === 'ERR_PRIVATE_FILES_SECURITY' ||
+    (cause instanceof PrivateFileError &&
+      cause.reason !== undefined &&
+      cause.reason !== 'io-error')
+  enrollmentFileFailures.set(error, {
+    path,
+    code,
+    operation,
+    unsafe,
+    ...(token && { token }),
+  })
+}
+
+/** @internal Record diagnostics for a filesystem call without changing its error. */
+export async function enrollmentFileOperation<T>(
+  path: string,
+  operation: EnrollmentFileOperation,
+  run: () => Promise<T>,
+  token?: EnrollmentTokenProgress,
+): Promise<T> {
+  try {
+    return await run()
+  } catch (error) {
+    rememberFileFailure(error, path, operation, token)
+    throw error
+  }
+}
 
 /**
  * The code a vault without the enrollment ceremony answers a proposal with.
@@ -476,9 +553,16 @@ function parseSecretJson(text: string): unknown {
 }
 
 async function readBoundedJson(path: string): Promise<unknown | undefined> {
+  return enrollmentFileOperation(path, 'read', () => readEnrollmentFile(path))
+}
+
+async function readEnrollmentFile(path: string): Promise<unknown | undefined> {
   if (windowsPrivateFiles) {
     try {
-      await ensureWindowsDirectory(dirname(path))
+      const directory = dirname(path)
+      await enrollmentFileOperation(directory, 'write', () =>
+        ensureWindowsDirectory(directory),
+      )
       const text = await readPrivateText(path, true)
       if (Buffer.byteLength(text) > ENROLLMENT_FILE_MAX_BYTES) {
         throw new ClaustrumConsumerError(
@@ -498,10 +582,12 @@ async function readBoundedJson(path: string): Promise<unknown | undefined> {
     descriptor = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    throw new ClaustrumConsumerError(
+    const refusal = new ClaustrumConsumerError(
       'unsafe-file',
       'Claustrum enrollment file could not be opened safely',
     )
+    rememberFileFailure(refusal, path, 'read', undefined, error)
+    throw refusal
   }
   try {
     validateReadableSecretFile(await descriptor.stat())
@@ -646,10 +732,12 @@ export async function refuseWritableAncestor(
     await verifySafeDirectory(parent, ancestorPolicyOptions(options))
   } catch (error) {
     if (!(error instanceof PrivateFileError)) throw error
-    throw new ClaustrumConsumerError(
+    const refusal = new ClaustrumConsumerError(
       'unsafe-file',
       `Claustrum enrollment parent refused: ${error.path} (${error.reason ?? error.code}). Use a folder that other users cannot write or replace.`,
     )
+    rememberFileFailure(refusal, parent, 'write', undefined, error)
+    throw refusal
   }
 }
 
@@ -690,10 +778,30 @@ async function writeStateAtomic(
   path: string,
   state: EnrollmentState,
   ancestorOptions: EnrollmentAncestorOptions = {},
+  token?: EnrollmentTokenProgress,
 ): Promise<void> {
   const parent = dirname(path)
-  await ensureClaustrumPrivateDirectory(parent, ancestorOptions)
-  await refuseWritableAncestor(parent, ancestorOptions)
+  await enrollmentFileOperation(
+    parent,
+    'write',
+    async () => {
+      await ensureClaustrumPrivateDirectory(parent, ancestorOptions)
+      await refuseWritableAncestor(parent, ancestorOptions)
+    },
+    token,
+  )
+  await enrollmentFileOperation(
+    path,
+    'write',
+    () => writeStateFile(path, state),
+    token,
+  )
+}
+
+async function writeStateFile(
+  path: string,
+  state: EnrollmentState,
+): Promise<void> {
   const bytes = `${JSON.stringify(state)}\n`
   if (Buffer.byteLength(bytes) > ENROLLMENT_FILE_MAX_BYTES) {
     throw new ClaustrumConsumerError(
@@ -703,7 +811,7 @@ async function writeStateAtomic(
   }
   if (windowsPrivateFiles) return writePrivateAtomic(path, bytes)
   const temporary = join(
-    parent,
+    dirname(path),
     `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`,
   )
   let descriptor: Awaited<ReturnType<typeof open>> | undefined
@@ -993,16 +1101,21 @@ export class ClaustrumEnrollmentManager {
   }
 
   async reconcile(): Promise<ClaustrumEnrollmentStatus> {
-    await ensureClaustrumPrivateDirectory(
-      dirname(this.#paths.statePath),
-      this.#ancestorOptions,
+    const stateParent = dirname(this.#paths.statePath)
+    await enrollmentFileOperation(stateParent, 'write', () =>
+      ensureClaustrumPrivateDirectory(stateParent, this.#ancestorOptions),
     )
-    const lock = await acquireRefreshFileLock({
-      name: 'ceremony',
-      path: this.#paths.statePath,
-      ttlMs: ENROLLMENT_LOCK_TTL_MS,
-      renew: true,
-    })
+    const lock = await enrollmentFileOperation(
+      lockPathFor(this.#paths.statePath, 'ceremony'),
+      'write',
+      () =>
+        acquireRefreshFileLock({
+          name: 'ceremony',
+          path: this.#paths.statePath,
+          ttlMs: ENROLLMENT_LOCK_TTL_MS,
+          renew: true,
+        }),
+    )
     if (!lock) return { state: 'busy' }
     try {
       const existingToken = await readBoundedJson(this.#paths.tokenPath)
@@ -1027,6 +1140,7 @@ export class ClaustrumEnrollmentManager {
             this.#paths.statePath,
             approved,
             this.#ancestorOptions,
+            'saved',
           )
           state = approved
         }
@@ -1191,13 +1305,18 @@ export class ClaustrumEnrollmentManager {
         }
         // The vault returns the token exactly once: it reaches disk before the
         // pending metadata (and its secret) is replaced.
-        await ensureClaustrumPrivateDirectory(
-          dirname(this.#paths.tokenPath),
-          this.#ancestorOptions,
-        )
-        await refuseWritableAncestor(
-          dirname(this.#paths.tokenPath),
-          this.#ancestorOptions,
+        const tokenParent = dirname(this.#paths.tokenPath)
+        await enrollmentFileOperation(
+          tokenParent,
+          'write',
+          async () => {
+            await ensureClaustrumPrivateDirectory(
+              tokenParent,
+              this.#ancestorOptions,
+            )
+            await refuseWritableAncestor(tokenParent, this.#ancestorOptions)
+          },
+          'not-saved',
         )
         await this.#writeTokenFile(this.#paths.tokenPath, {
           token: outcome.token,
@@ -1216,6 +1335,7 @@ export class ClaustrumEnrollmentManager {
           this.#paths.statePath,
           approved,
           this.#ancestorOptions,
+          'saved',
         )
         return statusFromState(approved)
       } catch (error) {

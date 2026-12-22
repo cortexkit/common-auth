@@ -162,6 +162,14 @@ vault-mode policy remain in the callbacks. `signInLocal` must reject non-local
 custody before initiating login, as the existing plugins do. Callbacks are never
 called during a dry run.
 
+When setup cannot create, read or write an enrollment file or lock, it throws
+`HostNotEnrolledError` with reason `local-files`, the enrollment `path`, and the
+filesystem `code`. The message names the affected path without printing the
+underlying exception. `lastErrorCode` still describes vault or transport errors
+on the other reasons. A failure to save the one-time token after vault approval
+is reported separately in the message: rerunning setup alone cannot collect that
+token again.
+
 Since 0.17.0 each callback also receives a `SetupCallbackContext`:
 `{ opencodeGeneration: '1' | '2' | 'both', mode: 'local' | 'claustrum', hosts }`:
 the generation being registered after `--opencode` or the interactive choice,
