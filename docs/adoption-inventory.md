@@ -2293,12 +2293,13 @@ The store consults it when a refresh or rotation observes an identity, when
 an add reuses the same credential or fills an ordinary credential-less row,
 and when `recordIdentity` compares a lookup with an already known identity.
 An accepted observation leaves the recorded string unchanged. A vault
-consumer uses the hook on fresh authorization and scoped 401 retries. The
+consumer uses the hook on fresh authorization, on scoped 401 retries, and when
+it compares a kept receipt with the vault's listing after `refresh_failed`. The
 fresh receipt keeps the roster identity as its resolved identity so later
 exact checks still identify the row. The hook does not change corrupt legacy
 add handling, attribution fences (including a refresh already in flight),
-duplicate detection between rows, routing pins, or the exact checks for
-forgetting kept receipts and served usage.
+duplicate detection between rows, routing pins, or the exact checks of the
+roster that forget kept receipts and served usage.
 
 **Changing the recorded spelling.** Use `restampIdentity` to change a known
 identity in place. Supply the exact recorded `from`, the new `to`, and the
@@ -2753,7 +2754,8 @@ own discovery. The outcome decides what happens to the receipt:
 - *Newer record version:* the receipt does not serve. Authorization retries as
   if there were no kept receipt.
 - *Credential no longer listed, listed for another account, or not active:* the
-  receipt is dropped and authorization throws the refresh error.
+  receipt is dropped and authorization throws the refresh error. An account
+  that `sameAccount` accepts as another spelling is not another account.
 - *Row that could not be read, failed listing, or no answer within 2 seconds:*
   the receipt serves. The wait counts inside the 10-second budget below. Only a
   definite refusal, such as a revoked enrollment, drops every kept receipt, as a

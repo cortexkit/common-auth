@@ -1215,6 +1215,70 @@ describe('scoped credential refresh failure', () => {
     },
   )
 
+  test.each([
+    // The listing spells the kept receipt's account with its organization.
+    ['a longer form of the same account', true, 'account-1@org', true],
+    ['another account', true, 'other-account@org', false],
+    ['a longer form, without the hook', false, 'account-1@org', false],
+  ] as const)(
+    'refresh_failed compares the listed account through sameAccount (%s)',
+    async (_, hook, accountId, serves) => {
+      const compare = mock(
+        (recorded: string, observed: string) =>
+          recorded.split('@')[0] === observed.split('@')[0],
+      )
+      const { custody, client } = fixture(
+        {
+          listScoped: async () => ({
+            rows: [inventoryRow({ accountId, recordVersion: 7 })],
+            view: 'view-1',
+            ...unknownGrants,
+          }),
+        },
+        { ...clock(), ...(hook && { sameAccount: compare }) },
+      )
+      await custody.authorize(identity)
+      client.getScoped = failRefresh
+      const pending = custody.authorize(identity)
+      if (serves)
+        expect(await pending).toMatchObject({
+          fromKeptReceipt: true,
+          accountIdentity: 'account-1',
+          recordVersion: 7,
+        })
+      else
+        await expect(pending).rejects.toMatchObject({ code: 'refresh_failed' })
+      expect(custody.keptReceiptState().active).toBe(serves)
+      expect(compare.mock.calls).toEqual(hook ? [['account-1', accountId]] : [])
+      custody.close()
+    },
+  )
+
+  test('a sameAccount exception on a listed account refuses the kept receipt', async () => {
+    const { custody, client } = fixture(
+      {
+        listScoped: async () => ({
+          rows: [inventoryRow({ accountId: 'account-1@org' })],
+          view: 'view-1',
+          ...unknownGrants,
+        }),
+      },
+      {
+        ...clock(),
+        sameAccount: () => {
+          throw new Error('identity parser failed')
+        },
+      },
+    )
+    await custody.authorize(identity)
+    client.getScoped = failRefresh
+    await expect(custody.authorize(identity)).rejects.toMatchObject({
+      code: 'refresh_failed',
+    })
+    expect(custody.keptReceiptState().active).toBe(false)
+    custody.close()
+  })
+
   test('an older listing that answers after a newer read does not supersede it', async () => {
     const late = deferred<void>()
     const { custody, client } = fixture(

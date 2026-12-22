@@ -1144,6 +1144,7 @@ export class ClaustrumScopedCustody {
   /**
    * Whether a listing shows that this receipt's credential is gone, unusable or
    * bound to another account: the changes that make the roster check drop it.
+   * `sameAccount` decides whether two spellings name one account.
    */
   #departed(
     inventory: VaultInventory | undefined,
@@ -1154,14 +1155,25 @@ export class ClaustrumScopedCustody {
     const listed = inventory.credentials.find(
       (credential) => credential.credentialId === credentialId,
     )
-    if (listed)
-      return (
+    if (listed) {
+      if (
         listed.state !== 'active' ||
-        listed.credentialType !== attempt.credentialType ||
-        // A row that names no account makes no claim, so it is no mismatch.
-        (listed.accountIdentity !== undefined &&
-          listed.accountIdentity !== attempt.accountIdentity)
+        listed.credentialType !== attempt.credentialType
       )
+        return true
+      // A row that names no account makes no claim, so it is no mismatch.
+      if (listed.accountIdentity === undefined) return false
+      try {
+        return !accountIdentityMatches(
+          attempt.accountIdentity,
+          listed.accountIdentity,
+          this.#sameAccount,
+        )
+      } catch {
+        // A failing plugin comparison proves no match, so nothing is served.
+        return true
+      }
+    }
     // An unreadable record is unknown, not removed. One without a usable id
     // could be any credential.
     return !(
