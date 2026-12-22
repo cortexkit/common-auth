@@ -177,6 +177,7 @@ async function standalone() {
   }
   return {
     consumer,
+    client,
     rosterPath,
     timers,
     discoveries,
@@ -363,6 +364,226 @@ test('D: a usage flush does not report an account replaced during its enrollment
     await until(() => !custody.usageReportState().inFlight, 'usage flush')
   }
   expect(reports).toEqual([['B', 2]])
+})
+
+function usageCustody() {
+  const timers = fakeTimers()
+  const binding: {
+    accountId?: string
+    personId?: string
+    recordVersion: number
+  } = { accountId: 'A', personId: 'person-one', recordVersion: 1 }
+  const get = () => ({
+    credentialId,
+    material: 'test-access',
+    expiresAtMs: 1_000_000,
+    ...binding,
+  })
+  const reports: unknown[] = []
+  const client: ClaustrumScopedClient = {
+    listScoped: async () => ({
+      view: binding.accountId ?? 'unknown',
+      rows: [inventoryRow({ id: credentialId, accountId: binding.accountId })],
+      ...unknownGrants,
+    }),
+    getScoped: async () => get(),
+    reportAuthFailureScoped: async () => {},
+    reportUsageScoped: async (input) => {
+      reports.push(input)
+    },
+    close: () => {},
+  }
+  const enrollmentToken = '01'.repeat(32)
+  const custody = new ClaustrumScopedCustody({
+    client,
+    family,
+    readToken: async () => ({ token: enrollmentToken, token_generation: 1 }),
+    now: () => 1_000,
+    ...timers,
+  })
+  hooks.lifetime.finish(() => custody.dispose())
+  const serve = (accountIdentity = binding.accountId) =>
+    custody.authorize({
+      credentialId,
+      credentialType: 'oauth',
+      accountIdentity,
+    })
+  const reading = { provider: 'codex', account: 'A', observedAtMs: 5 }
+  return {
+    binding,
+    client,
+    custody,
+    serve,
+    get,
+    reading,
+    reports,
+    sent: { credentialId, reading, enrollmentToken },
+    async flush() {
+      if (timers.pending().includes(1_000)) timers.fire(1_000)
+      await custody.dispose()
+    },
+  }
+}
+
+for (const [scenario, accountId, personId, passReceipt, shouldDrop] of [
+  ['control', 'A', 'person-one', true, false],
+  ['account rebound', 'B', 'person-one', true, true],
+  ['token refreshed for the same account', 'A', 'person-one', true, false],
+  ['person changed in the same workspace', 'A', 'person-two', true, true],
+  ['current person unknown', 'A', undefined, true, false],
+  ['receipt person unknown', 'A', 'person-two', true, false],
+  ['current account unknown', undefined, 'person-one', true, false],
+  ['no receipt after rebind', 'B', 'person-one', false, false],
+] as const) {
+  test(`F: usage from the serving receipt: ${scenario}`, async () => {
+    const f = usageCustody()
+    if (scenario === 'receipt person unknown') f.binding.personId = undefined
+    const receipt = await f.serve()
+    if (scenario !== 'control') {
+      Object.assign(f.binding, { accountId, personId, recordVersion: 2 })
+      if (accountId !== 'A') {
+        const inventory = await f.custody.discover()
+        f.custody.retain(projectVaultRoster(undefined, inventory).rows)
+      }
+      await f.serve()
+    }
+    const input = {
+      credentialId,
+      reading: f.reading,
+      ...(passReceipt && { receipt }),
+    }
+    f.custody.reportUsage(input)
+    await f.flush()
+    expect(f.reports).toEqual(shouldDrop ? [] : [f.sent])
+    expect(f.custody.usageReportState().dropped).toBe(shouldDrop ? 1 : 0)
+  })
+}
+
+test('F: usage queued before a different person is served is discarded', async () => {
+  const f = usageCustody()
+  const receipt = await f.serve()
+  const input = { credentialId, reading: f.reading, receipt }
+  f.custody.reportUsage(input)
+  expect(f.custody.usageReportState().pending).toBe(1)
+  f.binding.personId = 'person-two'
+  f.binding.recordVersion = 2
+  await f.serve()
+  expect(f.custody.usageReportState()).toEqual({
+    pending: 0,
+    inFlight: false,
+    dropped: 1,
+  })
+  await f.flush()
+  expect(f.reports).toEqual([])
+})
+
+test('F: usage with a known person is checked again after an unknown person is served', async () => {
+  const f = usageCustody()
+  const receipt = await f.serve()
+  Object.assign(f.binding, { personId: undefined, recordVersion: 2 })
+  await f.serve()
+  const input = { credentialId, reading: f.reading, receipt }
+  f.custody.reportUsage(input)
+  expect(f.custody.usageReportState().pending).toBe(1)
+
+  Object.assign(f.binding, { personId: 'person-two', recordVersion: 3 })
+  await f.serve()
+  await f.flush()
+  expect(f.reports).toEqual([])
+  expect(f.custody.usageReportState().dropped).toBe(1)
+})
+
+test('F: usage from a kept receipt is dropped after the vault serves a different person', async () => {
+  const f = usageCustody()
+  await f.serve()
+  f.client.getScoped = async () => {
+    throw Object.assign(new Error('offline'), { code: 'ECONNREFUSED' })
+  }
+  const receipt = await f.serve()
+  expect(receipt.fromKeptReceipt).toBe(true)
+  f.binding.personId = 'person-two'
+  f.binding.recordVersion = 2
+  f.client.getScoped = async () => f.get()
+  await f.custody.discover()
+  expect((await f.serve()).fromKeptReceipt).toBeUndefined()
+
+  const input = { credentialId, reading: f.reading, receipt }
+  f.custody.reportUsage(input)
+  await f.flush()
+  expect(f.reports).toEqual([])
+  expect(f.custody.usageReportState().dropped).toBe(1)
+})
+
+test('F: usage from an older read that returned after a newer receipt is dropped', async () => {
+  const f = usageCustody()
+  const started = deferred<void>()
+  const held = deferred<ReturnType<typeof f.get>>()
+  const olderResult = f.get()
+  hooks.lifetime.unpark(() => held.resolve(olderResult))
+  f.client.getScoped = () => {
+    started.resolve()
+    return held.promise
+  }
+  const olderRead = f.serve()
+  await started.promise
+  f.binding.personId = 'person-two'
+  f.binding.recordVersion = 2
+  f.client.getScoped = async () => f.get()
+  const current = await f.serve()
+  held.resolve(olderResult)
+  const receipt = await olderRead
+  expect(receipt.recordVersion).toBe(1)
+  expect(current.recordVersion).toBe(2)
+
+  const input = { credentialId, reading: f.reading, receipt }
+  f.custody.reportUsage({
+    ...input,
+    reading: { ...input.reading, observedAtMs: 6 },
+  })
+  f.custody.reportUsage({ ...input, receipt: current })
+  await f.flush()
+  expect(f.reports).toEqual([f.sent])
+  expect(f.custody.usageReportState().dropped).toBe(1)
+})
+
+test('F: a standalone consumer forwards the receipt that served the reply', async () => {
+  const f = await standalone()
+  const roster = await f.consumer.refresh()
+  const routeId = roster?.rows.find(
+    (row) => row.credentialId === credentialId,
+  )?.routeId
+  if (!routeId) throw new Error('missing usage route')
+  let recordVersion = 1
+  f.client.getScoped = async () => ({
+    credentialId,
+    accountId: 'A',
+    personId: `person-${recordVersion}`,
+    recordVersion,
+    material: 'test-access',
+    expiresAtMs: 1_000_000,
+  })
+  const reports: unknown[] = []
+  f.client.reportUsageScoped = async ({ reading }) => {
+    reports.push(reading.observedAtMs)
+  }
+  const old = await f.consumer.authorize(routeId)
+  recordVersion++
+  const current = await f.consumer.authorize(routeId)
+  const input = {
+    routeId,
+    credentialId,
+    receipt: old,
+    reading: { provider: 'codex', observedAtMs: 2 },
+  }
+  f.consumer.reportUsage(input)
+  f.consumer.reportUsage({
+    ...input,
+    receipt: current,
+    reading: { ...input.reading, observedAtMs: 1 },
+  })
+  f.timers.fire(1_000)
+  await f.consumer.dispose()
+  expect(reports).toEqual([1])
 })
 
 test('E: a refresh cannot roll usage back after the quota writer commits', async () => {

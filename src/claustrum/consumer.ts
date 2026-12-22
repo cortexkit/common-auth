@@ -65,6 +65,7 @@ import {
 import { drainShutdown, shutdownWarning } from './shutdown.js'
 import type {
   ClaustrumUsageReading,
+  ClaustrumUsageReceipt,
   ClaustrumUsageReportState,
 } from './usage.js'
 import { SAFETY_POLL_MS, type WatchMode } from './watch.js'
@@ -1198,11 +1199,14 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
    * Queue reply quota metadata without waiting or throwing. Pass rate-limit
    * headers only, never tokens: the library does not filter header names.
    * The credential must have been served by this host and still belong to the route.
+   * Pass the serving receipt: without it, the consumer cannot tell which
+   * account produced a late reading.
    */
   reportUsage(input: {
     routeId: string
     credentialId: string
     reading: ClaustrumUsageReading
+    receipt?: ClaustrumUsageReceipt
   }): void {
     if (this.#shutdown.signal.aborted) return
     try {

@@ -10,6 +10,12 @@ export interface ClaustrumUsageReading {
   account?: string
 }
 
+/** The account and person from the receipt that served the reply, if known. */
+export interface ClaustrumUsageReceipt {
+  readonly accountIdentity?: string
+  readonly personId?: string
+}
+
 /** Structural to also typecheck with the claustrum-client 0.6.2 peer minimum. */
 export interface ScopedUsageSource {
   reportUsageScoped?(input: {
@@ -34,11 +40,29 @@ function plain(value: unknown): value is Record<string, unknown> {
   )
 }
 
+function conflicts(
+  binding: ClaustrumUsageReceipt,
+  receipt: ClaustrumUsageReceipt,
+): boolean {
+  return (
+    (binding.accountIdentity !== undefined &&
+      receipt.accountIdentity !== undefined &&
+      binding.accountIdentity !== receipt.accountIdentity) ||
+    (binding.personId !== undefined &&
+      receipt.personId !== undefined &&
+      binding.personId !== receipt.personId)
+  )
+}
+
 /** One queue per custody connection, shared by every hub member on it. */
 export class ScopedUsageReporter {
   readonly #queue = new Map<
     string,
-    { binding: object; reading: Record<string, unknown> }
+    {
+      binding: ClaustrumUsageReceipt
+      reading: Record<string, unknown>
+      receiptIdentity?: ClaustrumUsageReceipt
+    }
   >()
   readonly #latest = new Map<string, number>()
   readonly #errors = new Set<string>()
@@ -51,7 +75,7 @@ export class ScopedUsageReporter {
   constructor(
     private readonly options: {
       client: ScopedUsageSource
-      binding: (credentialId: string) => object | undefined
+      binding: (credentialId: string) => ClaustrumUsageReceipt | undefined
       token: () => Promise<string>
       logger: ClaustrumLogger
       setTimeout: typeof setTimeout
@@ -67,11 +91,22 @@ export class ScopedUsageReporter {
     }
   }
 
-  report(credentialId: string, reading: ClaustrumUsageReading): void {
+  report(
+    credentialId: string,
+    reading: ClaustrumUsageReading,
+    receipt?: ClaustrumUsageReceipt,
+  ): void {
     if (this.#closing || !this.options.client.reportUsageScoped) return
     try {
       const binding = this.options.binding(credentialId)
-      if (!binding) {
+      const receiptIdentity = receipt && {
+        accountIdentity: receipt.accountIdentity,
+        personId: receipt.personId,
+      }
+      if (
+        !binding ||
+        (receiptIdentity && conflicts(binding, receiptIdentity))
+      ) {
         this.#dropped++
         return
       }
@@ -97,7 +132,7 @@ export class ScopedUsageReporter {
       }
       if (this.#queue.has(credentialId)) this.#dropped++
       this.#latest.set(credentialId, copy.observedAtMs)
-      this.#queue.set(credentialId, { binding, reading: copy })
+      this.#queue.set(credentialId, { binding, reading: copy, receiptIdentity })
       if (!this.#timer && !this.#running) {
         this.#timer = this.options.setTimeout(() => {
           this.#timer = undefined
@@ -124,13 +159,17 @@ export class ScopedUsageReporter {
       while (!this.#stopped && this.#queue.size) {
         const entry = this.#queue.entries().next().value
         if (!entry) break
-        const [credentialId, { binding, reading }] = entry
+        const [credentialId, { binding, reading, receiptIdentity }] = entry
         this.#queue.delete(credentialId)
         try {
           const enrollmentToken = await this.options.token()
-          // The credential id can be served for a different account while
-          // enrollment is being read. Only the queued binding may report.
-          if (this.#stopped || this.options.binding(credentialId) !== binding) {
+          // A rebind invalidates the queue entry. Even without a rebind, a
+          // previously unknown person may now conflict with the reply's receipt.
+          if (
+            this.#stopped ||
+            this.options.binding(credentialId) !== binding ||
+            (receiptIdentity && conflicts(binding, receiptIdentity))
+          ) {
             if (!this.#stopped) this.#dropped++
             continue
           }

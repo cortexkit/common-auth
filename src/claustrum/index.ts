@@ -171,6 +171,7 @@ export {
 } from './roster.js'
 export type {
   ClaustrumUsageReading,
+  ClaustrumUsageReceipt,
   ClaustrumUsageReportState,
 } from './usage.js'
 export {

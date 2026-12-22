@@ -693,9 +693,12 @@ Google. A suspended condition from a compatible vault listing can be cleared
 after a successful provider reply, like other login conditions.
 
 **Reply quota reporting.** `consumer.reportUsage({ routeId, credentialId,
-reading })` and `custody.reportUsage({ credentialId, reading })` return `void`
-synchronously, never a promise. Use the credential id from the actual served
-attempt. `ClaustrumUsageReading` names `provider: string`, `observedAtMs: number`,
+reading, receipt })` and `custody.reportUsage({ credentialId, reading, receipt })`
+return `void` synchronously, never a promise. Use the credential id and receipt
+from the authorization that served the reply, so a change of account or known
+person drops the reading without sending the receipt to the vault. The receipt
+is optional, but without it the library cannot tell which account produced a
+late reading. `ClaustrumUsageReading` names `provider: string`, `observedAtMs: number`,
 optional `headers: Record<string, string>`, optional `frame: unknown` (for example
 a Codex `codex.rate_limits` frame), and optional `account: string`. Supply headers
 and/or a frame from the provider reply. **Headers only means rate-limit headers

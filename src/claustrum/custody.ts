@@ -27,6 +27,7 @@ import { inventoryDecodeFailures } from './inventory-diagnostics.js'
 import { drainShutdown, shutdownWarning } from './shutdown.js'
 import {
   type ClaustrumUsageReading,
+  type ClaustrumUsageReceipt,
   type ClaustrumUsageReportState,
   ScopedUsageReporter,
   type ScopedUsageSource,
@@ -305,6 +306,8 @@ export interface ClaustrumScopedAttempt {
    * the account. Used to match insula readings under per-person grouping.
    */
   readonly assertedPersonId?: string
+  /** The person on this served receipt, for matching reply usage. */
+  readonly personId?: string
   /**
    * The non-secret Google Cloud project id the vault served in get_scoped for
    * this attempt, if any. Never filled in from list_scoped, the roster or a
@@ -746,7 +749,9 @@ export class ClaustrumScopedCustody {
   readonly #usage: ScopedUsageReporter
   readonly #usageServed = new Map<
     string,
-    ClaustrumScopedIdentity & { readonly servedAccountIdentity?: string }
+    ClaustrumScopedIdentity & {
+      readonly served: { readonly accountIdentity?: string; personId?: string }
+    }
   >()
   readonly #setTimeout: typeof setTimeout
   readonly #clearTimeout: typeof clearTimeout
@@ -842,7 +847,7 @@ export class ClaustrumScopedCustody {
           return client.reportUsageScoped?.bind(client)
         },
       },
-      binding: (id) => this.#usageServed.get(id),
+      binding: (id) => this.#usageServed.get(id)?.served,
       token: async () =>
         hasVaultHost() ? '' : checkedEnrollmentToken(await this.#readToken()),
       logger: this.#logger,
@@ -1408,20 +1413,29 @@ export class ClaustrumScopedCustody {
         return attempt
       this.#kept.set(credentialId, { attempt, routeId, since: null })
       // Preserve queued usage across repeated sends for the same binding, but
-      // discard it if a new authorization serves a different account, even
-      // when the roster did not yet name either account.
+      // discard it if the served account or known person changes. The roster
+      // does not always name the account, and a workspace can have many people.
       const served = this.#usageServed.get(credentialId)
       if (
         !served ||
         served.accountIdentity !== accountIdentity ||
         served.credentialType !== credentialType ||
-        served.servedAccountIdentity !== attempt.accountIdentity
+        served.served.accountIdentity !== attempt.accountIdentity ||
+        (served.served.personId !== undefined &&
+          attempt.personId !== undefined &&
+          served.served.personId !== attempt.personId)
       ) {
         this.#usage.forget(credentialId)
         this.#usageServed.set(credentialId, {
           ...identity,
-          servedAccountIdentity: attempt.accountIdentity,
+          served: {
+            accountIdentity: attempt.accountIdentity,
+            personId: attempt.personId,
+          },
         })
+      } else {
+        // An unknown person does not invalidate queued readings.
+        served.served.personId = attempt.personId
       }
       return attempt
     } catch (error) {
@@ -1888,7 +1902,10 @@ export class ClaustrumScopedCustody {
           ...(assertedIdentity !== undefined && {
             assertedAccountIdentity: assertedIdentity,
           }),
-          ...(assertedPersonId !== undefined && { assertedPersonId }),
+          ...(assertedPersonId !== undefined && {
+            assertedPersonId,
+            personId: assertedPersonId,
+          }),
           ...(served.projectId !== undefined && {
             projectId: served.projectId,
           }),
@@ -2201,14 +2218,17 @@ export class ClaustrumScopedCustody {
    * headers only, never tokens: the library does not filter header names.
    * Only credentials served by this custody and retained in its roster report.
    * Hosts managing their own roster must call retain() when that roster changes.
+   * Pass the serving receipt: without it, custody cannot tell which account
+   * produced a late reading.
    */
   reportUsage(input: {
     credentialId: string
     reading: ClaustrumUsageReading
+    receipt?: ClaustrumUsageReceipt
   }): void {
     if (this.#closed) return
     try {
-      this.#usage.report(input.credentialId, input.reading)
+      this.#usage.report(input.credentialId, input.reading, input.receipt)
     } catch {
       // Quota bookkeeping must never reject a provider request.
     }

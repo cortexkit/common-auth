@@ -1632,6 +1632,44 @@ test('hub members: usage reporting shares one queue and one in-flight call per c
   expect(sent).toHaveLength(2)
 })
 
+test('hub members: usage reporting forwards the receipt through the lease', async () => {
+  const f = await hubFixture()
+  const alpha = f.member('alpha')
+  await alpha.refresh()
+  const client = f.vault.connections[0]?.client
+  if (!client) throw new Error('missing connection')
+  const read = client.getScoped.bind(client)
+  let version = 1
+  client.getScoped = async (input) => ({
+    ...(await read(input)),
+    recordVersion: version,
+    personId: `person-${version}`,
+  })
+  const sent: unknown[] = []
+  client.reportUsageScoped = async ({ reading }) => {
+    sent.push(reading.observedAtMs)
+  }
+  const routeId = f.route(alpha, 'alpha')
+  const receipt = await alpha.authorize(routeId)
+  version++
+  const current = await alpha.authorize(routeId)
+  const input = {
+    routeId,
+    credentialId: receipt.credentialId,
+    receipt,
+    reading: { provider: 'codex', observedAtMs: 2 },
+  }
+  alpha.reportUsage(input)
+  alpha.reportUsage({
+    ...input,
+    receipt: current,
+    reading: { ...input.reading, observedAtMs: 1 },
+  })
+  f.timers.fire(1_000)
+  await f.hub.dispose()
+  expect(sent).toEqual([1])
+})
+
 test('hub members: reportFailure goes only through the lease that issued the receipt', async () => {
   const f = await hubFixture()
   const [alpha, beta] = f.members()
