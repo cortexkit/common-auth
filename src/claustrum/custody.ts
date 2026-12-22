@@ -339,6 +339,27 @@ interface KeptReceipt {
   readonly attempt: ClaustrumScopedAttempt
   readonly routeId: string
   since: number | null
+  /**
+   * A listing showed a newer version of this OAuth record. That may be an
+   * ordinary refresh or a replacement, so the receipt serves only while the
+   * vault is unreachable, never when the vault answers.
+   */
+  superseded: boolean
+}
+
+/** How a receipt was read. Copies of one receipt share it. */
+interface ReceiptProvenance {
+  readonly token: string
+  /** How many listings custody had applied when the read was sent. */
+  readonly listing: number
+}
+
+/** The last listing the vault answered. */
+interface AppliedListing {
+  readonly listing: number
+  readonly token: string
+  /** Absent when an undecodable row could be any credential. */
+  readonly inventory?: VaultInventory
 }
 
 interface VaultOutage {
@@ -505,6 +526,9 @@ export const KEPT_RECEIPT_MARGIN_MS = 60_000
 /** Maximum request-path wait for a vault read without a usable kept receipt. */
 export const VAULT_RECEIPT_WAIT_MS = 10_000
 
+/** Longest wait for the listing that confirms a kept receipt before it serves. */
+const KEPT_RECEIPT_LISTING_WAIT_MS = 2_000
+
 const RETRYABLE_REFRESH_CODES: ReadonlySet<string> = new Set(['refresh_failed'])
 
 function isRetryableRefreshFailure(
@@ -516,6 +540,16 @@ function isRetryableRefreshFailure(
     RETRYABLE_REFRESH_CODES.has(error.code)
   )
 }
+
+/** A vault answer that refuses the caller, rather than a passing vault problem. */
+function isDefiniteRefusal(error: unknown): boolean {
+  return (
+    error instanceof ClaustrumCredentialError &&
+    error.class !== 'transient' &&
+    classifyVaultFailure(error) !== 'unreachable'
+  )
+}
+
 /** Only the first minute of each observed outage earns a request-path wait. */
 export const VAULT_YOUNG_OUTAGE_MS = 60_000
 /**
@@ -737,7 +771,7 @@ export class ClaustrumScopedCustody {
   readonly #transportCallbacks: ClaustrumTransportCallbacks
   readonly #provenance = new WeakMap<
     ClaustrumScopedAttempt,
-    { token: string }
+    ReceiptProvenance
   >()
   readonly #reports = new WeakMap<ClaustrumScopedAttempt, Promise<void>>()
   readonly #conditionReports = new Map<string, Promise<VaultConditionOutcome>>()
@@ -746,6 +780,17 @@ export class ClaustrumScopedCustody {
   #pendingConditionCalls = 0
   readonly #kept = new Map<string, KeptReceipt>()
   readonly #keptAttempts = new WeakMap<ClaustrumScopedAttempt, string>()
+  /** The enrollment token of the last completed token read. */
+  #enrollmentToken?: string
+  #listings = 0
+  /** The newest version listed per credential, and the last listing to show it. */
+  readonly #listedVersions = new Map<
+    string,
+    { readonly recordVersion: number; readonly listing: number }
+  >()
+  #lastListing?: AppliedListing
+  /** One listing shared by the sends that must confirm a kept receipt. */
+  #keptListing?: { readonly done: Promise<void>; readonly until: number }
   readonly #usage: ScopedUsageReporter
   readonly #usageServed = new Map<
     string,
@@ -976,7 +1021,7 @@ export class ClaustrumScopedCustody {
   async #token(signal?: AbortSignal): Promise<string> {
     this.#check(signal)
     // The host ignores this empty argument; it never reaches a vault as a token.
-    if (hasVaultHost()) return ''
+    if (hasVaultHost()) return this.#useEnrollment('')
     if (phaseDiagnostics.hasSubscribers)
       phaseDiagnostics.publish({
         logger: this.#logger,
@@ -996,7 +1041,137 @@ export class ClaustrumScopedCustody {
         })
     }
     this.#check(signal)
-    return checkedEnrollmentToken(value)
+    return this.#useEnrollment(checkedEnrollmentToken(value))
+  }
+
+  /** Drop every receipt that a different enrollment read, for all credentials. */
+  #useEnrollment(token: string): string {
+    if (token !== this.#enrollmentToken) {
+      this.#enrollmentToken = token
+      for (const [id, { attempt }] of this.#kept)
+        if (this.#provenance.get(attempt)?.token !== token) this.forget(id)
+    }
+    return token
+  }
+
+  /** Compare listed versions with the kept receipts and with reads in flight. */
+  #applyListedVersions(rows: readonly ScopedRow[]): number {
+    const listing = ++this.#listings
+    for (const { id, recordVersion } of rows) {
+      if (!Number.isSafeInteger(recordVersion)) continue
+      const listed = this.#listedVersions.get(id)
+      // Listings can answer out of order; an older one must not hide a newer.
+      if (!listed || recordVersion >= listed.recordVersion)
+        this.#listedVersions.set(id, { recordVersion, listing })
+      const kept = this.#kept.get(id)
+      if (!kept || recordVersion <= kept.attempt.recordVersion) continue
+      // API keys are never refreshed, so a newer version is another key.
+      if (kept.attempt.credentialType === 'api_key') this.forget(id)
+      else {
+        kept.superseded = true
+        kept.since = null
+      }
+    }
+    return listing
+  }
+
+  /**
+   * Whether a listing that arrived after this read was sent shows a newer
+   * version. A read sent after the listing is newer evidence than the listing.
+   */
+  #supersededDuringRead(attempt: ClaustrumScopedAttempt): boolean {
+    const listed = this.#listedVersions.get(attempt.credentialId)
+    const read = this.#provenance.get(attempt)
+    return (
+      listed !== undefined &&
+      read !== undefined &&
+      listed.listing > read.listing &&
+      listed.recordVersion > attempt.recordVersion
+    )
+  }
+
+  /**
+   * The newest listing answered after a send's vault read began (`since`), read
+   * now if there is none. Undefined when no listing answers in time: a short
+   * vault problem must not refuse a request that a kept receipt can serve. This
+   * never commits a roster or counts as the host's discovery.
+   */
+  async #listingSince(
+    since: number,
+    token: string,
+    deadline: number,
+    signal: AbortSignal,
+  ): Promise<AppliedListing | undefined> {
+    const answered = () => {
+      const last = this.#lastListing
+      return last && last.listing > since && last.token === token
+        ? last
+        : undefined
+    }
+    const known = answered()
+    const now = this.#now()
+    if (known || now >= deadline) return known
+    let shared = this.#keptListing
+    if (!shared || now >= shared.until) {
+      const settled = () => {
+        if (this.#keptListing === started) this.#keptListing = undefined
+      }
+      const started = {
+        done: this.#list(undefined, isDefiniteRefusal).then(settled, settled),
+        until: now + KEPT_RECEIPT_LISTING_WAIT_MS,
+      }
+      this.#keptListing = started
+      shared = started
+    }
+    const stop = new AbortController()
+    const wait = combineAbortSignals([signal, stop.signal])
+    try {
+      await Promise.race([
+        shared.done,
+        this.#receiptBackoff(
+          Math.min(shared.until, deadline) - now,
+          wait.signal,
+        ),
+      ])
+    } finally {
+      stop.abort()
+      wait.dispose()
+    }
+    this.#check(signal)
+    return answered()
+  }
+
+  /**
+   * Whether a listing shows that this receipt's credential is gone, unusable or
+   * bound to another account: the changes that make the roster check drop it.
+   */
+  #departed(
+    inventory: VaultInventory | undefined,
+    attempt: ClaustrumScopedAttempt,
+  ): boolean {
+    if (!inventory) return false
+    const { credentialId } = attempt
+    const listed = inventory.credentials.find(
+      (credential) => credential.credentialId === credentialId,
+    )
+    if (listed)
+      return (
+        listed.state !== 'active' ||
+        listed.credentialType !== attempt.credentialType ||
+        // A row that names no account makes no claim, so it is no mismatch.
+        (listed.accountIdentity !== undefined &&
+          listed.accountIdentity !== attempt.accountIdentity)
+      )
+    // An unreadable record is unknown, not removed. One without a usable id
+    // could be any credential.
+    return !(
+      inventory.undecodableCredentialIds?.includes(credentialId) ||
+      inventory.skipped.some(
+        (record) =>
+          record.credentialId === undefined ||
+          record.credentialId === credentialId,
+      )
+    )
   }
 
   async #call<T>(
@@ -1093,7 +1268,12 @@ export class ClaustrumScopedCustody {
     return inventory
   }
 
-  async #list(signal?: AbortSignal): Promise<VaultInventory> {
+  async #list(
+    signal?: AbortSignal,
+    /** Which listing failures drop every kept receipt. */
+    dropsReceipts = (error: unknown) =>
+      classifyVaultFailure(error) !== 'unreachable',
+  ): Promise<VaultInventory> {
     let inventory: Awaited<ReturnType<ClaustrumScopedClient['listScoped']>>
     let token: string
     try {
@@ -1112,7 +1292,7 @@ export class ClaustrumScopedCustody {
       inventory = await this.#call(() => this.#client.listScoped(token), signal)
     } catch (error) {
       // The call already handled reachability; only apply the receipt drop here.
-      if (classifyVaultFailure(error) !== 'unreachable') {
+      if (dropsReceipts(error)) {
         this.#kept.clear()
         this.#clearUsageOwnership()
       }
@@ -1124,6 +1304,8 @@ export class ClaustrumScopedCustody {
           phase: 'list scoped end',
         })
     }
+    const listing = this.#applyListedVersions(inventory.rows)
+    this.#lastListing = { listing, token }
     const decodeFailures = inventoryDecodeFailures(inventory)
     if (decodeFailures) {
       this.#logger.warn('undecodable vault rows', {
@@ -1205,7 +1387,7 @@ export class ClaustrumScopedCustody {
       this.#logger.warn('skipped malformed vault record', record)
     const grantReach = grantReachOf(inventory)
     const classifying = 'classify' in this.#family
-    return {
+    const result: VaultInventory = {
       view: inventory.view,
       credentials: Object.freeze(credentials),
       skipped: Object.freeze(skipped),
@@ -1218,6 +1400,8 @@ export class ClaustrumScopedCustody {
       ...(classifying && { notMine }),
       ...(grantReach && { grantReach }),
     }
+    this.#lastListing = { listing, token, inventory: result }
+    return result
   }
 
   /**
@@ -1329,16 +1513,6 @@ export class ClaustrumScopedCustody {
     refreshRetry: boolean,
   ): Promise<ClaustrumScopedAttempt> {
     const { credentialId, credentialType, accountIdentity } = identity
-    let kept = this.#kept.get(credentialId)
-    if (
-      kept &&
-      (kept.attempt.credentialType !== credentialType ||
-        kept.attempt.expectedAccountIdentity !== accountIdentity ||
-        !this.#usable(kept.attempt))
-    ) {
-      this.forget(credentialId)
-      kept = undefined
-    }
     // A missing or invalid enrollment is not a transport outage.
     let token: string
     try {
@@ -1347,6 +1521,20 @@ export class ClaustrumScopedCustody {
       this.#kept.clear()
       this.#clearUsageOwnership()
       throw error
+    }
+    // Look the receipt up only now: the token read drops receipts of an earlier
+    // enrollment. Concurrent token reads can finish out of order, so also
+    // compare the receipt with the token this call will use.
+    let kept = this.#kept.get(credentialId)
+    if (
+      kept &&
+      (this.#provenance.get(kept.attempt)?.token !== token ||
+        kept.attempt.credentialType !== credentialType ||
+        kept.attempt.expectedAccountIdentity !== accountIdentity ||
+        !this.#usable(kept.attempt))
+    ) {
+      this.forget(credentialId)
+      kept = undefined
     }
     if (this.#outage && kept) {
       this.#probe()
@@ -1360,6 +1548,7 @@ export class ClaustrumScopedCustody {
     }
     const binding = { credentialId, credentialType, accountIdentity }
     const deadline = this.#now() + VAULT_RECEIPT_WAIT_MS
+    const listingsBeforeRead = this.#listings
     let handlingRefreshFailure = false
     try {
       let attempt: ClaustrumScopedAttempt
@@ -1385,15 +1574,32 @@ export class ClaustrumScopedCustody {
           this.#check(signal)
           if (!refreshRetry || active || !isRetryableRefreshFailure(error))
             throw error
+          handlingRefreshFailure = true
+          const servable = () =>
+            kept !== undefined &&
+            this.#kept.get(credentialId) === kept &&
+            !kept.superseded &&
+            this.#usable(kept.attempt)
+          if (kept && servable()) {
+            // The refusal does not say whether the record was replaced. A
+            // listing does, and marks or drops the receipt when it was.
+            const listed = await this.#listingSince(
+              listingsBeforeRead,
+              token,
+              deadline,
+              signal,
+            )
+            if (listed && this.#departed(listed.inventory, kept.attempt))
+              throw error
+          }
           const concurrent = this.#refreshRetries.get(credentialId)
           if (
             concurrent &&
             !this.#matchesRefreshRetry(concurrent, binding, token)
           )
             throw error
-          handlingRefreshFailure = true
           if (this.#kept.get(credentialId) === kept) {
-            if (kept && this.#usable(kept.attempt))
+            if (kept && servable())
               return this.#serveKept(credentialId, kept, token, routeId, error)
             this.forget(credentialId)
           }
@@ -1411,7 +1617,17 @@ export class ClaustrumScopedCustody {
       // receipt or changing its queued usage ownership.
       if (current && current.attempt.recordVersion > attempt.recordVersion)
         return attempt
-      this.#kept.set(credentialId, { attempt, routeId, since: null })
+      // The enrollment changed while this read was in flight. Its caller may
+      // send this fresh answer, but no later request may reuse it.
+      if (this.#enrollmentToken !== token) return attempt
+      const superseded = this.#supersededDuringRead(attempt)
+      if (superseded && credentialType === 'api_key') return attempt
+      this.#kept.set(credentialId, {
+        attempt,
+        routeId,
+        since: null,
+        superseded,
+      })
       // Preserve queued usage across repeated sends for the same binding, but
       // discard it if the served account or known person changes. The roster
       // does not always name the account, and a workspace can have many people.
@@ -1756,7 +1972,10 @@ export class ClaustrumScopedCustody {
         { value: original.accessToken, enumerable: false },
       ),
     )
-    this.#provenance.set(attempt, this.#provenance.get(original) ?? { token })
+    this.#provenance.set(
+      attempt,
+      this.#provenance.get(original) ?? { token, listing: this.#listings },
+    )
     return attempt
   }
 
@@ -1784,6 +2003,7 @@ export class ClaustrumScopedCustody {
         'identity-unasserted',
         'Claustrum dispatch requires a known account identity',
       )
+    const listing = this.#listings
     const served = await this.#call(
       () =>
         this.#client.getScoped({
@@ -1916,7 +2136,7 @@ export class ClaustrumScopedCustody {
         { value: accessToken, enumerable: false },
       ),
     ) as ClaustrumScopedAttempt
-    this.#provenance.set(attempt, { token })
+    this.#provenance.set(attempt, { token, listing })
     return attempt
   }
 

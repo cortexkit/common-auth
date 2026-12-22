@@ -1017,6 +1017,504 @@ describe('scoped credential refresh failure', () => {
       }
     },
   )
+
+  const listing = (recordVersion: number) => async () => ({
+    rows: [inventoryRow({ recordVersion })],
+    view: 'view-1',
+    ...unknownGrants,
+  })
+  const failRefresh = async () => {
+    throw refreshFailure()
+  }
+  const failTransport = async () => {
+    throw new ClaustrumUnreachableError()
+  }
+
+  test.each(['refresh_failed', 'unreachable', 'known outage'])(
+    'does not serve a receipt of an earlier enrollment (%s)',
+    async (failure) => {
+      const timers = clock()
+      const { custody, client, rotate } = fixture({}, timers)
+      await custody.authorize(identity)
+      // The user removes this enrollment and approves a new one.
+      rotate()
+      client.getScoped =
+        failure === 'refresh_failed' ? failRefresh : failTransport
+      if (failure === 'known outage') custody.transportLost()
+      const pending = custody.authorize(identity)
+      await timers.waitForArmed(250)
+      expect(custody.keptReceiptState().active).toBe(false)
+      client.getScoped = async () => refreshed
+      await timers.fireAfterArmed(250)
+      const attempt = await pending
+      expect(attempt.fromKeptReceipt).toBeUndefined()
+      expect(attempt.accessToken).toBe('refreshed-access')
+      custody.close()
+    },
+  )
+
+  test('a listing under a changed enrollment drops a receipt shown as active', async () => {
+    const { custody, client, rotate } = fixture({}, clock())
+    await custody.authorize(identity)
+    client.getScoped = failRefresh
+    expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+    expect(custody.keptReceiptState().active).toBe(true)
+    rotate()
+    client.listScoped = failTransport
+    await expect(custody.discover()).rejects.toThrow()
+    expect(custody.keptReceiptState().active).toBe(false)
+    custody.close()
+  })
+
+  test('a refresh retry of an earlier enrollment leaves no receipt for the new one', async () => {
+    const timers = clock()
+    const oldRead = deferred<typeof refreshed>()
+    const newToken = '02'.repeat(32)
+    let oldReads = 0
+    const { custody, client, rotate } = fixture(
+      {
+        getScoped: async ({ enrollmentToken }) => {
+          if (enrollmentToken === newToken || ++oldReads === 1)
+            throw refreshFailure()
+          return await oldRead.promise
+        },
+      },
+      timers,
+    )
+    const first = custody.authorize(identity)
+    await timers.fireAfterArmed(250)
+    expect(oldReads).toBe(2)
+    rotate()
+    await expect(custody.authorize(identity)).rejects.toMatchObject({
+      code: 'refresh_failed',
+    })
+    oldRead.resolve(refreshed)
+    expect((await first).recordVersion).toBe(8)
+
+    client.getScoped = failTransport
+    const next = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    client.getScoped = async () => ({ ...refreshed, recordVersion: 9 })
+    await timers.fireAfterArmed(250)
+    const attempt = await next
+    expect(attempt.recordVersion).toBe(9)
+    expect(attempt.fromKeptReceipt).toBeUndefined()
+    custody.close()
+  })
+
+  test('refresh_failed retries instead of serving a superseded OAuth receipt', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({ listScoped: listing(7) }, timers)
+    await custody.authorize(identity)
+    client.getScoped = failRefresh
+    expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+    client.listScoped = listing(8)
+    await custody.discover()
+    expect(custody.keptReceiptState().active).toBe(false)
+
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    client.getScoped = async () => refreshed
+    await timers.fireAfterArmed(250)
+    const attempt = await pending
+    expect(attempt.recordVersion).toBe(8)
+    expect(attempt.fromKeptReceipt).toBeUndefined()
+
+    // The new receipt is not superseded, also when the same listing repeats.
+    await custody.discover()
+    client.getScoped = failRefresh
+    expect(await custody.authorize(identity)).toMatchObject({
+      fromKeptReceipt: true,
+      recordVersion: 8,
+    })
+  })
+
+  test('refresh_failed throws after the retry budget when the receipt is superseded', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({ listScoped: listing(8) }, timers)
+    await custody.authorize(identity)
+    await custody.discover()
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    await timers.fireAfterArmed(10_000)
+    await expect(pending).rejects.toMatchObject({ code: 'refresh_failed' })
+    expect(custody.keptReceiptState().active).toBe(false)
+    expect(timers.pending()).toEqual([])
+  })
+
+  test('an outage serves a superseded OAuth receipt, but a later refresh_failed does not', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({ listScoped: listing(8) }, timers)
+    await custody.authorize(identity)
+    await custody.discover()
+    client.getScoped = failTransport
+    expect(await custody.authorize(identity)).toMatchObject({
+      fromKeptReceipt: true,
+      recordVersion: 7,
+    })
+    expect(custody.keptReceiptState().active).toBe(true)
+
+    custody.reachable()
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    expect(custody.keptReceiptState().active).toBe(false)
+    client.getScoped = async () => refreshed
+    await timers.fireAfterArmed(250)
+    expect((await pending).recordVersion).toBe(8)
+  })
+
+  test.each(['refresh_failed', 'unreachable'])(
+    'serves a receipt of the same enrollment and record version (%s)',
+    async (failure) => {
+      const { custody, client } = fixture({ listScoped: listing(7) }, clock())
+      await custody.authorize(identity)
+      await custody.discover()
+      client.getScoped =
+        failure === 'refresh_failed' ? failRefresh : failTransport
+      expect(await custody.authorize(identity)).toMatchObject({
+        fromKeptReceipt: true,
+        recordVersion: 7,
+      })
+      expect(custody.keptReceiptState().active).toBe(true)
+      custody.close()
+    },
+  )
+
+  test('an older listing that answers after a newer read does not supersede it', async () => {
+    const late = deferred<void>()
+    const { custody, client } = fixture(
+      {
+        listScoped: async () => {
+          await late.promise
+          return await listing(7)()
+        },
+      },
+      clock(),
+    )
+    await custody.authorize(identity)
+    const discovery = custody.discover()
+    client.getScoped = async () => refreshed
+    await custody.authorize(identity)
+    late.resolve()
+    await discovery
+    client.getScoped = failRefresh
+    expect(await custody.authorize(identity)).toMatchObject({
+      fromKeptReceipt: true,
+      recordVersion: 8,
+    })
+  })
+
+  test('a read that answers after a newer listing is kept as superseded', async () => {
+    const timers = clock()
+    const oldRead = deferred<typeof refreshed>()
+    const readStarted = deferred<void>()
+    const { custody, client } = fixture(
+      {
+        getScoped: async () => {
+          readStarted.resolve()
+          return await oldRead.promise
+        },
+      },
+      timers,
+    )
+    const first = custody.authorize(identity)
+    await readStarted.promise
+    client.listScoped = listing(8)
+    await custody.discover()
+    // A listing taken earlier can answer last; it must not hide the newer one.
+    client.listScoped = listing(7)
+    await custody.discover()
+    oldRead.resolve({ ...refreshed, recordVersion: 7 })
+    const attempt = await first
+    expect(attempt.recordVersion).toBe(7)
+    expect(attempt.fromKeptReceipt).toBeUndefined()
+
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    client.getScoped = async () => refreshed
+    await timers.fireAfterArmed(250)
+    expect((await pending).recordVersion).toBe(8)
+  })
+
+  test.each([false, true])(
+    'an outage does not serve a replaced API key (read answers after the listing: %s)',
+    async (lateRead) => {
+      const timers = clock()
+      const key = {
+        credentialId: 'apikey:test',
+        credentialType: 'api_key' as const,
+      }
+      const keyRead = (material: string, recordVersion: number) => ({
+        credentialId: key.credentialId,
+        material,
+        recordVersion,
+        expiresAtMs: null,
+      })
+      const oldRead = deferred<ReturnType<typeof keyRead>>()
+      const readStarted = deferred<void>()
+      const { custody, client } = fixture(
+        {
+          getScoped: async () => {
+            readStarted.resolve()
+            return await oldRead.promise
+          },
+          listScoped: async () => ({
+            rows: [
+              inventoryRow({
+                id: key.credentialId,
+                accountId: undefined,
+                credentialType: 'api_key',
+                refreshAdapter: undefined,
+                recordVersion: 8,
+              }),
+            ],
+            view: 'view-1',
+            ...unknownGrants,
+          }),
+        },
+        { ...timers, family: { ...family, apiKeys: true } },
+      )
+      const first = custody.authorize(key)
+      await readStarted.promise
+      if (lateRead) await custody.discover()
+      oldRead.resolve(keyRead('old-key', 7))
+      expect((await first).accessToken).toBe('old-key')
+      if (!lateRead) await custody.discover()
+
+      client.getScoped = failTransport
+      const pending = custody.authorize(key)
+      await timers.waitForArmed(250)
+      expect(custody.keptReceiptState().active).toBe(false)
+      client.getScoped = async () => keyRead('new-key', 8)
+      await timers.fireAfterArmed(250)
+      expect((await pending).accessToken).toBe('new-key')
+
+      // The listed version itself is current, so it still serves an outage.
+      await custody.discover()
+      client.getScoped = failTransport
+      expect(await custody.authorize(key)).toMatchObject({
+        fromKeptReceipt: true,
+        recordVersion: 8,
+      })
+      custody.close()
+    },
+  )
+
+  test('refresh_failed finds a replacement that no listing has shown yet', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({}, timers)
+    await custody.authorize(identity)
+    const listScoped = mock(listing(8))
+    client.listScoped = listScoped
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    expect(listScoped).toHaveBeenCalledTimes(1)
+    client.getScoped = async () => refreshed
+    await timers.fireAfterArmed(250)
+    const attempt = await pending
+    expect(attempt.accessToken).toBe('refreshed-access')
+    expect(attempt.fromKeptReceipt).toBeUndefined()
+    expect(timers.pending()).toEqual([])
+  })
+
+  test('concurrent sends share one listing before a kept receipt serves', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({}, timers)
+    await custody.authorize(identity)
+    const blocked = deferred<void>()
+    const listScoped = mock(async () => {
+      await blocked.promise
+      return await listing(7)()
+    })
+    client.listScoped = listScoped
+    client.getScoped = failRefresh
+    const sends = [custody.authorize(identity), custody.authorize(identity)]
+    await timers.waitForArmed(2_000)
+    for (let turn = 0; turn < 20; turn++) await Promise.resolve()
+    blocked.resolve()
+    for (const attempt of await Promise.all(sends))
+      expect(attempt).toMatchObject({ fromKeptReceipt: true, recordVersion: 7 })
+    expect(listScoped).toHaveBeenCalledTimes(1)
+    expect(timers.pending()).toEqual([])
+  })
+
+  test('a listing that answered during the vault read is not read again', async () => {
+    const { custody, client } = fixture({}, clock())
+    await custody.authorize(identity)
+    const listScoped = mock(listing(7))
+    client.listScoped = listScoped
+    const readStarted = deferred<void>()
+    const read = deferred<never>()
+    client.getScoped = async () => {
+      readStarted.resolve()
+      return await read.promise
+    }
+    const pending = custody.authorize(identity)
+    await readStarted.promise
+    await custody.discover()
+    read.reject(refreshFailure())
+    expect((await pending).fromKeptReceipt).toBe(true)
+    expect(listScoped).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([
+    ['unreachable', () => new ClaustrumUnreachableError()],
+    [
+      'transient refusal',
+      () => new ClaustrumCredentialError('vault_locked', 'transient', 'retry'),
+    ],
+    ['unknown error', () => new Error('listing failed')],
+  ])(
+    'serves a kept receipt when the listing fails (%s)',
+    async (_, failure) => {
+      const { custody, client } = fixture({}, clock())
+      await custody.authorize(identity)
+      client.listScoped = async () => {
+        throw failure()
+      }
+      client.getScoped = failRefresh
+      expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+      expect(custody.keptReceiptState().active).toBe(true)
+      custody.close()
+    },
+  )
+
+  test('does not serve a kept receipt when the listing refuses the enrollment', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({}, timers)
+    await custody.authorize(identity)
+    const refusal = new ClaustrumCredentialError(
+      'enrollment_revoked',
+      'permanent',
+      'gone',
+    )
+    client.listScoped = async () => {
+      throw refusal
+    }
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    client.getScoped = async () => {
+      throw refusal
+    }
+    await timers.fireAfterArmed(250)
+    await expect(pending).rejects.toBe(refusal)
+  })
+
+  test.each([
+    [0, 2_000],
+    [9_000, 1_000],
+  ])(
+    'a hung listing serves after its share of the budget (read took %d ms)',
+    async (readTime, wait) => {
+      const timers = clock()
+      const { custody, client } = fixture({}, timers)
+      await custody.authorize(identity)
+      const never = deferred<never>()
+      client.listScoped = () => never.promise
+      client.getScoped = async () => {
+        // Spend the time after custody armed the timer of this read.
+        await Promise.resolve()
+        timers.advance(readTime)
+        throw refreshFailure()
+      }
+      const pending = custody.authorize(identity)
+      await timers.fireAfterArmed(wait)
+      expect((await pending).fromKeptReceipt).toBe(true)
+      expect(timers.pending()).toEqual([])
+    },
+  )
+
+  test('an aborted send stops waiting for the listing', async () => {
+    const timers = clock()
+    const { custody, client } = fixture({}, timers)
+    await custody.authorize(identity)
+    const never = deferred<never>()
+    client.listScoped = () => never.promise
+    client.getScoped = failRefresh
+    const controller = new AbortController()
+    const pending = custody.authorize(identity, controller.signal)
+    await timers.waitForArmed(2_000)
+    const reason = new Error('dispatch cancelled')
+    controller.abort(reason)
+    await expect(pending).rejects.toBe(reason)
+    expect(timers.pending()).toEqual([])
+  })
+
+  test.each([
+    ['not listed', []],
+    ['another account', [inventoryRow({ accountId: 'account-2' })]],
+    ['not usable', [inventoryRow({ state: 'needs_reauth' })]],
+  ])(
+    'refuses every waiting send when the credential is %s',
+    async (_, rows) => {
+      const timers = clock()
+      const { custody, client } = fixture({}, timers)
+      await custody.authorize(identity)
+      client.listScoped = async () => ({
+        rows,
+        view: 'view-2',
+        ...unknownGrants,
+      })
+      client.getScoped = failRefresh
+      const sends = await Promise.allSettled([
+        custody.authorize(identity),
+        custody.authorize(identity),
+      ])
+      for (const send of sends)
+        expect(send).toMatchObject({
+          status: 'rejected',
+          reason: { code: 'refresh_failed' },
+        })
+      expect(timers.pending()).toEqual([])
+
+      // The receipt is gone, so an outage cannot serve it either.
+      client.getScoped = failTransport
+      const pending = custody.authorize(identity)
+      await timers.waitForArmed(250)
+      custody.close()
+      await expect(pending).rejects.toThrow('closed')
+    },
+  )
+
+  test.each([
+    ['undecodable', [], [`${identity.credentialId}: invalid_state`]],
+    ['unidentified', [], ['row 0: invalid_id']],
+    ['malformed', [inventoryRow({ accountId: ' ' })], undefined],
+    ['without an account', [inventoryRow({ accountId: undefined })], undefined],
+  ])(
+    'serves a kept receipt when its listed row is %s',
+    async (_, rows, undecodableRows) => {
+      const { custody, client } = fixture({}, clock())
+      await custody.authorize(identity)
+      client.listScoped = async () => ({
+        rows,
+        view: 'view-2',
+        ...unknownGrants,
+        ...(undecodableRows && { undecodableRows }),
+      })
+      client.getScoped = failRefresh
+      expect(await custody.authorize(identity)).toMatchObject({
+        fromKeptReceipt: true,
+        recordVersion: 7,
+      })
+    },
+  )
+
+  test('an unreachable vault read serves without a listing', async () => {
+    const { custody, client } = fixture({}, clock())
+    await custody.authorize(identity)
+    const listScoped = mock(listing(7))
+    client.listScoped = listScoped
+    client.getScoped = failTransport
+    expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+    expect(listScoped).not.toHaveBeenCalled()
+    custody.close()
+  })
 })
 
 describe('scoped discovery', () => {

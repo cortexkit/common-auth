@@ -2740,14 +2740,43 @@ Field authority: insula's [`docs/consumer-contract.md`](../../insula/docs/consum
 **Token acquisition (0.20.0; connection outage state).** While reachable, ordinary physical sends call `get_scoped` first, without single-flight, and each `dispatch` gets its own receipt. After a validated read, custody keeps one last-known-good receipt per vault credential/account binding **in this process's memory only**. The first unreachable vault call (`get_scoped`, `list_scoped`, or a watch losing its transport) starts an outage for that custody instance/connection. During the outage, authorization re-reads enrollment authority and immediately issues a usable kept receipt **without waiting for any vault call or reconnect**, using that token or API key, its original record version, identity, expiry and served metadata (including `projectId`). This also applies during a foreground recovery attempt or the 30-second cooldown after a failed unreachable attempt. OAuth fallback needs **more than 60 seconds** until expiry; an API key without expiry remains usable. Nothing is written to disk or shared between processes, and a process that never received a token cannot serve while the vault is unreachable. Exclusive vault mode never uses local accounts. Metadata remains coalesced; failed discovery leaves the existing roster and routing in place.
 
 **Transient refresh failures.** A vault answer with class `transient` and code
-`refresh_failed` is not an outage. Authorization serves its own usable kept
-receipt (`fromKeptReceipt: true`) without starting an outage probe. Without one,
-it retries with 250 ms, 500 ms, then 1-second backoffs, within the original
+`refresh_failed` is not an outage. If custody holds a usable kept receipt, it
+first reads the vault's listing once to check that the record is still the same,
+unless a listing already answered after this send's vault read began. Concurrent
+sends share that listing. It commits no roster and does not replace the host's
+own discovery. The outcome decides what happens to the receipt:
+
+- *Same record version:* the receipt serves (`fromKeptReceipt: true`).
+- *Newer record version:* the receipt does not serve. Authorization retries as
+  if there were no kept receipt.
+- *Credential no longer listed, listed for another account, or not active:* the
+  receipt is dropped and authorization throws the refresh error.
+- *Row that could not be read, failed listing, or no answer within 2 seconds:*
+  the receipt serves. The wait counts inside the 10-second budget below. Only a
+  definite refusal, such as a revoked enrollment, drops every kept receipt, as a
+  refused discovery does.
+
+Without a receipt that may serve, authorization retries with 250 ms, 500 ms, then 1-second backoffs, within the original
 10-second receipt budget. Callers with the same credential, enrollment token
 and expected account/type share a running retry. Cancelling one caller does not
 cancel the others; when no callers are left the retry stops. A different vault
 answer ends the retry and follows the usual handling. If the budget runs out,
 authorization throws the last refresh error unchanged.
+
+**Changed enrollments and replaced records.** A kept receipt is valid only for
+the enrollment token that read it. When custody next reads a different token, it
+drops every receipt of the earlier enrollment, before any of them can serve.
+Every listing also compares record versions. For an API key, a newer listed
+version means another key, so the receipt is dropped at once. For OAuth it can
+also be an ordinary refresh, so the receipt is only marked superseded: it can
+still serve while the vault is unreachable, within its usual limits, but never
+after `refresh_failed`. The next successful read replaces it. A listing with the
+same or an older version changes nothing. During an outage, custody cannot know
+about a replacement that no listing has shown yet: the listing's `view` leaves
+out record versions, so replacing a record for the same account sends no watch
+notice, and custody learns of it from the next vault read or listing (every five
+minutes while a watch is open, every `pollIntervalMs`, 5 s by default, without
+one).
 
 For **keep-warm, quota polling and priming**, pass `refreshRetry: false` to
 `consumer.authorize(routeId, signal, { refreshRetry: false })` or
