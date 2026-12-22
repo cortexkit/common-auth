@@ -363,6 +363,9 @@ function sameMarkerDirectory(
   return true
 }
 
+/** Starts `MarkerSnapshot.owner` when owner.json could be read. */
+const OWNER_RECORD = 'record:'
+
 /** One observation of a marker directory: which directory it is, and whose. */
 type MarkerSnapshot = {
   // Nanosecond and 64-bit values: rounded ones could make two markers equal.
@@ -385,6 +388,15 @@ function sameMarkerSnapshot(
 ): boolean {
   const before = measured.stats
   const after = current.stats
+  // Some filesystems give a renamed directory a new inode number. An owner
+  // record holds its marker's random id, so the same record is enough there.
+  // An empty one can belong to any marker whose owner is just being written.
+  if (
+    renamed &&
+    measured.owner.startsWith(OWNER_RECORD) &&
+    measured.owner !== OWNER_RECORD
+  )
+    return measured.owner === current.owner
   // An inode number can be reused at once for a replacement, and a holder
   // that was slow to write owner.json changes a directory it never replaced.
   // The times and the owner record cover both.
@@ -1061,7 +1073,7 @@ async function acquireLease(
       const text = await readLockRecord(ownerPath, () =>
         readPrivateText(ownerPath, windowsPrivateFiles),
       )
-      return `record:${text}`
+      return `${OWNER_RECORD}${text}`
     } catch (error) {
       // An owner that can't be read doesn't block recovery of a stale marker,
       // but it only matches a marker whose owner can't be read either.
@@ -1170,11 +1182,10 @@ async function acquireLease(
     } finally {
       // Turns that a crash left behind stay until the marker they were for is
       // gone. Removing one earlier would let a second contender take it.
-      for (
-        let number = outcome === 'recovered' ? 0 : turn;
-        number <= turn;
-        number++
-      )
+      // The highest goes first: after a crash in between, the next recovery
+      // still finds the rest, counted from 0, and removes them.
+      const lowest = outcome === 'recovered' ? 0 : turn
+      for (let number = turn; number >= lowest; number--)
         await rm(recoveryTurnPath(number), {
           recursive: true,
           force: true,

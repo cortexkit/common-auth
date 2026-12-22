@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect } from 'bun:test'
+import { beforeEach, describe, expect, spyOn } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import {
   mkdir,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   utimes,
@@ -618,6 +620,52 @@ describe('deterministic stale acquisition orderings', () => {
     expect(steps).not.toContain('stale-marker-claimed')
     expect(await stat(s.lockPath).catch((error) => error.code)).toBe('ENOENT')
     expect(await stat(s.marker).catch((error) => error.code)).toBe('ENOENT')
+  })
+
+  it('recovers a stale marker that the rename gave another inode number', async () => {
+    const s = await scenario()
+    await mkdir(s.marker)
+    const record = JSON.stringify({ ownerId: 'crashed', createdAt: 0 })
+    await writeFile(join(s.marker, 'owner.json'), record)
+    await utimes(s.marker, new Date(0), new Date(0))
+    setEvictionMarkerTestHooksForTest({
+      afterStaleRename: async (_marker, claimed) => {
+        // Kept until its replacement exists, so that the number isn't reused.
+        await rename(claimed, `${claimed}.old`)
+        await mkdir(claimed)
+        await writeFile(join(claimed, 'owner.json'), record)
+        await rm(`${claimed}.old`, { recursive: true })
+      },
+    })
+    const winner = await s.start([])
+    expect(winner).not.toBeNull()
+    await winner!.assertOwned()
+    expect(await displacedCopies()).toEqual([])
+  })
+
+  it('removes the recovery turns that crashes left behind, the highest first', async () => {
+    const s = await scenario()
+    await s.staleMarker()
+    const turn = `${s.lockPath}.recovering`
+    for (const path of [turn, `${turn}.1`]) {
+      await mkdir(path)
+      await utimes(path, new Date(0), new Date(0))
+    }
+    // Contenders count turns from 0, so a crash in between must leave the
+    // lowest ones for the next recovery to find.
+    const removed: string[] = []
+    const remove = fs.rm
+    const spy = spyOn(fs, 'rm').mockImplementation(async (path, options) => {
+      if (String(path).startsWith(turn)) removed.push(String(path))
+      return remove(path, options)
+    })
+    try {
+      const winner = await s.start([])
+      expect(winner).not.toBeNull()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(removed).toEqual([`${turn}.2`, `${turn}.1`, turn])
   })
 
   it('recovers a stale marker that still names its crashed owner', async () => {
