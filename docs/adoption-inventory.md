@@ -2346,9 +2346,11 @@ records the listed identity. The hook must therefore be true only for two
 spellings of one account: two different organizations of a person are two
 accounts.
 
-- *Which account keeps the row.* An exact match always wins. Then comes the
-  account that holds the row's own credential, then one that holds an alias of
-  it; both also keep the quota. An account that shares no credential with the
+- *Which account keeps the row.* First the account that holds the row's own
+  credential, under either spelling: a vault may rename its records one by one,
+  and until it is done an alias can still have the old identity. Then an exact
+  match, then an account that holds an alias of the row; all of them also keep
+  the quota. An account that shares no credential with the
   row (a new sign-in) keeps it only if the two are each other's single
   candidate, and without the quota. With `groupByPerson`, a row that names a
   person never goes to anyone else.

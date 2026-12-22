@@ -334,9 +334,12 @@ interface PreviousRowAssignment {
  * another group's weaker claim (one listed earlier that only shares an alias
  * with it). Used for per-person grouping, for `sameAccount`, or for both.
  *
- * The order is: a row with the group's own identity, then a row whose identity
- * `also` accepts and whose credential (first its own, then an alias) is in the
- * group, then a row without an identity. Last, a group and a row that only
+ * The order is: a row whose own credential is in the group and whose identity
+ * `also` accepts, then a row with the group's own identity, then a row whose
+ * identity `also` accepts and whose alias is in the group, then a row without an
+ * identity. The credential comes before an equal identity because a vault can
+ * rename an account's records one by one: the list in between still has the
+ * old identity on an alias, and the row belongs to the login that serves it. Last, a group and a row that only
  * `also` connects belong together when each is the other's only candidate and
  * the row's login is really gone: it was replaced, and the vault spells the
  * account differently.
@@ -394,9 +397,9 @@ function assignPreviousRows(
     const anonymousRank =
       !byPerson || identity === undefined ? 0 : person === undefined ? 1 : 2
     const choices = [
+      (row: VaultRosterRow) => members.has(row.credentialId) && respelled(row),
       ...exactChoices,
       ...Array.from({ length: 5 - exactChoices.length }, () => never),
-      (row: VaultRosterRow) => members.has(row.credentialId) && respelled(row),
       (row: VaultRosterRow) => hasMember(row) && respelled(row),
       ...Array.from({ length: anonymousRank }, () => never),
       anonymous,

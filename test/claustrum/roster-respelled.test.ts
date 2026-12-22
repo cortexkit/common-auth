@@ -537,3 +537,71 @@ test('per person: seats that swap credentials keep separate route ids, also with
   expect(rowOf(next, 'b').routeId).toBe(routeId)
   expect(rowOf(next, 'a').routeId).toBe(`${routeId}~2`)
 })
+
+// The vault renames its records one at a time and sends a list after each, so
+// every order of the changes is a sequence some process sees. A record may also
+// be unreadable just before its own change, and the process may restart between
+// two lists and read the roster from its file.
+const orders = <T>(items: readonly T[]): T[][] =>
+  items.length < 2
+    ? [[...items]]
+    : items.flatMap((item, index) =>
+        orders(items.toSpliced(index, 1)).map((rest) => [item, ...rest]),
+      )
+const names = ['a', 'b', 'c']
+
+for (const gains of [true, false])
+  for (const unreadable of [false, true])
+    test(`records that ${gains ? 'gain' : 'lose'} their organization one by one${unreadable ? ', each unreadable first,' : ''} keep the serving login's row and every on/off state`, () => {
+      for (const organizations of [
+        [ORG_1, ORG_1, ORG_1],
+        [ORG_1, ORG_1, ORG_2],
+        [ORG_1, ORG_2, ORG_1],
+        [ORG_1, ORG_2, ORG_2],
+        [ORG_2, ORG_1, 'person-1:org-3'],
+      ])
+        for (const off of [undefined, ...names])
+          for (const order of orders([0, 1, 2])) {
+            const label = JSON.stringify({ organizations, off, order })
+            const identities = organizations.map((organization) =>
+              gains ? SHORT : organization,
+            )
+            const listed = (skip?: number) =>
+              names.flatMap((name, index) =>
+                index === skip ? [] : [login(name, identities[index])],
+              )
+            let roster = before(listed())
+            if (off) roster = switchOff(roster, off)
+            const wasOn = enabled(roster, ...names)
+            const step = (skip?: number) => {
+              const previous: VaultRosterFile = JSON.parse(
+                JSON.stringify(roster),
+              )
+              roster = project(previous, listed(skip), {
+                rejected: skip === undefined ? [] : [names[skip]!],
+              })
+              const ids = roster.rows.map((row) => row.routeId)
+              expect(new Set(ids).size, label).toBe(ids.length)
+              for (const { credentialId, routeId } of previous.rows) {
+                const row = rowOf(roster, credentialId.split(':')[2]!)
+                // Two accounts can only join in one row, which is one of theirs.
+                if (row.credentialId === credentialId)
+                  expect(row.routeId, label).toBe(routeId)
+                else
+                  expect(
+                    previous.rows.map((entry) => entry.routeId),
+                    label,
+                  ).toContain(row.routeId)
+              }
+              // An account that was on goes off only by joining one that is off.
+              for (const [index, on] of enabled(roster, ...names).entries())
+                if (gains || !wasOn[index])
+                  expect(on, label).toBe(wasOn[index]!)
+            }
+            for (const changed of order) {
+              if (unreadable) step(changed)
+              identities[changed] = gains ? organizations[changed]! : SHORT
+              step()
+            }
+          }
+    })
