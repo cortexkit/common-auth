@@ -95,6 +95,7 @@ function fields(publication: VaultQuotaPublication): Map<string, Field> {
       publication.receipt?.credentialId,
       publication.receipt?.accountIdentitySource,
       publication.receipt?.expectedAccountIdentity,
+      publication.receipt?.personId,
     ]),
   )
 }

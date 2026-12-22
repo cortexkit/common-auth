@@ -1433,7 +1433,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
    * Store a quota or profile observation for a vault route. The receipt the
    * reading was taken with is required: the observation lands only while the
    * route still holds the credential and account that receipt was served for
-   * (see `recordVaultQuota`), so a reading for a replaced account is dropped.
+   * and names no other person (see `recordVaultQuota`), so a reading for a
+   * replaced account or person is dropped.
    */
   async recordQuota(
     routeId: string,
@@ -1454,6 +1455,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         ...(attempt.expectedAccountIdentity !== undefined && {
           expectedAccountIdentity: attempt.expectedAccountIdentity,
         }),
+        ...(attempt.personId !== undefined && { personId: attempt.personId }),
       },
       this.#options.now,
     )

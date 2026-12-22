@@ -216,6 +216,18 @@ test.if(clientDecodesPersonId)(
     expect(otherPerson.accountIdentity).toBe(WORKSPACE)
     expect(otherPerson.assertedPersonId).toBe(PERSON_A)
 
+    // Its quota belongs to that other person, not to this route's seat.
+    const reading = (checkedAt: number) => ({
+      checkedAt,
+      readings: [{ label: 'session', usedPercent: 50 }],
+    })
+    expect(
+      await s.consumer.recordQuota(routeB, reading(NOW), otherPerson),
+    ).toBe(false)
+    expect(await s.consumer.recordQuota(routeB, reading(NOW - 1), served)).toBe(
+      true,
+    )
+
     // sameAccount is asked about the accounts, and keeps the roster spelling.
     seatB.served_account_id = `${WORKSPACE}-alias`
     const alias = await s.consumer.authorize(routeB)

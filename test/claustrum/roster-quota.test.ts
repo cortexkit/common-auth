@@ -381,6 +381,80 @@ test('flush fences observations against the current identity and drops departed 
   ).toBe(true)
 })
 
+/** Rewrite the first row's person, as a discovery with per-person grouping does. */
+const setPerson = (path: string, personId: string | undefined) =>
+  mutateVaultRoster(path, (current) => ({
+    next: {
+      ...current!,
+      rows: current!.rows.map(({ personId: _previous, ...row }) =>
+        row.routeId === receipt.routeId && personId !== undefined
+          ? { ...row, personId }
+          : row,
+      ),
+    },
+    result: undefined,
+  }))
+const firstLimit = async (path: string) =>
+  (await readVaultRoster(path))?.rows[0]?.quota?.limits[0]
+
+test('a late reading of one person never lands on another person who took over the credential', async () => {
+  const path = await fixture()
+  await setPerson(path, 'person-two')
+  const record = (personId: string | undefined, checkedAt: number) =>
+    recordVaultQuota(path, {
+      ...receipt,
+      ...(personId !== undefined && { personId }),
+      observation: reading(checkedAt),
+    })
+  expect(await record('person-one', 300)).toBe(false)
+  expect(await record('person-two', 100)).toBe(true)
+  // An unknown person is no contradiction, on either side.
+  expect(await record(undefined, 200)).toBe(true)
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toMatchObject({ checkedAt: 200 })
+})
+
+test('queued readings of two people never merge when the credential changes hands', async () => {
+  const path = await fixture()
+  await setPerson(path, 'person-one')
+  expect(
+    await recordVaultQuota(path, {
+      ...receipt,
+      personId: 'person-one',
+      observation: reading(200),
+    }),
+  ).toBe(true)
+  await setPerson(path, 'person-two')
+  // Older than the queued reading of the first person, which is now refused.
+  expect(
+    await recordVaultQuota(path, {
+      ...receipt,
+      personId: 'person-two',
+      observation: reading(100),
+    }),
+  ).toBe(true)
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toMatchObject({ checkedAt: 100 })
+})
+
+test('a row without a person takes readings of every person as before', async () => {
+  const path = await fixture()
+  for (const [personId, checkedAt] of [
+    ['person-one', 200],
+    ['person-two', 100],
+  ] as const)
+    expect(
+      await recordVaultQuota(path, {
+        ...receipt,
+        personId,
+        observation: reading(checkedAt),
+      }),
+    ).toBe(true)
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toMatchObject({ checkedAt: 200 })
+  expect((await readVaultRoster(path))?.rows[0]).not.toHaveProperty('personId')
+})
+
 test('standalone disposal drains queued observations and bounds a contended shutdown', async () => {
   const path = await fixture()
   await recordVaultQuota(path, { ...receipt, observation: reading(100) })

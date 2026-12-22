@@ -1059,7 +1059,7 @@ export function reorderVaultRoster(
 
 /**
  * The receipt fields a quota or profile observation must carry to say which
- * send (credential and account) it came from. Pass the
+ * send (credential, account and, when known, person) it came from. Pass the
  * `ClaustrumScopedAttempt` that send was authorized with.
  */
 export type QuotaReceipt = Pick<
@@ -1068,11 +1068,12 @@ export type QuotaReceipt = Pick<
   | 'accountIdentity'
   | 'accountIdentitySource'
   | 'expectedAccountIdentity'
+  | 'personId'
 >
 
 /**
  * What a receipt may do to a row's quota: `hold` (the row holds the receipt's
- * credential and account), `bind` (the row has never had a known account and
+ * credential and account, and no other known person), `bind` (the row has never had a known account and
  * the receipt proves one, so the row takes that account with the reading) or
  * `refuse`.
  */
@@ -1081,6 +1082,16 @@ function receiptFence(
   receipt: QuotaReceipt,
 ): 'hold' | 'bind' | 'refuse' {
   if (!memberIds(row).includes(receipt.credentialId)) return 'refuse'
+  // Only per-person grouping gives a row a person. Another person of the same
+  // workspace can take over its credential and keep its route, so a late
+  // reading of the earlier person would match on credential and account alone.
+  // A person that is not known on either side is no contradiction.
+  if (
+    row.personId !== undefined &&
+    receipt.personId !== undefined &&
+    row.personId !== receipt.personId
+  )
+    return 'refuse'
   // While the vault makes no claim, the roster's own expectation proves
   // nothing about which account the reading came from.
   if (
@@ -1117,8 +1128,8 @@ function receiptFence(
  * Merge a quota observation into a vault row through `/quota`'s merge. The
  * write is fenced on the receipt the reading was taken with: it lands only
  * while the row still holds that receipt's credential (as representative or
- * alias) and account, so a slow read for a replaced account can never land on
- * its successor. Resolves false when the fence refuses the reading against the
+ * alias) and account and names no other person, so a slow read for a replaced
+ * account or person can never land on its successor. Resolves false when the fence refuses the reading against the
  * current roster file (plus its queued readings), and true once the reading
  * is queued. The locked write applies the fence to fresh bytes again.
  */
