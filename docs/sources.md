@@ -1150,6 +1150,11 @@ The claustrum rows carry anthropic-auth titles from `packages/core/src/tests/cla
 | claustrum | Route ids never reuse a reserved or replaced id | anthropic-auth/packages/core/src/claustrum-scoped-roster.ts | a replacement cannot reuse an unrelated pre-existing route id |
 | claustrum | Quota for a replaced account is dropped | new (neither copy) | a quota observation taken for a replaced account is dropped |
 | claustrum | A malformed record keeps its last good projection | new (neither copy) | a record skipped as malformed keeps its last good projection instead of reading as removed |
+| claustrum | A login whose vault identity is respelled keeps its row, quota and decline | new (neither copy) | a login that gains its organization in the vault keeps its route, quota and decline through the consumer |
+| claustrum | A person's second organization never takes the row of the login that had it | new (neither copy) | a person with two organizations keeps the row only for the login that had it |
+| claustrum | A decline follows a respelled identity in both directions | new (neither copy) | a switched-off login stays off when its identity changes, in both directions |
+| claustrum | A roster changed by an exact-only version is repaired once | new (neither copy) | a roster an exact-only version already changed is repaired once |
+| claustrum | A projection without the same-account hook is unchanged | new (neither copy) | without a hook every projection is what it was before the hook existed |
 | claustrum | A returning declined account stays declined | new (neither copy) | a declined account that leaves the vault and returns is still declined |
 | claustrum | Interlock follows the account, credential id while the account is unknown | anthropic-auth/packages/core/src/claustrum-scoped-roster.ts | the declined interlock follows a known account across credential ids, and falls back to the credential id while the account is unknown |
 | claustrum | A decline survives a new credential id, an alias, removal and return | anthropic-auth/packages/core/src/claustrum-scoped-roster.ts | a declined account stays declined under a new credential id or alias, and after leaving and returning |

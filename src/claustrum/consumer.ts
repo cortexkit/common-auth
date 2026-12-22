@@ -124,11 +124,14 @@ export interface ClaustrumConsumerOptions<Q = QuotaObservation>
   parseIdentity?: IdentityParser
   /**
    * Synchronous, pure, and no I/O. Compares unequal identities for a fresh
-   * authorization, a scoped 401 retry, and the vault listing that is checked
-   * before a kept receipt serves after `refresh_failed`. Equal strings always
-   * match without calling the hook. A match keeps the roster identity; an
-   * exception refuses the comparison. Every other check of kept receipts, and
-   * usage ownership, stays exact.
+   * authorization, a scoped 401 retry, the vault listing that is checked
+   * before a kept receipt serves after `refresh_failed`, and discovery. Equal
+   * strings always match without calling the hook; an exception refuses the
+   * comparison. A match on a served credential keeps the roster identity. A
+   * match in discovery keeps the account's roster row (route id, position and
+   * quota) and its decline, and records the identity the vault now lists; see
+   * `projectVaultRoster`. Every other check of kept receipts, quota readings
+   * and usage ownership stays exact.
    */
   sameAccount?: SameAccount
   /**
@@ -583,6 +586,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           routePrefix: this.#options.routePrefix,
           mapAccount: this.#options.mapAccount,
           ...(this.#options.groupByPerson && { groupByPerson: true }),
+          ...(this.#options.sameAccount && {
+            sameAccount: this.#options.sameAccount,
+          }),
           now: (this.#options.now ?? Date.now)(),
         }),
       })
@@ -1016,6 +1022,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         routePrefix: this.#options.routePrefix,
         mapAccount: this.#options.mapAccount,
         ...(this.#options.groupByPerson && { groupByPerson: true }),
+        ...(this.#options.sameAccount && {
+          sameAccount: this.#options.sameAccount,
+        }),
         now: (this.#options.now ?? Date.now)(),
       }),
       onError: (error) => {

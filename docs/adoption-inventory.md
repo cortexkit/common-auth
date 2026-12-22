@@ -2334,7 +2334,39 @@ exact checks still identify the row. The hook does not change corrupt legacy
 add handling, attribution fences (including a refresh already in flight),
 duplicate detection between rows, routing pins, or the roster's own
 exact checks, which decide when a kept receipt is forgotten and which row served
-usage belongs to.
+usage and quota readings belong to.
+
+Discovery uses it too (`ProjectionOptions.sameAccount`, which the consumer and
+the hub fill from their own option). When the vault lists an account under
+another spelling than its row records (Claustrum adding the organization to an
+existing Claude login, `<person>` to `<person>:<organization>`, or an older
+vault taking it away again), the account keeps its row: route id, position and
+`addedAt`, so everything saved under the route id still applies. The row then
+records the listed identity. The hook must therefore be true only for two
+spellings of one account: two different organizations of a person are two
+accounts.
+
+- *Which account keeps the row.* An exact match always wins. Then comes the
+  account that holds the row's own credential, then one that holds an alias of
+  it; both also keep the quota. An account that shares no credential with the
+  row (a new sign-in) keeps it only if the two are each other's single
+  candidate, and without the quota. With `groupByPerson`, a row that names a
+  person never goes to anyone else.
+- *Switched-off accounts.* A decline moves to the listed identity in the same
+  commit. It follows the login: another organization of the same person stays
+  on, and switching one on leaves the other off. If the declined account has
+  no row any more, every matching account that is new to the roster is
+  switched off, and so is one that holds the credential the decline names, even
+  when it already has a row. The last case repairs a roster that a version
+  without this rule wrote after the vault had changed: the account is switched
+  off once, and switching it on again lasts.
+- *During the change.* A quota reading or usage report of a request sent before
+  the commit is dropped once, and a kept receipt is fetched again. Requests
+  themselves are not refused for longer than it takes a process to load the new
+  roster.
+
+Without the hook, or with one that never matches, the projection and the roster
+file are exactly what they were.
 
 **Changing the recorded spelling.** Use `restampIdentity` to change a known
 identity in place. Supply the exact recorded `from`, the new `to`, and the
@@ -2556,6 +2588,7 @@ The `/claustrum` subpath lets a plugin enroll with a credential vault and use th
 | `ClaustrumConsumer(options)` | `{ rosterPath, tokenPath, family, connect, isCustodyActive?, reservedRouteIds?, routePrefix = 'vault:', mapAccount?, groupByPerson?, parseIdentity?, requireAssertion?, onRoster?, onError?, onTransportLost?, onReachable?, pollIntervalMs = 5000, setTimeoutImpl?, clearTimeoutImpl?, now?, logger?, insula? }` | `refresh()`, `start()`, `snapshot()`, `grantReach()` (0.19.0), `watchState()` (0.21.0), `routingRows()`, `authorize(routeId, signal?)`, `send(routeId, dispatch, { site, signal?, reporterSource? })`, `reportFailure(attempt, status, source)`, `decline(routeId)`, `accept(routeId)`, `reorder(routeIds, { expectedOrder? }?)` (0.25.0; `expectedOrder` 0.60.6, returns outcome `conflict` without writing when the on-disk order differs), `recordQuota(routeId, observation, receipt)`, `refreshInsulaQuota()`, `cachedInsulaQuotaForRoute(routeId)`, `cachedInsulaQuota(receipt)`, `close()`; `onTransportLost(info)` and `onReachable()` observe the custody transitions below. `ClaustrumDiscoveryHub` delivers them to each consumer registered through `member()` until that consumer closes. | kinds `closed`, `not-active`, `route-declined`, `route-unavailable`, `not-enrolled`, `invalid-token`, `unavailable`, `identity-changed`, `identity-unasserted`, `insufficient-validity`, `invalid-material`, `no-receipt`, `roster-busy`, `invalid-order` (from `reorder`); the vault's own refusals arrive as the client's `ClaustrumCredentialError` |
 | `ClaustrumScopedCustody({ client, family, tokenPath \| readToken, parseIdentity?, requireAssertion?, onTransportLost?, onReachable?, now?, logger? })` | scoped vault access for a consumer | `discover()` → `{ view, credentials, skipped, grantReach? }` (`skipped`: `{ credentialId?, reason }` with a fixed `SkippedVaultReason`); `authorize(identity)` → receipt `{ credentialId, credentialType, accountIdentity?, accountIdentitySource, expectedAccountIdentity?, assertedCredentialId?, assertedAccountIdentity?, projectId?, recordVersion, expiresAtMs, accessToken }`; `reportFailure(receipt, status, source)`; `replaceClient(next: ClaustrumScopedClient): void` replaces the connection to the same vault, preserving receipts and their original enrollment tokens while subsequent calls (including old fresh-receipt 401 reports and queued usage) use `next`; open watches restart with their existing handles, and the caller closes the old client; same-client replacement is a no-op and closed custody refuses it; `watchRoster({ onView, view?, onMode?, onRefused?, onError? })` (0.21.1) → `{ mode, close() }`. `onTransportLost({ reason? })` fires once when custody records an outage, even with no kept receipt; the optional `reason` is `ClaustrumUnreachableError['reason']`. `onReachable()` fires once when a vault answer clears it, including an answer to a background probe. Callback throws and rejections are logged at warn and do not affect authorization. | as above |
 | `projectVaultRoster`, `refreshVaultRoster`, `readVaultRoster`, `mutateVaultRoster`, `declineVaultRoute`, `acceptVaultRoute`, `recordVaultQuota(path, { routeId, observation, …receipt })`, `vaultRoutingRows` | the roster file | the projection (`{ view, complete, rejected?, rows, declined }`) and its `/routing` rows | `invalid-state`, `route-unavailable`, `roster-busy` |
+| `vaultRouteId(credentialId, accountIdentity?, routePrefix = 'vault:')` | — | the route id a new row of this credential and account gets: `<prefix><credentialId>`, plus `~` and the first 10 hex digits of the account's SHA-256 when it is known. Only for looking up what was saved under an earlier route id: a row may carry another id (kept from before, or with a `~2` suffix), so never find a row with it | — |
 | `reorderVaultRoster(path, routeIds, { signal?, expectedOrder? }?)` (0.25.0) | the roster file, the full new order of its route ids, and optionally the expected current order | `{ ids, outcome: 'reordered' \| 'unchanged' \| 'conflict' }` | `invalid-order` (nothing written), `invalid-state` |
 | `resolveVaultPrimary({ inventory, complete?, previous?, expectedAccountIdentity?, primaryCredentialId, routeId })` | the plugin's filtered inventory and last verified main | `{ status: 'ready', binding, replaced? }`, `{ status: 'absent' }` or `{ status: 'unavailable', reason, lastVerified? }`; `binding` is `{ routeId, credentialId, accountIdentity, view }` | — |
 | `isDeclined`, `declineAccount`, `acceptAccount(entries, credentialIds, accountIdentity?)` | the interlock entries | — | — |

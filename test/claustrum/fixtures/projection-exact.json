@@ -1,0 +1,425 @@
+{
+  "an identity gains an organization": [
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~38a81e87e7",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "aliases": ["oauth:test:b"],
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 1
+        },
+        {
+          "routeId": "vault:oauth:test:c~d9298a10d1",
+          "credentialId": "oauth:test:c",
+          "credentialType": "oauth",
+          "accountIdentity": "other",
+          "state": "active",
+          "label": "c",
+          "enabled": true,
+          "addedAt": 1
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~38a81e87e7",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "state": "active",
+          "label": "b",
+          "enabled": false,
+          "addedAt": 1,
+          "quota": {
+            "checkedAt": 1
+          }
+        },
+        {
+          "routeId": "vault:oauth:test:a~06503f5050",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person:org-1",
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 2
+        },
+        {
+          "routeId": "vault:oauth:test:c~7d379436d6",
+          "credentialId": "oauth:test:c",
+          "credentialType": "oauth",
+          "accountIdentity": "other:org-2",
+          "state": "active",
+          "label": "c",
+          "enabled": true,
+          "addedAt": 2
+        }
+      ],
+      "declined": [
+        {
+          "credentialId": "oauth:test:a",
+          "accountIdentity": "person"
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~06503f5050",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person:org-1",
+          "aliases": ["oauth:test:b"],
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 2
+        }
+      ],
+      "declined": [
+        {
+          "credentialId": "oauth:test:a",
+          "accountIdentity": "person"
+        }
+      ]
+    }
+  ],
+  "an identity is learned, forgotten and replaced": [
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 1
+        },
+        {
+          "routeId": "vault:oauth:test:b~38a81e87e7",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "state": "expired",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 1
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:b~38a81e87e7",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "aliases": ["oauth:test:a"],
+          "state": "active",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 1
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:b~38a81e87e7",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 1,
+          "unclaimed": true
+        },
+        {
+          "routeId": "vault:oauth:test:b~d9298a10d1",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "other",
+          "state": "active",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 3
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~b1e9932450",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "third",
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 4
+        }
+      ],
+      "declined": []
+    }
+  ],
+  "unreadable records keep their rows": [
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~38a81e87e7",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "aliases": ["oauth:test:b"],
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 1
+        },
+        {
+          "routeId": "vault:oauth:test:c~d9298a10d1",
+          "credentialId": "oauth:test:c",
+          "credentialType": "oauth",
+          "accountIdentity": "other",
+          "state": "active",
+          "label": "c",
+          "enabled": true,
+          "addedAt": 1
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": false,
+      "rejected": [
+        {
+          "credentialId": "oauth:test:a",
+          "reason": "empty state"
+        }
+      ],
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~38a81e87e7",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "state": "active",
+          "label": "a",
+          "enabled": false,
+          "addedAt": 1,
+          "quota": {
+            "checkedAt": 1
+          },
+          "stale": true
+        },
+        {
+          "routeId": "vault:oauth:test:b~06503f5050",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "person:org-1",
+          "state": "active",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 2
+        }
+      ],
+      "declined": [
+        {
+          "credentialId": "oauth:test:a",
+          "accountIdentity": "person"
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": false,
+      "rejected": [
+        {
+          "reason": "empty credential id"
+        }
+      ],
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~38a81e87e7",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "person",
+          "state": "active",
+          "label": "a",
+          "enabled": false,
+          "addedAt": 1,
+          "quota": {
+            "checkedAt": 1
+          },
+          "stale": true
+        },
+        {
+          "routeId": "vault:oauth:test:b~06503f5050",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "person:org-1",
+          "state": "active",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 2,
+          "stale": true
+        },
+        {
+          "routeId": "vault:oauth:test:c~d9298a10d1",
+          "credentialId": "oauth:test:c",
+          "credentialType": "oauth",
+          "accountIdentity": "other",
+          "state": "active",
+          "label": "c",
+          "enabled": true,
+          "addedAt": 3
+        }
+      ],
+      "declined": [
+        {
+          "credentialId": "oauth:test:a",
+          "accountIdentity": "person"
+        }
+      ]
+    }
+  ],
+  "an account splits into seats": [
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~a4d2686801",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "shared",
+          "aliases": ["oauth:test:b"],
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 1
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "heldUntilPersonKnown": ["oauth:test:c"],
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~a4d2686801",
+          "credentialId": "oauth:test:a",
+          "credentialType": "oauth",
+          "accountIdentity": "shared",
+          "personId": "user-a",
+          "state": "active",
+          "label": "a",
+          "enabled": true,
+          "addedAt": 1
+        },
+        {
+          "routeId": "vault:oauth:test:b~a4d2686801",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "shared",
+          "personId": "user-b",
+          "state": "active",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 2
+        },
+        {
+          "routeId": "vault:oauth:test:d",
+          "credentialId": "oauth:test:d",
+          "credentialType": "oauth",
+          "state": "active",
+          "label": "d",
+          "enabled": true,
+          "addedAt": 2
+        }
+      ],
+      "declined": []
+    },
+    {
+      "version": 1,
+      "view": "v",
+      "complete": true,
+      "rows": [
+        {
+          "routeId": "vault:oauth:test:a~a4d2686801",
+          "credentialId": "oauth:test:c",
+          "credentialType": "oauth",
+          "accountIdentity": "shared",
+          "personId": "user-a",
+          "state": "active",
+          "label": "c",
+          "enabled": false,
+          "addedAt": 1,
+          "quota": {
+            "checkedAt": 1
+          }
+        },
+        {
+          "routeId": "vault:oauth:test:b~a4d2686801",
+          "credentialId": "oauth:test:b",
+          "credentialType": "oauth",
+          "accountIdentity": "shared",
+          "personId": "user-b",
+          "state": "active",
+          "label": "b",
+          "enabled": true,
+          "addedAt": 2
+        }
+      ],
+      "declined": [
+        {
+          "credentialId": "oauth:test:a",
+          "accountIdentity": "shared",
+          "personId": "user-a"
+        }
+      ]
+    }
+  ]
+}

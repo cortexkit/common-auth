@@ -20,6 +20,10 @@ import {
   type QuotaObservation,
 } from '../quota/index.js'
 import type { RoutingRow } from '../routing/index.js'
+import {
+  accountIdentityMatches,
+  type SameAccount,
+} from '../util/account-identity.js'
 import type {
   ClaustrumScopedAttempt,
   ClaustrumScopedCustody,
@@ -134,6 +138,16 @@ export interface ProjectionOptions {
    * projection is exactly as without it. See `projectVaultRoster`.
    */
   groupByPerson?: boolean
+  /**
+   * Whether two unequal account identities name one account, called as
+   * `(recorded, listed)`. A vault can start to spell an existing login's
+   * identity differently (a person id that gains its organization). With this
+   * hook such an account keeps its previous row and its decline; without it
+   * only equal identities match and the projection is exactly as before. A
+   * hook that throws means the two are different accounts. See
+   * `projectVaultRoster`.
+   */
+  sameAccount?: SameAccount
 }
 
 /** The preferences one roster file can pass to a first projection elsewhere. */
@@ -181,6 +195,25 @@ export const DEFAULT_ROUTE_PREFIX = 'vault:'
 
 function hash(value: string): string {
   return createHash('sha256').update(value).digest('hex')
+}
+
+/**
+ * The route id `projectVaultRoster` gives a new row of this credential and
+ * account. A row may carry another id: one kept from before its identity or
+ * credential changed, or one with a suffix because this id was taken. So use
+ * it only to look up what was saved under an earlier route id, never to find
+ * a row; a row's own `routeId` is the only valid way to address it.
+ */
+export function vaultRouteId(
+  credentialId: string,
+  accountIdentity?: string,
+  routePrefix: string = DEFAULT_ROUTE_PREFIX,
+): string {
+  const account =
+    accountIdentity === undefined
+      ? ''
+      : `~${hash(accountIdentity).slice(0, 10)}`
+  return `${routePrefix}${credentialId}${account}`
 }
 
 function defaultLabel(credential: VaultCredential): string {
@@ -266,20 +299,61 @@ function memberIds(row: VaultRosterRow): string[] {
   return [row.credentialId, ...(row.aliases ?? [])]
 }
 
+/** Credentials projected into one row, sorted by credential id. */
+interface Group {
+  key: string
+  ordered: readonly Member[]
+}
+
+/** Whether two known, unequal identities are the same account; never throws. */
+type AlsoSame = (recorded: string, listed: string) => boolean
+
+function alsoSame(sameAccount: SameAccount): AlsoSame {
+  return (recorded, listed) => {
+    if (recorded === listed) return false
+    try {
+      return accountIdentityMatches(recorded, listed, sameAccount)
+    } catch {
+      // A failing plugin comparison proves no match.
+      return false
+    }
+  }
+}
+
+interface PreviousRowAssignment {
+  /** The previous row each group keeps, by group key. */
+  assigned: Map<string, VaultRosterRow>
+  /** Groups that keep a row although they share no credential with it. */
+  newSignIns: Set<string>
+}
+
 /**
- * Per-person grouping: which previous row each group keeps (its route id,
- * position and quota). Each group lists the rows it may keep, best first;
- * every group's first choice is settled before any group's second, so a
- * person's group never loses its own row to another seat's weaker claim
- * (one listed earlier that only shares an alias with it). A group with a
- * person never keeps a row of another person. A group without a person
- * matches as without per-person grouping.
+ * Which previous row each group keeps (its route id and position). Each group
+ * lists the rows it may keep, best first; every group's first choice is
+ * settled before any group's second, so a group never loses its own row to
+ * another group's weaker claim (one listed earlier that only shares an alias
+ * with it). Used for per-person grouping, for `sameAccount`, or for both.
+ *
+ * The order is: a row with the group's own identity, then a row whose identity
+ * `also` accepts and whose credential (first its own, then an alias) is in the
+ * group, then a row without an identity. Last, a group and a row that only
+ * `also` connects belong together when each is the other's only candidate and
+ * the row's login is really gone: it was replaced, and the vault spells the
+ * account differently.
+ *
+ * Under per-person grouping a group with a person never keeps a row of another
+ * person, and `also` never gives a group a row that names a person the group
+ * does not.
  */
 function assignPreviousRows(
   previousRows: readonly VaultRosterRow[],
-  groups: readonly { key: string; ordered: readonly Member[] }[],
+  groups: readonly Group[],
   persons: ReadonlyMap<string, string>,
-): Map<string, VaultRosterRow> {
+  byPerson: boolean,
+  also: AlsoSame | undefined,
+  unaccounted: (id: string) => boolean,
+): PreviousRowAssignment {
+  const never = () => false
   const plans = groups.map(({ key, ordered }) => {
     const identity = ordered[0]?.identity
     const person = persons.get(key)
@@ -295,11 +369,17 @@ function assignPreviousRows(
     const own = (row: VaultRosterRow) => exact(row) && row.personId === person
     const shared = (row: VaultRosterRow) =>
       exact(row) && row.personId === undefined
-    const choices: Array<(row: VaultRosterRow) => boolean> =
+    const respelled = (row: VaultRosterRow) =>
+      also !== undefined &&
+      identity !== undefined &&
+      row.accountIdentity !== undefined &&
+      (!byPerson || row.personId === undefined || row.personId === person) &&
+      also(row.accountIdentity, identity)
+    const exactChoices: Array<(row: VaultRosterRow) => boolean> =
       identity === undefined
-        ? [anonymous]
+        ? []
         : person === undefined
-          ? [(row) => exact(row) && hasMember(row), exact, anonymous]
+          ? [(row) => exact(row) && hasMember(row), exact]
           : [
               (row) => own(row) && hasMember(row),
               own,
@@ -308,9 +388,20 @@ function assignPreviousRows(
               (row) => shared(row) && members.has(row.credentialId),
               (row) => shared(row) && hasMember(row),
               shared,
-              anonymous,
             ]
-    return { key, choices }
+    // Under per-person grouping the least known group takes an anonymous row
+    // first; without it the groups' own order decides.
+    const anonymousRank =
+      !byPerson || identity === undefined ? 0 : person === undefined ? 1 : 2
+    const choices = [
+      ...exactChoices,
+      ...Array.from({ length: 5 - exactChoices.length }, () => never),
+      (row: VaultRosterRow) => members.has(row.credentialId) && respelled(row),
+      (row: VaultRosterRow) => hasMember(row) && respelled(row),
+      ...Array.from({ length: anonymousRank }, () => never),
+      anonymous,
+    ]
+    return { key, choices, respelled }
   })
   const assigned = new Map<string, VaultRosterRow>()
   const kept = new Set<VaultRosterRow>()
@@ -326,7 +417,150 @@ function assignPreviousRows(
       assigned.set(key, row)
       kept.add(row)
     }
-  return assigned
+
+  const newSignIns = new Set<string>()
+  if (!also) return { assigned, newSignIns }
+  // Collect every pair before assigning any: an assignment made on the way
+  // would make an ambiguous pair look like the only one left.
+  const pairs = plans
+    .filter((plan) => !assigned.has(plan.key))
+    .flatMap(({ key, respelled }) =>
+      previousRows
+        .filter((row) => !kept.has(row) && respelled(row))
+        .map((row) => ({ key, row })),
+    )
+  for (const { key, row } of pairs) {
+    if (pairs.filter((pair) => pair.key === key || pair.row === row).length > 1)
+      continue
+    // A login of this row is only unreadable in this list, so the sign-in did
+    // not replace it. It may be another organization's.
+    if (memberIds(row).some(unaccounted)) continue
+    assigned.set(key, row)
+    newSignIns.add(key)
+  }
+  return { assigned, newSignIns }
+}
+
+/** A listed group with a known account, as a decline can apply to it. */
+interface DeclineTarget {
+  identity: string
+  person?: string
+  /**
+   * The group's listed credentials, plus the credentials of the same account
+   * that wait for their person: each of those could belong to this group.
+   */
+  members: ReadonlySet<string>
+  representativeId: string
+  /** The previous row this group keeps. */
+  kept?: VaultRosterRow
+}
+
+/**
+ * Move each decline to the identity the vault now lists for its account, so
+ * every later check of a decline can compare identities exactly.
+ *
+ * A decline for identity `x` covers another listed identity only when `also`
+ * accepts the two and the previous roster ties them together: the group holds
+ * a credential of the row that had `x`, or keeps that row. Without such a tie,
+ * one organization of a person would switch off another one that is signed in
+ * beside it. When `x` left the list without a tie, or had no row to begin
+ * with, a group new to this roster is covered, because it may be the declined
+ * account signed in again.
+ *
+ * A group that already has a row under its own identity is normally left as it
+ * is: the user has seen that row and decided about it. The exception, once
+ * `x` is gone, is a group that holds the credential the decline itself names.
+ * That is the declined login: a library version that compared identities
+ * exactly gave it a new, enabled row when the vault changed its identity, and
+ * left the decline behind. A group without that credential is a different
+ * login of the person and keeps its state. The decline moves with this step,
+ * so switching the account on afterwards lasts.
+ *
+ * A decline that moved also stays for each member a rejected record may stand
+ * for, since that record can come back under yet another identity. It then
+ * names that member instead of the credential that moved; otherwise the rule
+ * above would switch the moved account off again on every list.
+ */
+function moveDeclines(
+  entries: readonly DeclinedAccount[],
+  previousRows: readonly VaultRosterRow[],
+  targets: readonly DeclineTarget[],
+  held: readonly { credentialId: string; identity?: string }[],
+  byPerson: boolean,
+  also: AlsoSame,
+  unaccounted: (id: string) => boolean,
+): DeclinedAccount[] {
+  const moved = entries.flatMap((entry) => {
+    const { accountIdentity: declinedId, personId } = entry
+    if (declinedId === undefined) return [entry]
+    // The seats this decline applies to: an unknown person could be any.
+    const applies = (person: string | undefined) =>
+      !byPerson ||
+      person === undefined ||
+      personId === undefined ||
+      person === personId
+    const matching = targets.filter(
+      (target) => applies(target.person) && also(declinedId, target.identity),
+    )
+    if (matching.length === 0) return [entry]
+    const rows = previousRows.filter(
+      (row) => row.accountIdentity === declinedId && applies(row.personId),
+    )
+    const rowIds = rows.flatMap(memberIds)
+    // A credential still listed under the declined identity itself.
+    const unchangedId =
+      targets.find(
+        (target) => target.identity === declinedId && applies(target.person),
+      )?.representativeId ??
+      held.find((record) => record.identity === declinedId)?.credentialId
+    let covered = matching.filter(
+      (target) =>
+        (target.kept !== undefined && rows.includes(target.kept)) ||
+        rowIds.some((id) => target.members.has(id)),
+    )
+    // Decide at once what the next list would decide without the row, so the
+    // answer does not depend on which list it is asked for.
+    if (
+      rows.length === 0 ||
+      (covered.length === 0 && unchangedId === undefined)
+    )
+      covered = matching.filter(
+        (target) =>
+          target.kept?.accountIdentity !== target.identity ||
+          target.members.has(entry.credentialId),
+      )
+    if (covered.length === 0) return [entry]
+    const hasMoved = covered.some((target) =>
+      target.members.has(entry.credentialId),
+    )
+    // While the declined identity itself is still listed, one decline stays for
+    // it, again naming a credential that has not moved.
+    const staying =
+      unchangedId !== undefined
+        ? [hasMoved ? unchangedId : entry.credentialId]
+        : [...new Set([entry.credentialId, ...rowIds])].filter(unaccounted)
+    return [
+      ...staying.map((credentialId) => ({ ...entry, credentialId })),
+      ...covered.map((target) => ({
+        ...entry,
+        credentialId: target.members.has(entry.credentialId)
+          ? entry.credentialId
+          : target.representativeId,
+        accountIdentity: target.identity,
+      })),
+    ]
+  })
+  if (moved.every((entry, index) => entry === entries[index]))
+    return [...entries]
+  return moved.filter(
+    (entry, index) =>
+      moved.findIndex(
+        (other) =>
+          other.credentialId === entry.credentialId &&
+          other.accountIdentity === entry.accountIdentity &&
+          other.personId === entry.personId,
+      ) === index,
+  )
 }
 
 /**
@@ -355,6 +589,14 @@ function assignPreviousRows(
  * that one person, if any). A person's row keeps the previous row of the same
  * person, else a previous row of that account that named no person, and never
  * another person's row. Served-identity checks still compare the account.
+ *
+ * With `sameAccount`, an account whose listed identity is only another
+ * spelling of a previous row's keeps that row: route id, position, the time it
+ * was added and, when a credential of the row is still in the account, its
+ * quota. The row then records the listed identity. A sign-in that shares no
+ * credential with the row keeps it only when nothing else could, and without
+ * the quota, which may be another organization's. A decline moves to the
+ * listed identity in the same projection.
  */
 export function projectVaultRoster(
   previous: VaultRosterFile | undefined,
@@ -367,7 +609,7 @@ export function projectVaultRoster(
   const previousRows = previous?.rows ?? []
   const seed = previous ? undefined : options.seed
   // Declines follow the account and outlive its records, so none is pruned.
-  const declined = [...(previous?.declined ?? seed?.declined ?? [])]
+  let declined = [...(previous?.declined ?? seed?.declined ?? [])]
   const undecodableIds = inventory.undecodableCredentialIds ?? []
   const complete = inventory.skipped.length === 0 && undecodableIds.length === 0
   const listed = new Set(
@@ -407,7 +649,14 @@ export function projectVaultRoster(
     group.push(member)
     groups.set(key, group)
   }
-  const { persons, held } = options.groupByPerson
+  const byPerson = options.groupByPerson === true
+  const also = options.sameAccount && alsoSame(options.sameAccount)
+  const listedIdentities = new Map(
+    [...groups.values()]
+      .flat()
+      .map((member) => [member.credential.credentialId, member.identity]),
+  )
+  const { persons, held } = byPerson
     ? splitByPerson(groups)
     : { persons: new Map<string, string>(), held: [] }
 
@@ -424,12 +673,10 @@ export function projectVaultRoster(
         ? byId(left.ordered[0], right.ordered[0])
         : 0,
     )
-  const preassigned = options.groupByPerson
-    ? assignPreviousRows(previousRows, sortedGroups, persons)
-    : undefined
-  for (const { key, ordered } of sortedGroups) {
-    const identity = ordered[0]?.identity
-    const person = persons.get(key)
+  const representativeOf = (
+    ordered: readonly Member[],
+    existing: VaultRosterRow | undefined,
+  ): Member | undefined => {
     const active = ordered.filter(
       (entry) => entry.credential.state === 'active',
     )
@@ -438,6 +685,64 @@ export function projectVaultRoster(
     // only remembered as belonging to it.
     const claimed = usable.filter((entry) => entry.claimed)
     const choices = claimed.length ? claimed : usable
+    return (
+      choices.find(
+        (entry) => entry.credential.credentialId === existing?.credentialId,
+      ) ?? choices[0]
+    )
+  }
+  const preassigned =
+    byPerson || also
+      ? assignPreviousRows(
+          previousRows,
+          sortedGroups,
+          persons,
+          byPerson,
+          also,
+          unaccounted,
+        )
+      : undefined
+  // A route id is built from the credential and identity its row was created
+  // with. A new group can have both again once the row holds another credential
+  // (two people's seats that swap theirs) or records another spelling, so no
+  // new route id may equal one that a group keeps.
+  for (const row of preassigned?.assigned.values() ?? []) taken.add(row.routeId)
+  if (also && declined.length > 0) {
+    const heldRecords = held.map((credentialId) => ({
+      credentialId,
+      identity: listedIdentities.get(credentialId),
+    }))
+    const targets = sortedGroups.flatMap(({ key, ordered }) => {
+      const identity = ordered[0]?.identity
+      const kept = preassigned?.assigned.get(key)
+      const representative = representativeOf(ordered, kept)
+      if (identity === undefined || !representative) return []
+      return {
+        identity,
+        person: persons.get(key),
+        members: new Set([
+          ...ordered.map((entry) => entry.credential.credentialId),
+          ...heldRecords
+            .filter((record) => record.identity === identity)
+            .map((record) => record.credentialId),
+        ]),
+        representativeId: representative.credential.credentialId,
+        kept,
+      }
+    })
+    declined = moveDeclines(
+      declined,
+      previousRows,
+      targets,
+      heldRecords,
+      byPerson,
+      also,
+      unaccounted,
+    )
+  }
+  for (const { key, ordered } of sortedGroups) {
+    const identity = ordered[0]?.identity
+    const person = persons.get(key)
     const members = new Set(
       ordered.map((entry) => entry.credential.credentialId),
     )
@@ -449,7 +754,7 @@ export function projectVaultRoster(
     const exact = (row: VaultRosterRow) =>
       available(row) && row.accountIdentity === identity
     const existing = preassigned
-      ? preassigned.get(key)
+      ? preassigned.assigned.get(key)
       : ((identity === undefined
           ? undefined
           : (previousRows.find((row) => exact(row) && hasMember(row)) ??
@@ -460,18 +765,13 @@ export function projectVaultRoster(
             row.accountIdentity === undefined &&
             hasMember(row),
         ))
-    const chosen =
-      choices.find(
-        (entry) => entry.credential.credentialId === existing?.credentialId,
-      ) ?? choices[0]
+    const chosen = representativeOf(ordered, existing)
     if (!chosen) continue
     const representative = chosen.credential
     if (existing) used.add(existing)
     let routeId = existing?.routeId
     if (!routeId || reserved.has(routeId)) {
-      const base = `${prefix}${representative.credentialId}${
-        identity === undefined ? '' : `~${hash(identity).slice(0, 10)}`
-      }`
+      const base = vaultRouteId(representative.credentialId, identity, prefix)
       routeId = base
       for (let suffix = 2; taken.has(routeId); suffix++)
         routeId = `${base}~${suffix}`
@@ -508,7 +808,8 @@ export function projectVaultRoster(
           isDeclined(declined, id, identity, person),
         ),
         addedAt: existing?.addedAt ?? now,
-        ...(existing?.quota !== undefined && { quota: existing.quota }),
+        ...(existing?.quota !== undefined &&
+          !preassigned?.newSignIns.has(key) && { quota: existing.quota }),
         ...(!chosen.claimed && identity !== undefined && { unclaimed: true }),
       },
     })

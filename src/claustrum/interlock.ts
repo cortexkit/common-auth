@@ -10,6 +10,9 @@
  * policy. While either side's account is unknown the entry falls back to the
  * credential id, so an adapter that makes no identity claim cannot slip past
  * it. Never keyed on the record version, so a token refresh cannot lift it.
+ * The checks here compare accounts exactly: when the vault starts to spell an
+ * account's identity differently, a projection with `sameAccount` moves the
+ * entry to the new identity (see `projectVaultRoster`).
  *
  * Under per-person grouping (`groupByPerson`) one workspace account can hold
  * several people's seats, each its own route. A decline made there records

@@ -167,6 +167,7 @@ export {
   type VaultRosterRow,
   type VaultRosterSeed,
   vaultRosterSeed,
+  vaultRouteId,
   vaultRoutingRows,
 } from './roster.js'
 export type {

@@ -8,6 +8,7 @@ import {
   type ClaustrumScopedAttempt,
   connectClaustrumEnrollmentClient,
   connectClaustrumScopedClient,
+  drainVaultQuota,
   getClaustrumEnrollmentPaths,
   readVaultRoster,
 } from '../../src/claustrum/index.ts'
@@ -472,6 +473,64 @@ test('a declined vault account stays declined across refreshes and version bumps
   expect((await readVaultRoster(s.options.rosterPath))?.declined).toEqual([
     { credentialId: 'oauth:test:work', accountIdentity: 'account-work' },
   ])
+})
+
+test('a login that gains its organization in the vault keeps its route, quota and decline through the consumer', async () => {
+  const s = await scenario(
+    {
+      'oauth:test:off': credential({ account_id: 'person-off' }),
+      'oauth:test:work': credential({ account_id: 'person-1' }),
+    },
+    {
+      sameAccount: (recorded, observed) =>
+        recorded.split(':')[0] === observed.split(':')[0],
+    },
+  )
+  await s.consumer.refresh()
+  const off = routeFor(s.consumer, 'oauth:test:off')
+  const work = routeFor(s.consumer, 'oauth:test:work')
+  await s.consumer.decline(off)
+  const inFlight = await s.consumer.authorize(work)
+  const reading = (usedPercent: number, checkedAt: number) => ({
+    checkedAt,
+    readings: [{ label: 'primary', usedPercent }],
+  })
+  const now = Date.now()
+  expect(
+    await s.consumer.recordQuota(work, reading(40, now - 2_000), inFlight),
+  ).toBe(true)
+  await drainVaultQuota(s.options.rosterPath)
+
+  for (const [id, account] of [
+    ['oauth:test:off', 'person-off:org-1'],
+    ['oauth:test:work', 'person-1:org-1'],
+  ] as const) {
+    const target = s.daemon.credentials[id]
+    if (!target) throw new Error('missing fixture credential')
+    target.account_id = account
+  }
+  await s.consumer.refresh()
+  expect(routeFor(s.consumer, 'oauth:test:off')).toBe(off)
+  expect(routeFor(s.consumer, 'oauth:test:work')).toBe(work)
+  expect(s.consumer.routingRows().map((row) => row.id)).toEqual([work])
+  await expect(s.consumer.authorize(off)).rejects.toThrow('disabled')
+  const stored = await readVaultRoster(s.options.rosterPath)
+  expect(stored?.declined).toEqual([
+    { credentialId: 'oauth:test:off', accountIdentity: 'person-off:org-1' },
+  ])
+  expect(stored?.rows.find((row) => row.routeId === work)).toMatchObject({
+    accountIdentity: 'person-1:org-1',
+    quota: { limits: [{ label: 'primary', usedPercent: 40 }] },
+  })
+
+  // The reading of a request sent before the change is dropped; the next
+  // request's reading is stored again.
+  expect(
+    await s.consumer.recordQuota(work, reading(50, now - 1_000), inFlight),
+  ).toBe(false)
+  const next = await s.consumer.authorize(work)
+  expect(next.accountIdentity).toBe('person-1:org-1')
+  expect(await s.consumer.recordQuota(work, reading(60, now), next)).toBe(true)
 })
 
 test('the view cursor notifies on visible changes and ignores token refreshes', async () => {

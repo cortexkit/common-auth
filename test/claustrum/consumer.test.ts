@@ -843,7 +843,7 @@ test('a sameAccount exception is a refusal, not a vault outage eligible for a ke
   })
 })
 
-test('a hub passes sameAccount to both shared custody and member retries', async () => {
+test('a hub passes sameAccount to shared custody, member retries and discovery', async () => {
   const f = await fixture()
   f.rows.splice(
     0,
@@ -900,6 +900,14 @@ test('a hub passes sameAccount to both shared custody and member retries', async
   )
   expect(response.status).toBe(200)
   expect(identities).toEqual([recordedIdentity, aliasIdentity])
+
+  // The next list names the account the other way: discovery keeps its route.
+  f.rows[0] = realOAuthRow({ id: 'oauth:test', accountId: aliasIdentity })
+  const relisted = await consumer.refresh()
+  expect(f.route(relisted, 'oauth:test')).toBe(route)
+  expect(
+    relisted?.rows.find((row) => row.routeId === route)?.accountIdentity,
+  ).toBe(aliasIdentity)
 })
 
 test('cancelling as 401 reauthorization resolves rejects without reporting or refreshing', async () => {
