@@ -2,6 +2,7 @@
 // RETRYABLE_PROVIDER_ERROR_PATTERN. Keep this independent of the library's
 // wording validator and the older Pi dev dependency so host retries are tested
 // against the published version's actual pattern alternatives and flags.
+// Its MIT license is in LICENSE-pi-ai.txt.
 export const pi140RetryPattern = new RegExp(
   [
     'overloaded',

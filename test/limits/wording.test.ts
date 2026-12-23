@@ -26,6 +26,7 @@ const openCode1 = [
 // Version-cited fixture copied from @earendil-works/pi-ai@1.8.0
 // dist/utils/retry.js:29-161, RETRYABLE_PROVIDER_ERROR_PATTERN. The installed
 // dev dependency is older and is deliberately not the oracle for this contract.
+// Its MIT license is in fixtures/LICENSE-pi-ai.txt.
 const pi180 = new RegExp(
   [
     'overloaded',
