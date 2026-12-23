@@ -995,7 +995,10 @@ export function buildRawRows(
     const hasEntry = Object.hasOwn(entries, id)
     const entry = hasEntry ? parseEntry(entries[id], codec) : undefined
     const credential = credentialFor(raw, stateAccounts[id])
-    const enabled = raw.enabled !== false
+    // Files from before the pool leave the flag out, or write null, for an
+    // account that is on. Any other value but true, such as a hand-written
+    // "off", counts as off: guessing "on" could spend money on that account.
+    const enabled = raw.enabled === true || raw.enabled == null
     // A row without a per-row entry is at credential epoch 1 (the epoch the
     // store stamps and later gives it), so its stamp is checked against 1.
     const stampEpoch = entry ? entry.credentialEpoch : hasEntry ? undefined : 1

@@ -49,6 +49,33 @@ async function legacyRows() {
   ])
 }
 
+describe('a hand-edited enabled flag', () => {
+  it('any value but true, null or nothing counts as off, and enable repairs it', async () => {
+    await populate()
+    const config = await s.config()
+    const [row] = config.accounts.filter(
+      (account: { id: string }) => account.id === 'k',
+    )
+    const shown = async (enabled: unknown) => {
+      row.enabled = enabled
+      await s.writeConfig(config)
+      const k = (await ready()).rows.find((candidate) => candidate.id === 'k')
+      return [k?.enabled, k?.candidate, k?.invalid]
+    }
+    for (const on of [true, null, undefined])
+      expect(await shown(on)).toEqual([true, true, undefined])
+    for (const off of ['true', 'off', '', 0, 1, {}, [], false])
+      expect(await shown(off)).toEqual([false, false, undefined])
+    await shown('off')
+    await s.open().enable('k')
+    const saved = await s.config()
+    expect(
+      saved.accounts.find((account: { id: string }) => account.id === 'k')
+        .enabled,
+    ).toBe(true)
+  })
+})
+
 describe('remove', () => {
   it('remove deletes the roster row, its pool entry and its state credential and leaves the other rows intact', async () => {
     await populate()
