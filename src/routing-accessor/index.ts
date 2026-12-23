@@ -834,6 +834,8 @@ export function askRouting<Candidate extends RoutingCandidate>(
 async function askRoutingOnce<Candidate extends RoutingCandidate>(
   input: AskRoutingInput<Candidate, boolean>,
   waitsForCapacity: boolean,
+  // The candidates were read again during a wait, so none left means none.
+  candidatesReread = false,
 ): Promise<RoutingSelection<Candidate> | RoutingRefusal | undefined> {
   const interrupted = Symbol()
   let signal: AbortSignal | undefined
@@ -904,7 +906,11 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
     // as before. A continue ask always sends one: an empty view after the only
     // account was refused tells routing nothing is left to offer, where a
     // missing view would let it hand back the refused account.
-    if (candidates.accounts.length > 0 || request.mode === 'continue')
+    if (
+      candidates.accounts.length > 0 ||
+      request.mode === 'continue' ||
+      candidatesReread
+    )
       request.candidates = candidates
     signal?.throwIfAborted()
     const pending: unknown = accountFor.call(
@@ -994,6 +1000,12 @@ export type RoutingCapacityWaitReason = 'capacity' | 'no_answer' | 'selection'
  * A custom `sleep(ms, signal, { reason })` gets `capacity` after a capacity
  * refusal, `no_answer` after a missing answer during the wait, and `selection`
  * while routing has no account to select.
+ * Its details also carry `cause` when a capacity refusal names one, such as
+ * `saved_reset` while Thalamus uses a saved limit reset for the run.
+ * `currentCandidates` is called before each repeated ask, because a login can
+ * change or stop being allowed during a long wait. Routing then picks among
+ * the new list only; an empty list is sent as such. An error it throws ends
+ * the wait. Without it, every ask offers `input.candidates`.
  * There is no overall deadline. Pass an AbortSignal when available; OpenCode 2's
  * WebSocket handshake has no AbortSignal.
  *
@@ -1022,17 +1034,21 @@ export async function askRoutingUntilCapacity<
     sleep?: (
       ms: number,
       signal: AbortSignal | undefined,
-      details: { reason: RoutingCapacityWaitReason },
+      details: { reason: RoutingCapacityWaitReason; cause?: string },
     ) => Promise<void>
+    currentCandidates?: () =>
+      | readonly Candidate[]
+      | Promise<readonly Candidate[]>
   },
 ): Promise<RoutingSelection<Candidate> | RoutingRefusal | undefined> {
   const {
     signal = input.signal,
     now = Date.now,
     sleep = sleepForCapacity,
+    currentCandidates,
   } = options
   signal?.throwIfAborted()
-  const request: AskRoutingInput<Candidate, true> =
+  let request: AskRoutingInput<Candidate, true> =
     input.mode === 'continue'
       ? { ...input, refusals: true, signal }
       : {
@@ -1048,12 +1064,14 @@ export async function askRoutingUntilCapacity<
         }
   const waitsForSelection = sendsSelectionWait(request)
   let waitingForCapacity = false
+  let candidatesReread = false
   while (true) {
     signal?.throwIfAborted()
-    const answer = await askRoutingOnce(request, true)
+    const answer = await askRoutingOnce(request, true, candidatesReread)
     signal?.throwIfAborted()
     let waitMs = CAPACITY_RETRY_MS
     let reason: RoutingCapacityWaitReason
+    let cause: string | undefined
     if (
       answer &&
       'refused' in answer &&
@@ -1064,6 +1082,7 @@ export async function askRoutingUntilCapacity<
       const remainingMs = answer.refused.resetsAtMs - now()
       waitMs = remainingMs < 0 ? CAPACITY_RETRY_MS : remainingMs
       reason = 'capacity'
+      cause = answer.refused.reason
     } else if (
       waitsForSelection &&
       answer &&
@@ -1080,9 +1099,13 @@ export async function askRoutingUntilCapacity<
     }
     signal?.throwIfAborted()
     try {
-      await sleep(waitMs, signal, { reason })
+      await sleep(waitMs, signal, { reason, ...(cause && { cause }) })
     } finally {
       signal?.throwIfAborted()
+    }
+    if (currentCandidates) {
+      request = { ...request, candidates: await currentCandidates() }
+      candidatesReread = true
     }
   }
 }

@@ -1265,6 +1265,87 @@ describe('askRoutingUntilCapacity', () => {
     expect(accountFor).toHaveBeenCalledTimes(1)
   })
 
+  test('offers the current candidates on every repeated ask of a continue', async () => {
+    const other = { accountId: 'other-account', credentialId: 'other-login' }
+    const views: unknown[] = []
+    const accountFor = mock(async (request: Record<string, unknown>) => {
+      views.push((request.candidates as { accounts: unknown }).accounts)
+      expect(request).toMatchObject({
+        mode: 'continue',
+        request_id: 'question',
+        after: 'before',
+        waits_for_capacity: true,
+      })
+      if (views.length < 4)
+        return {
+          refused: {
+            code: 'concurrency_full',
+            reason: 'saved_reset',
+            resets_at_ms: reset,
+          },
+        }
+      return { account_id: other.accountId }
+    })
+    install(() => ({ accountFor }))
+    const sleep = mock<CapacitySleep>(async () => {})
+    const lists = [[], [candidate], [candidate, other]]
+    expect(
+      await askRoutingUntilCapacity(
+        {
+          ...input,
+          mode: 'continue',
+          requestId: 'question',
+          after: 'before',
+          exhausted: {
+            accountId: candidate.accountId,
+            credentialId: candidate.credentialId,
+            limitWindow: 'five_hour',
+            observedAtMs: reset - 1,
+          },
+        },
+        {
+          now: () => reset - 1000,
+          sleep,
+          currentCandidates: async () => lists.shift() ?? [],
+        },
+      ),
+    ).toEqual({ candidate: other })
+    expect(sleep.mock.calls).toEqual(
+      Array(3).fill([
+        1000,
+        undefined,
+        { reason: 'capacity', cause: 'saved_reset' },
+      ]),
+    )
+    const [shown] = candidateView.accounts
+    expect(views).toEqual([
+      [shown],
+      [],
+      [shown],
+      [shown, { account_id: 'other-account', credential_id: 'other-login' }],
+    ])
+  })
+
+  test('a first ask whose candidates all went away during the wait offers none', async () => {
+    const views: unknown[] = []
+    install(() => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        views.push((request.candidates as { accounts: unknown })?.accounts)
+        return views.length === 1
+          ? capacityRefusal(reset)
+          : { refused: { code: 'account_selection_final' } }
+      },
+    }))
+    expect(
+      await askRoutingUntilCapacity(input, {
+        now: () => reset,
+        sleep: async () => {},
+        currentCandidates: () => [],
+      }),
+    ).toEqual({ refused: { code: 'account_selection_final' } })
+    expect(views).toEqual([candidateView.accounts, []])
+  })
+
   test('clears the unrefed default capacity timer on abort', async () => {
     const controller = new AbortController()
     const reason = new Error('request cancelled')
