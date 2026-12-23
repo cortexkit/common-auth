@@ -56,6 +56,7 @@ export class PoolQuotaWriter {
   private closed = false
   private stopped = false
   private failures = 0
+  private savedBatches = 0
 
   constructor(
     private readonly rt: StoreRuntime,
@@ -171,6 +172,11 @@ export class PoolQuotaWriter {
     return next
   }
 
+  /** Changes whenever a batch leaves the queue, saved or dropped. */
+  get saves(): number {
+    return this.savedBatches
+  }
+
   overlay(rows: PoolRow[]): PoolRow[] {
     return rows.map((row) => this.overlayRow(row))
   }
@@ -208,6 +214,7 @@ export class PoolQuotaWriter {
     // Every queued reading, each row's in arrival order.
     const batch = [...this.pending.values()].flat()
     const finishBatch = () => {
+      this.savedBatches++
       const flushed = new Set(batch)
       for (const [id, queue] of this.pending) {
         const rest = queue.filter((publication) => !flushed.has(publication))

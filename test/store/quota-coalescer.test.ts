@@ -1,8 +1,9 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { type QuotaMap, quotaCodec } from '../../src/quota/index.js'
 import type { PoolStore } from '../../src/store/index.js'
+import * as poolFile from '../../src/store/mutate.js'
 import { POOL_QUOTA_QUEUE_LIMIT } from '../../src/store/quota-writer.js'
 import {
   acquirePoolLock,
@@ -219,6 +220,35 @@ test('pool mailbox fences replaced identities and epochs without merging binding
     'pool quota publication dropped; account binding changed',
   ])
 })
+
+for (const method of ['read', 'load'] as const)
+  test(`${method} shows a quota reading that is saved while it reads the old file`, async () => {
+    const { s } = await fixture()
+    const timer = manualQuotaTimer()
+    const store = s.open({
+      quota: quotaCodec,
+      coalesceQuota: true,
+      quotaCommitTimer: timer.clock,
+    })
+    hooks.lifetime.finish(() => store.dispose())
+    await store.recordQuota('a', fence, reading(1))
+    const read = poolFile.readPool
+    let reads = 0
+    const spy = spyOn(poolFile, 'readPool').mockImplementation(async (ctx) => {
+      const old = await read(ctx)
+      if (++reads === 1) await timer.advance(100)
+      return old
+    })
+    try {
+      const load = await store[method]()
+      if (load.status !== 'ready') throw new Error('pool not ready')
+      expect((load.rows[0]?.quota as QuotaMap)?.limits[0]).toMatchObject({
+        checkedAt: 1,
+      })
+    } finally {
+      spy.mockRestore()
+    }
+  })
 
 test('pool mailbox dispose waits until a flush past its commit has released the store locks', async () => {
   const { s } = await fixture()

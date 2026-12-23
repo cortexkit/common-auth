@@ -466,15 +466,24 @@ export function openPoolStore(options: OpenPoolStoreOptions): PoolStore {
       ? quotaWriter.record(id, attribution, observation)
       : recordQuota(rt, id, attribution, observation)
   rt.publishQuota = record
-  const overlay = (result: Awaited<ReturnType<typeof readPool>>) => {
-    if (result.status === 'ready' && quotaWriter)
-      return { ...result, rows: quotaWriter.overlay(result.rows) }
-    return result
+  // The stored rows with the quota readings still waiting to be saved. A save
+  // can finish while the old file is being read; its readings are then in
+  // neither place, so such a read is repeated. The retries are bounded:
+  // successive saves cannot hold a reader up.
+  const readShown = async () => {
+    if (!quotaWriter) return readPool(ctx)
+    for (let retry = 0; ; retry++) {
+      const saves = quotaWriter.saves
+      const result = await readPool(ctx)
+      if (result.status !== 'ready') return result
+      if (retry >= 2 || saves === quotaWriter.saves)
+        return { ...result, rows: quotaWriter.overlay(result.rows) }
+    }
   }
 
   return {
     async load() {
-      const result = overlay(await readPool(ctx))
+      const result = await readShown()
       if (result.status === 'ready') {
         // A torn row is no candidate, but its pull is fired too: the pull
         // completes the row on disk before reading it, so an interrupted
@@ -490,7 +499,7 @@ export function openPoolStore(options: OpenPoolStoreOptions): PoolStore {
       return toLoad(result)
     },
     async read() {
-      return toLoad(overlay(await readPool(ctx)))
+      return toLoad(await readShown())
     },
     async initialize(input = {}) {
       return { status: await initializePool(ctx, input.dropKeys ?? []) }
