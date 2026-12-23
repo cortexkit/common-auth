@@ -571,7 +571,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       // the roster file itself never stores them.
       let discovered: Awaited<ReturnType<typeof custody.discover>> | undefined
       const path = this.#options.rosterPath
-      let revision = vaultQuotaFlushRevision(path)
+      const revision = vaultQuotaFlushRevision(path)
       let roster = await refreshVaultRoster({
         path,
         custody,
@@ -592,21 +592,13 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           now: (this.#options.now ?? Date.now)(),
         }),
       })
-      // A flush can remove a pending quota update from memory after discovery
-      // has read the old file. Bound the retries so successive flushes cannot
-      // hold discovery open; apply any still-pending updates to the last read.
-      for (
-        let retry = 0;
-        retry < 3 && roster && revision !== vaultQuotaFlushRevision(path);
-        retry++
-      ) {
+      if (roster && revision !== vaultQuotaFlushRevision(path)) {
         this.#assertOpen()
-        revision = vaultQuotaFlushRevision(path)
-        roster = await readVaultRoster(path)
-      }
+        roster = await this.#readRoster()
+      } else roster = pendingVaultQuota(path, roster)
       this.#assertOpen()
       const changed = roster?.view !== this.#roster?.view
-      this.#roster = pendingVaultQuota(path, roster)
+      this.#roster = roster
       // Discovery may have installed a different file than the last watched
       // tick saw. The first tick after discovery takes a new cache token.
       this.#watchedRosterToken = undefined
@@ -690,6 +682,23 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       return true
     // refresh() is what closes the connection when the host left vault mode.
     return !(await this.#active())
+  }
+
+  /**
+   * Read the roster file and apply this process's quota readings that aren't
+   * in it yet. A flush can write the file and drop a pending reading while the
+   * old file is being read, which would lose that reading here, so such a read
+   * is repeated. The retries are bounded: successive flushes cannot hold a
+   * caller up.
+   */
+  async #readRoster(): Promise<VaultRosterFile | undefined> {
+    const path = this.#options.rosterPath
+    for (let retry = 0; ; retry++) {
+      const revision = vaultQuotaFlushRevision(path)
+      const roster = await readVaultRoster(path)
+      if (retry >= 2 || revision === vaultQuotaFlushRevision(path))
+        return pendingVaultQuota(path, roster)
+    }
   }
 
   async #reloadWatchedRoster(): Promise<void> {
@@ -1396,10 +1405,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   async decline(routeId: string): Promise<void> {
     this.#assertOpen()
     await declineVaultRoute(this.#options.rosterPath, routeId)
-    this.#roster = pendingVaultQuota(
-      this.#options.rosterPath,
-      await readVaultRoster(this.#options.rosterPath),
-    )
+    this.#roster = await this.#readRoster()
     if (this.#roster) this.#hub?.publishRoster(this.#roster)
     // A hub member shares kept receipts with every other member, so they are
     // retained against all members' rosters, never against this one alone.
@@ -1410,10 +1416,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   async accept(routeId: string): Promise<void> {
     this.#assertOpen()
     await acceptVaultRoute(this.#options.rosterPath, routeId)
-    this.#roster = pendingVaultQuota(
-      this.#options.rosterPath,
-      await readVaultRoster(this.#options.rosterPath),
-    )
+    this.#roster = await this.#readRoster()
     if (this.#roster) this.#hub?.publishRoster(this.#roster)
   }
 
@@ -1432,10 +1435,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       routeIds,
       options,
     )
-    this.#roster = pendingVaultQuota(
-      this.#options.rosterPath,
-      await readVaultRoster(this.#options.rosterPath),
-    )
+    this.#roster = await this.#readRoster()
     if (this.#roster) this.#hub?.publishRoster(this.#roster)
     return result
   }

@@ -1,4 +1,4 @@
-import { expect, mock } from 'bun:test'
+import { expect, mock, spyOn } from 'bun:test'
 import { join } from 'node:path'
 import {
   ClaustrumCredentialError,
@@ -18,6 +18,8 @@ import {
   reorderVaultRoster,
   type VaultRosterFile,
 } from '../../src/claustrum/index.ts'
+import * as quotaWriter from '../../src/claustrum/quota-writer.ts'
+import * as rosterFile from '../../src/claustrum/roster.ts'
 import { acquireRefreshFileLock } from '../../src/fs/index.js'
 import { admit, type RoutingRow } from '../../src/routing/index.ts'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
@@ -1231,6 +1233,45 @@ test('vault rows route through /routing admission and /quota projection alongsid
   ).toEqual([[f.route(roster, 'oauth:test'), 'needs-first-reading']])
   expect(pulls).toEqual([f.route(roster, 'oauth:test')])
 })
+
+for (const change of ['decline', 'accept', 'reorder'] as const)
+  test(`${change} keeps a quota reading that is saved while it rereads the roster`, async () => {
+    const now = Date.UTC(2026, 7, 10, 12)
+    const f = await fixture({ now: () => now })
+    const roster = await f.consumer.refresh()
+    const id = f.route(roster, 'oauth:test:work')
+    await f.consumer.recordQuota(
+      id,
+      {
+        checkedAt: now,
+        readings: [{ label: '5h', usedPercent: 40 }],
+      },
+      await f.consumer.authorize(id),
+    )
+    const path = f.options.rosterPath
+    const read = rosterFile.readVaultRoster
+    let reads = 0
+    const spy = spyOn(rosterFile, 'readVaultRoster').mockImplementation(
+      async (file) => {
+        const old = await read(file)
+        // The old file is read; the pending reading is saved before its reader
+        // goes on.
+        if (++reads === 1) await quotaWriter.drainVaultQuota(path)
+        return old
+      },
+    )
+    try {
+      if (change === 'reorder')
+        await f.consumer.reorder([id, f.route(roster, 'oauth:test')])
+      else await f.consumer[change](id)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(reads).toBe(2)
+    expect(
+      f.consumer.snapshot()?.rows.find((row) => row.routeId === id)?.quota,
+    ).toBeDefined()
+  })
 
 test('requireAssertion applies to every authorization the consumer makes', async () => {
   const f = await fixture()
