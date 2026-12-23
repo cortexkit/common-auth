@@ -344,7 +344,10 @@ export class PoolQuotaWriter {
     let wake!: () => void
     const drained = new Promise<void>((done) => {
       wake = () => {
-        if (!this.pending.size) done()
+        // A running flush empties the queue when it renames the file, before
+        // it releases the store's locks. A process that exits in between
+        // leaves them to expire.
+        if (!this.pending.size && !this.running) done()
       }
       this.wake.add(wake)
       wake()

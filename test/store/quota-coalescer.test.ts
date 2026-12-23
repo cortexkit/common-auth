@@ -220,6 +220,38 @@ test('pool mailbox fences replaced identities and epochs without merging binding
   ])
 })
 
+test('pool mailbox dispose waits until a flush past its commit has released the store locks', async () => {
+  const { s } = await fixture()
+  const timer = manualQuotaTimer()
+  const committed = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  let held = 0
+  const store = s.open({
+    quota: quotaCodec,
+    coalesceQuota: true,
+    quotaCommitTimer: timer.clock,
+    onLockEvent: ({ type }) => {
+      if (type === 'acquired') held++
+      else if (type === 'released') held--
+    },
+    onStep: async (step) => {
+      if (step !== 'after-config-write') return
+      committed.resolve()
+      await finish.promise
+    },
+  })
+  hooks.lifetime.finish(() => store.dispose())
+  await store.recordQuota('a', fence, reading(1))
+  const flush = timer.advance(100)
+  // The reading is on disk and out of the queue; its locks are still held.
+  await committed.promise
+  const heldAtClose = store.dispose().then(() => held)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  finish.resolve()
+  expect(await heldAtClose).toBe(0)
+  await flush
+})
+
 test('pool mailbox dispose drains and bounds a locked shutdown', async () => {
   const { store, plain, s, warnings } = await fixture()
   await store.recordQuota('a', fence, reading(100))
