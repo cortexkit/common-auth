@@ -451,6 +451,28 @@ describe('interrupted HTTP output', () => {
     })
   }
 
+  test('a continuation that is complete before its body breaks is not asked for again', async () => {
+    const t = await setup()
+    const { inspectEvent } = t.adapter
+    t.adapter.inspectEvent = (event) =>
+      JSON.parse(event.data).type === 'done'
+        ? { done: true }
+        : inspectEvent?.(event)
+    try {
+      await t.interrupt((await t.send()).request)
+      expect((await t.retry(2)).decision.retry).toBe(true)
+      await t.interrupt((await t.send()).request, [
+        { type: 'delta' },
+        { type: 'done' },
+      ])
+      expect((await t.retry(3)).decision).toEqual({ retry: false })
+      expect(t.retries.at(-1)?.reason).toBe('output-started')
+      expect(t.retrySameAccount).toHaveBeenCalledTimes(1)
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
   test('a lost read after a recovery before output is not continued', async () => {
     const t = await setup()
     try {

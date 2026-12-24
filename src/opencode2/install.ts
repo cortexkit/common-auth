@@ -1538,7 +1538,12 @@ async function installAuth<Q, A>(
             }
             wrappedBody = trackBody(body, (error) => {
               if (disposal) return
-              if (error?.reason === 'failed') rec.readFailed = true
+              if (error?.reason === 'failed') {
+                rec.readFailed = true
+                // A terminal event already ended this attempt, so the
+                // continued reply is complete and must not be asked for again.
+                if (rec.ended) rec.continuesRead = false
+              }
               finish(rec, error)
             })
             response = new Response(wrappedBody, {
