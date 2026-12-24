@@ -1405,6 +1405,24 @@ export type QuotaReceipt = Pick<
 >
 
 /**
+ * Whether a reading names another person than its row does. Only per-person
+ * grouping gives a row a person. Another person of the same workspace can take
+ * over a row's credential and keep its route, so a late reading of the earlier
+ * person would match on the account (and the credential) alone. A person that
+ * is not known on either side is no contradiction.
+ */
+function namesOtherPerson(
+  row: VaultRosterRow,
+  personId: string | undefined,
+): boolean {
+  return (
+    row.personId !== undefined &&
+    personId !== undefined &&
+    row.personId !== personId
+  )
+}
+
+/**
  * What a receipt may do to a row's quota: `hold` (the row holds the receipt's
  * credential and account, and no other known person), `bind` (the row has never had a known account and
  * the receipt proves one, so the row takes that account with the reading) or
@@ -1415,16 +1433,7 @@ function receiptFence(
   receipt: QuotaReceipt,
 ): 'hold' | 'bind' | 'refuse' {
   if (!memberIds(row).includes(receipt.credentialId)) return 'refuse'
-  // Only per-person grouping gives a row a person. Another person of the same
-  // workspace can take over its credential and keep its route, so a late
-  // reading of the earlier person would match on credential and account alone.
-  // A person that is not known on either side is no contradiction.
-  if (
-    row.personId !== undefined &&
-    receipt.personId !== undefined &&
-    row.personId !== receipt.personId
-  )
-    return 'refuse'
+  if (namesOtherPerson(row, receipt.personId)) return 'refuse'
   // While the vault makes no claim, the roster's own expectation proves
   // nothing about which account the reading came from.
   if (
@@ -1500,17 +1509,20 @@ async function enqueueFencedVaultQuota(
  * Merge a quota observation that belongs to an account rather than to a
  * served credential, such as a background reading from insula. The write
  * lands only while the row is still bound to that exact known account, so a
- * reading taken before a replacement never reaches the successor. Unlike
- * `recordVaultQuota` it never binds an account: a row without a known account
- * is refused. Resolves false when the current roster does not bind the row
- * to that account, and true once the reading is queued, as
- * `recordVaultQuota` does. The locked write checks the binding again.
+ * reading taken before a replacement never reaches the successor. Pass the
+ * `personId` the source named for the reading, if any: a row that names
+ * another person of that account refuses it, while a person unknown on either
+ * side refuses nothing. Unlike `recordVaultQuota` it never binds an account: a
+ * row without a known account is refused. Resolves false when the current
+ * roster row does not match, and true once the reading is queued, as
+ * `recordVaultQuota` does. The locked write checks the row again.
  */
 export function recordVaultAccountQuota(
   path: string,
   input: {
     routeId: string
     accountIdentity: string
+    personId?: string
     observation: QuotaObservation
   },
   now: () => number = Date.now,
@@ -1543,7 +1555,8 @@ export function applyVaultRowQuota(
   const fence = input.receipt
     ? receiptFence(row, input.receipt)
     : row.accountIdentity !== undefined &&
-        row.accountIdentity === input.accountIdentity
+        row.accountIdentity === input.accountIdentity &&
+        !namesOtherPerson(row, input.personId)
       ? 'hold'
       : 'refuse'
   if (fence === 'refuse') return undefined

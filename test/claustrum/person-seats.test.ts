@@ -6,9 +6,12 @@ import {
   acquireInsulaQuotaSource,
   ClaustrumConsumer,
   connectClaustrumScopedClient,
+  drainVaultQuota,
   type InsulaPersonMatch,
   type InsulaQuotaSource,
   type InsulaUsageEntry,
+  mutateVaultRoster,
+  readVaultRoster,
 } from '../../src/claustrum/index.ts'
 import type { QuotaObservation } from '../../src/quota/index.ts'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
@@ -42,6 +45,7 @@ const personUnknown = await sample('usage-get-person-unknown.reply.json')
 const WORKSPACE = '00000000-0000-4000-8000-00000000a001'
 const PERSON_A = 'user-0000000000000000000000a1'
 const PERSON_B = 'user-0000000000000000000000b2'
+const PERSON_C = 'user-0000000000000000000000c3'
 const NOW = Date.parse('2026-12-18T15:01:00Z')
 
 test('Usage Limits person samples match SHA256SUMS', async () => {
@@ -115,6 +119,9 @@ test('insula: without per-person matching, an account takes its first entry as b
   expect(matched(await sourceFor(personUnknown))).toBe('whole workspace')
 })
 
+/** A plugin's own quota shape: the reading, and the person its entry named. */
+type SeatReading = QuotaObservation & { personId?: string }
+
 async function seats(groupByPerson: boolean) {
   const dir = await tempDir('person-seats-')
   const seat = (person: string) => ({
@@ -136,8 +143,9 @@ async function seats(groupByPerson: boolean) {
   closers.push(() => daemon.stop())
   const tokenPath = await writeToken(dir)
   const sameAccount: Array<[string, string]> = []
-  const consumer = new ClaustrumConsumer({
-    rosterPath: join(dir, 'roster.json'),
+  const rosterPath = join(dir, 'roster.json')
+  const consumer = new ClaustrumConsumer<SeatReading>({
+    rosterPath,
     tokenPath,
     family,
     connect: () =>
@@ -154,12 +162,15 @@ async function seats(groupByPerson: boolean) {
     },
     insula: {
       provider: 'codex',
-      normalize: (entry, context): QuotaObservation | undefined => {
+      normalize: (entry, context): SeatReading | undefined => {
         const window = entry.usage?.primary
         return window
           ? {
               checkedAt: context.fetchedAt,
               readings: [{ label: 'session', usedPercent: window.usedPercent }],
+              ...(entry.personId !== undefined && {
+                personId: entry.personId,
+              }),
             }
           : undefined
       },
@@ -172,7 +183,26 @@ async function seats(groupByPerson: boolean) {
     roster!.rows.find((row) => row.personId === person)!.routeId
   const used = (quota: QuotaObservation | undefined) =>
     quota?.readings?.[0]?.usedPercent
-  return { daemon, consumer, roster, routeOf, used, sameAccount }
+  /** Store a background reading as a plugin does, naming its entry's person. */
+  const record = (routeId: string, reading: SeatReading) => {
+    const { personId, ...observation } = reading
+    return consumer.recordAccountQuota(
+      routeId,
+      WORKSPACE,
+      observation,
+      personId,
+    )
+  }
+  return {
+    daemon,
+    consumer,
+    rosterPath,
+    roster,
+    routeOf,
+    used,
+    record,
+    sameAccount,
+  }
 }
 
 test.if(clientDecodesPersonId)(
@@ -250,5 +280,72 @@ test.if(clientDecodesPersonId)(
     const [row] = s.roster!.rows
     const lookup = await s.consumer.lookupInsulaQuotaForRoute(row!.routeId)
     expect(s.used(lookup.reading)).toBe(40)
+  },
+)
+
+test.if(clientDecodesPersonId)(
+  'split seats: a background reading waiting while its sign-in is replaced never reaches the next person',
+  async () => {
+    const s = await seats(true)
+    const routeB = s.routeOf(PERSON_B)
+    const { reading } = await s.consumer.lookupInsulaQuotaForRoute(routeB)
+    expect(reading?.personId).toBe(PERSON_B)
+
+    const seatB = s.daemon.credentials['chatgpt:openai:seat-b']!
+    seatB.wire = { person_id: PERSON_C }
+    seatB.served_person_id = PERSON_C
+    await s.consumer.refresh()
+    const row = () =>
+      s.consumer.snapshot()!.rows.find((entry) => entry.routeId === routeB)
+    // The successor signs in with the same credential and account, so it gets
+    // the same route id: neither the id nor the account tells the two apart.
+    expect(row()).toMatchObject({
+      personId: PERSON_C,
+      accountIdentity: WORKSPACE,
+    })
+
+    expect(await s.record(routeB, reading!)).toBe(false)
+    expect(row()?.quota).toBeUndefined()
+    // The successor's own reading lands, although it is the older one.
+    const own = {
+      ...reading!,
+      checkedAt: reading!.checkedAt - 1,
+      personId: PERSON_C,
+    }
+    expect(await s.record(routeB, own)).toBe(true)
+    await drainVaultQuota(s.rosterPath)
+    expect(row()?.quota?.limits[0]).toMatchObject({ checkedAt: own.checkedAt })
+  },
+)
+
+test.if(clientDecodesPersonId)(
+  'split seats: without the option a background reading lands whichever person it names',
+  async () => {
+    const s = await seats(false)
+    const routeId = s.roster!.rows[0]!.routeId
+    const { reading } = await s.consumer.lookupInsulaQuotaForRoute(routeId)
+    expect(reading?.personId).toBe(PERSON_A)
+    const next = (step: number, personId: string) => ({
+      ...reading!,
+      checkedAt: reading!.checkedAt + step,
+      personId,
+    })
+    expect(await s.record(routeId, next(0, PERSON_A))).toBe(true)
+    expect(await s.record(routeId, next(1, PERSON_B))).toBe(true)
+    // A file written while the option was on names a person until the next
+    // discovery rewrites it. With the option off that person decides nothing.
+    await mutateVaultRoster(s.rosterPath, (current) => ({
+      next: {
+        ...current!,
+        rows: current!.rows.map((row) => ({ ...row, personId: PERSON_B })),
+      },
+      result: undefined,
+    }))
+    expect(await s.record(routeId, next(2, PERSON_A))).toBe(true)
+    await drainVaultQuota(s.rosterPath)
+    const stored = (await readVaultRoster(s.rosterPath))!.rows[0]
+    expect(stored?.quota?.limits[0]).toMatchObject({
+      checkedAt: reading!.checkedAt + 2,
+    })
   },
 )

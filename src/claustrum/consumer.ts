@@ -1477,17 +1477,30 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
    * a served credential (an insula reading from `cachedInsulaQuotaForRoute`).
    * It lands only while the route is still bound to that known account, so no
    * credential fetch is needed and a replaced account's reading is dropped.
+   * With `groupByPerson`, pass the `personId` of the insula entry the reading
+   * came from (`normalize` receives the entry): several people can share the
+   * account, and the reading is then dropped too once the route names another
+   * of them. Take it from the entry, not from the roster row, which may already
+   * name the successor. A person unknown on either side refuses nothing, and
+   * without `groupByPerson` the argument is ignored.
    * Memory updates immediately; durable publication is detached and coalesced.
    */
   async recordAccountQuota(
     routeId: string,
     accountIdentity: string,
     observation: QuotaObservation,
+    personId?: string,
   ): Promise<boolean> {
     this.#assertOpen()
     return recordVaultAccountQuota(
       this.#options.rosterPath,
-      { routeId, accountIdentity, observation },
+      {
+        routeId,
+        accountIdentity,
+        observation,
+        ...(this.#options.groupByPerson &&
+          personId !== undefined && { personId }),
+      },
       this.#options.now,
     )
   }

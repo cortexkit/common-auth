@@ -20,6 +20,8 @@ export type VaultQuotaPublication = {
   routeId: string
   accountIdentity?: string
   receipt?: QuotaReceipt
+  // The person of a reading taken without a receipt; a receipt names its own.
+  personId?: string
   observation: QuotaObservation
   // The publishing caller's wall clock; the commit timer is monotonic.
   now: () => number
@@ -86,7 +88,8 @@ export function retainVaultQuotaWriter(
     })())
 }
 
-// Each field retains the receipt fence as well as its independent timestamp.
+// Each field retains what the fence checks (the receipt's identity, or the
+// person of a reading without one) as well as its independent timestamp.
 function fields(publication: VaultQuotaPublication): Map<string, Field> {
   return quotaFields(
     publication,
@@ -95,7 +98,7 @@ function fields(publication: VaultQuotaPublication): Map<string, Field> {
       publication.receipt?.credentialId,
       publication.receipt?.accountIdentitySource,
       publication.receipt?.expectedAccountIdentity,
-      publication.receipt?.personId,
+      publication.receipt ? publication.receipt.personId : publication.personId,
     ]),
   )
 }

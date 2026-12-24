@@ -455,6 +455,54 @@ test('a row without a person takes readings of every person as before', async ()
   expect((await readVaultRoster(path))?.rows[0]).not.toHaveProperty('personId')
 })
 
+const recordBackground = (
+  path: string,
+  personId: string | undefined,
+  checkedAt: number,
+) =>
+  recordVaultAccountQuota(path, {
+    routeId: receipt.routeId,
+    accountIdentity: receipt.accountIdentity,
+    ...(personId !== undefined && { personId }),
+    observation: reading(checkedAt),
+  })
+
+test('a background reading still queued when another person takes over the row is dropped', async () => {
+  const path = await fixture()
+  await setPerson(path, 'person-one')
+  expect(await recordBackground(path, 'person-one', 200)).toBe(true)
+  await setPerson(path, 'person-two')
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toBeUndefined()
+})
+
+test('queued background readings of two people never merge when the row changes hands', async () => {
+  const path = await fixture()
+  await setPerson(path, 'person-one')
+  expect(await recordBackground(path, 'person-one', 200)).toBe(true)
+  await setPerson(path, 'person-two')
+  // Older than the queued reading of the first person, which is now refused.
+  expect(await recordBackground(path, 'person-two', 100)).toBe(true)
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toMatchObject({ checkedAt: 100 })
+})
+
+test('a background reading that names no person lands on a row that names one', async () => {
+  const path = await fixture()
+  await setPerson(path, 'person-two')
+  expect(await recordBackground(path, undefined, 200)).toBe(true)
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toMatchObject({ checkedAt: 200 })
+})
+
+test('a background reading that names a person lands on a row that names none, without naming it', async () => {
+  const path = await fixture()
+  expect(await recordBackground(path, 'person-one', 200)).toBe(true)
+  await drainVaultQuota(path)
+  expect(await firstLimit(path)).toMatchObject({ checkedAt: 200 })
+  expect((await readVaultRoster(path))?.rows[0]).not.toHaveProperty('personId')
+})
+
 test('standalone disposal drains queued observations and bounds a contended shutdown', async () => {
   const path = await fixture()
   await recordVaultQuota(path, { ...receipt, observation: reading(100) })
