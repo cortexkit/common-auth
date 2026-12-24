@@ -2239,6 +2239,20 @@ vault or choosing an account. If the `CatalogTrustResult` has `ok: false`, don't
 send or retry. Surface `result.message`, or throw `new CatalogTrustRefusal(result.reason)`
 where the host expects an error. Quota checks and vault reads are not model sends.
 
+### ./certificates
+
+`certificateFailure(error, program)` takes what a failed `fetch` or WebSocket gave
+you and returns `{ problem, code, message }` when the server's HTTPS certificate was
+the reason, else `undefined`. `program` is `'OpenCode'` or `'Pi'`, the name the person
+restarts. It finds the code on the error (Bun) or on its `cause` (Node, whose own
+text is only "fetch failed").
+
+Use it where the plugin sends a request itself, and throw or show `message` in place
+of the error; it is a final text that Pi and OpenCode 1 don't retry. Keep the code in
+brackets at its end, because Thalamus reads it there. A request that the host sends
+(most of OpenCode 2) keeps the host's error. OpenCode 1's WebSocket gives no code,
+only close 1015, so nothing is found there.
+
 ### ./store
 
 Runtime exports: `openPoolStore(options)`, `PoolOperationError`, `PoolReentryError`, `POOL_LOCK_DEFAULTS`, `POOL_KEY` (`commonAuthPool`), `POOL_ROWS_KEY` (`rows`), `POOL_SCHEMA_VERSION` (1), `LEGACY_STORE_VERSION` (1), `REFRESH_STAMP_TOLERANCE_MS` (300 000), `DUPLICATE_IDENTITY_REASON`, `countUnknownIdentityRows(rows)`, `fingerprintOf(credential)`, `rowLockKey(row)`, `PROVIDER_STATE_KEY` (`commonAuthProviderState`, since 0.6.0), `DECLINE_TRANSITION` (since 0.7.0). Type exports (since 0.7.0 also `RowTransitionOptions`, `RowTransitionResult`, `RowTransitionMutator`; since 0.6.0 also `ProviderStateCodec`, `ProviderStateReplacement`, `ProviderStateDrop`, `ProviderStateMutator`, `UpdateProviderStateResult`, `CredentialWriteInput`): `OpenPoolStoreOptions`, `PoolStore`, `PoolLoad`, `PoolRow`, `PoolCredential`, `OAuthCredential`, `ApiKeyCredential`, `StoredCredential`, `CredentialStampStatus` (since 0.4.3), `QuotaCodec`, `Attribution`, `ReplaceAttribution`, `AddInput`, `AddResult`, `RowOperationOptions`, `ReplaceOptions`, `RowWriteOptions`, `RowToggleOptions`, `RemoveOptions`, `RemoveView`, `RemoveResult`, `FailureHook`, `RefreshOptions`, `RefreshOutcome`, `ProviderRefresh`, `ProviderRefreshResult`, `PullHook`, `PullRequest`, `PullReason`, `PoolLockSpec`, `PoolLockOptions`, `LockEvent`, `WriteStep`, `HoldPoint`, `PoolOperation`, `PoolFailurePhase`, `PoolFailureKind`, `PoolLogger`. Nothing in `/store` reads or writes the host login slot, and no API takes a host-slot adapter or a custody mode.

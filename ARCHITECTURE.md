@@ -45,6 +45,7 @@ Paths below are relative to the repository root.
 | `./quota-sidebar`, `./tui`, `./tui-build`, `./tui-prefs`, `./sidebar-file` | same names | The shared sidebar frame, TUI loading and build, TUI preferences, the sidebar state file. |
 | `./routing-accessor` | `src/routing-accessor/` | Optional Thalamus routing advice and refusals, plugin reports (results, billing, waits), cache policy and turn notes. |
 | `./catalog-trust` | `src/catalog-trust/` | Before-send check that refuses model requests if the Model Catalog trust file says the catalog was withdrawn, its id differs from the launch id, or the file cannot be checked. |
+| `./certificates` | `src/certificates/` | Finds an HTTPS certificate problem behind a failed request and says what the person can do. |
 | `./cachekeep` | `src/cachekeep/` | The keep-warm scheduler and the cache-policy decision. |
 | `./fs` | `src/fs/` | Atomic writes, file locks and leases, Windows owner-only files, a read cache, and the canonical path of a file other processes replace (`canonicalFilePath`). |
 | `./logger`, `./redaction`, `./dump`, `./rpc` | same names | Logging, credential redaction, request dumps, the loopback RPC. |

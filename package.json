@@ -92,6 +92,10 @@
       "types": "./dist/catalog-trust/index.d.ts",
       "import": "./dist/catalog-trust/index.js"
     },
+    "./certificates": {
+      "types": "./dist/certificates/index.d.ts",
+      "import": "./dist/certificates/index.js"
+    },
     "./commands": {
       "types": "./dist/commands/index.d.ts",
       "import": "./dist/commands/index.js"
