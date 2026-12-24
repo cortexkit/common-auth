@@ -1,6 +1,11 @@
 export interface RedactionOptions {
   extraSecretKeys?: (normalizedKey: string) => boolean
   extraValuePatterns?: RegExp[]
+  /**
+   * The home folder, written as `~` wherever a string names it. Its name is
+   * the person's account name, and people send log files to strangers.
+   */
+  home?: string
 }
 
 const SECRET_KEY_EXACT =
@@ -24,7 +29,23 @@ function isError(value: object): value is Error {
   )
 }
 
+/** Matches the home folder as a whole, also with its separators doubled as JSON writes them. */
+function homePattern(home: string): RegExp | undefined {
+  const parts = home.split(/[\\/]/).filter(Boolean)
+  // A root such as `/` or `C:\` names nobody.
+  if (!parts.some((part) => !part.endsWith(':'))) return undefined
+  const path = parts
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('[\\\\/]+')
+  const windows = /^[a-z]:/i.test(home)
+  return new RegExp(
+    `${windows ? '(?<![a-z])' : '(?<![\\w.~-])/'}${path}(?![\\w-]|\\.\\w)`,
+    windows ? 'gi' : 'g',
+  )
+}
+
 export function createRedactor(options: RedactionOptions = {}) {
+  const home = options.home ? homePattern(options.home) : undefined
   const patterns = [TOKEN_VALUE, ...(options.extraValuePatterns ?? [])].map(
     (pattern) =>
       new RegExp(
@@ -68,10 +89,11 @@ export function createRedactor(options: RedactionOptions = {}) {
     errorDepth = 0,
   ): unknown {
     if (typeof value === 'string') {
-      return patterns.reduce(
+      const masked = patterns.reduce(
         (text, pattern) => text.replace(pattern, MASK),
         value,
       )
+      return home ? masked.replace(home, '~') : masked
     }
     if (!value || typeof value !== 'object') return value
     if (seen.has(value)) return '[Circular]'

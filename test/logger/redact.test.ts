@@ -69,3 +69,41 @@ it('extra value patterns scrub every match in place without mutable regexp state
     )
   expect(pattern.lastIndex).toBe(9)
 })
+
+it('writes the home folder as a tilde, and no other folder', () => {
+  const posix = createRedactor({ home: '/Users/jo.doe' })
+  for (const [text, shown] of [
+    [
+      "EACCES: permission denied, open '/Users/jo.doe/.config/a.json'",
+      "EACCES: permission denied, open '~/.config/a.json'",
+    ],
+    ['file:///Users/jo.doe/plugin/index.js:3', 'file://~/plugin/index.js:3'],
+    ['cwd=/Users/jo.doe', 'cwd=~'],
+    ['/Users/jo.doe, then /Users/jo.doe.', '~, then ~.'],
+    ['/Users/jo.doe2/x', '/Users/jo.doe2/x'],
+    ['/Users/jo.doe.bak/x', '/Users/jo.doe.bak/x'],
+    ['/Users/joxdoe/x', '/Users/joxdoe/x'],
+    ['/Volumes/Users/jo.doe/x', '/Volumes/Users/jo.doe/x'],
+  ])
+    expect(posix.redactStrings(text)).toBe(shown)
+
+  const windows = createRedactor({ home: 'C:\\Users\\Jo Doe' })
+  for (const [text, shown] of [
+    ['open C:\\Users\\Jo Doe\\AppData\\x', 'open ~\\AppData\\x'],
+    ['{"path":"c:\\\\Users\\\\jo doe\\\\x"}', '{"path":"~\\\\x"}'],
+    ['file:///C:/Users/Jo Doe/x', 'file:///~/x'],
+    ['C:\\Users\\Jo Doe2\\x', 'C:\\Users\\Jo Doe2\\x'],
+  ])
+    expect(windows.redactStrings(text)).toBe(shown)
+
+  const error = Object.assign(new Error('open /Users/jo.doe/x'), {
+    path: '/Users/jo.doe/x',
+  })
+  expect(posix.redact({ error })).toMatchObject({
+    error: { message: 'open ~/x', path: '~/x' },
+  })
+  for (const root of ['/', 'C:\\'])
+    expect(createRedactor({ home: root }).redactStrings('/a C:\\b')).toBe(
+      '/a C:\\b',
+    )
+})

@@ -6,6 +6,7 @@ import {
   statSync,
 } from 'node:fs'
 import { type FileHandle, open } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import {
   createPrivateBytes,
@@ -250,7 +251,7 @@ function createEngine(options?: LoggerOptions): Engine {
       void queueWindows(() => closeWindowsFile(windowsFile)).catch(() => {})
     logFileSource = next.file
     initLevelSource = next.level
-    redactor = createRedactor(next)
+    redactor = createRedactor({ home: homedir(), ...next })
     captureSink = next.captureSink
   }
 

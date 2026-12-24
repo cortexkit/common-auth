@@ -8,6 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   createCaptureSink,
@@ -336,6 +337,21 @@ describe('logger redaction', () => {
     expect(txt).toContain('***REDACTED***')
     expect(txt).toContain('ckh_x')
   })
+})
+
+it('names the home folder as a tilde in every line', async () => {
+  const path = join(homedir(), 'private.json')
+  const capture = createCaptureSink()
+  initLogger({ file: logFile, captureSink: capture.sink })
+  createLogger('home').warn(`cannot open ${path}`, { path })
+  await flushLogs()
+  for (const text of [
+    readFileSync(logFile, 'utf8'),
+    JSON.stringify(capture.records),
+  ]) {
+    expect(text).toContain('cannot open ~')
+    expect(text).not.toContain(JSON.stringify(homedir()).slice(1, -1))
+  }
 })
 
 it('capture sink receives only scrubbed messages and payloads', () => {
