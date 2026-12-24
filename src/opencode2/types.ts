@@ -37,6 +37,13 @@ export interface LimitSignal {
   readonly status?: number
   /** How long the provider asked the account to wait, when it said. */
   readonly retryAfterMs?: number
+  /**
+   * Set only when the provider confirmed that the account is used up until a
+   * reset, never for a short rate limit or a guess. A reply that was cut and
+   * then meets such a limit before its continuation shows output may go on with
+   * another account; without this, it stays on the account that showed it.
+   */
+  readonly exhausted?: boolean
 }
 
 /** What the adapter learned from one streamed event or WebSocket frame. */
@@ -113,7 +120,8 @@ export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
   /**
    * Set while the request continues a reply whose output was already shown: the
    * account that showed it. Any other answer is released and ends the turn, so
-   * the adapter need not wait or ask for another account.
+   * the adapter need not wait or ask for another account. Absent once that
+   * account reported a limit with `exhausted`.
    */
   readonly pinnedAccountId?: string
   /** Set in phase `retry` after a local 429, without a previous or refused account. */

@@ -2027,6 +2027,16 @@ async function installAuth<Q, A>(
                 reason = 'adapter-veto'
               } else {
                 if (rec.limit || local) {
+                  // The account that showed the reply is used up and this
+                  // continuation has shown nothing, so another account may go
+                  // on with it. The host continues in a new assistant message.
+                  const released =
+                    pinned && rec.limit?.signal.exhausted === true
+                  if (released) {
+                    delete rec.request.outputRoute
+                    if (fallbackGuards.get(rec.key)?.request === rec.request)
+                      fallbackGuards.delete(rec.key)
+                  }
                   const refused =
                     rec.limit && rec.accountId !== undefined
                       ? { accountId: rec.accountId, limit: rec.limit.signal }
@@ -2050,7 +2060,7 @@ async function installAuth<Q, A>(
                           previousAccountId: refused?.accountId,
                           rerouteFrom: refused,
                         }),
-                    ...(outputAccount === undefined
+                    ...(outputAccount === undefined || released
                       ? {}
                       : { pinnedAccountId: outputAccount }),
                   }
@@ -2183,6 +2193,7 @@ async function installAuth<Q, A>(
                     reason = 'hold'
                   } else if (
                     pinned &&
+                    !released &&
                     (hold || accountId !== outputAccount || !hostDecision.retry)
                   ) {
                     decision = { retry: false }
