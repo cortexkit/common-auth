@@ -273,12 +273,12 @@ describe('retry judges the failed primary, not a stale refused side request', ()
     }
   }
 
-  test('a title refusal that ends after primary starts is judged on the title record', async () => {
+  test('a compaction refusal that ends after primary starts is judged on the compaction record', async () => {
     const t = await setup()
     try {
-      const title = (await t.send('title')).request
+      const compaction = (await t.send('compaction')).request
       await t.send('primary')
-      await t.respond(title, 429, 'title')
+      await t.respond(compaction, 429, 'compaction')
 
       t.plan.next = 'B'
       const { decision } = await t.retry(
@@ -288,16 +288,18 @@ describe('retry judges the failed primary, not a stale refused side request', ()
       )
       expect(decision).toEqual({ retry: true, delay: 0 })
       expect(t.retries.at(-1)).toMatchObject({
-        kind: 'title',
+        kind: 'compaction',
         reason: 'same-account',
       })
       expect(t.retrySameAccount).toHaveBeenCalledWith(
         expect.objectContaining({
-          kind: 'title',
+          kind: 'compaction',
           limit: { reason: 'too-many', status: 429 },
         }),
       )
-      expect((await t.send('title')).request.headers.get('x-account')).toBe('A')
+      expect(
+        (await t.send('compaction')).request.headers.get('x-account'),
+      ).toBe('A')
     } finally {
       await t.auth.dispose()
     }

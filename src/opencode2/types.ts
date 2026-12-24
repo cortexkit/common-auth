@@ -376,6 +376,13 @@ export interface OpenCode2AuthAdapter<
    * before choosing afresh in phase `request`. `undefined`, a throw, or
    * `'leave'` keeps the host's decision and commits nothing. All retry
    * directives obey the same ownership, attribution and output fences.
+   *
+   * Calls for one session and request kind follow the order described at
+   * `dropChoice`. Different kinds of one session don't wait for each other: a
+   * title can be chosen while the main request's phase `retry` call is still
+   * waiting, so `chooseAccount`, `retrySameAccount` and both drop hooks may
+   * overlap between kinds. State kept per session has to allow for that: key
+   * what a call reserves by session and kind.
    */
   chooseAccount(input: ChooseAccountInput): Promise<Choice> | Choice
   /**
@@ -386,7 +393,8 @@ export interface OpenCode2AuthAdapter<
    * A hold releases the refused account's choice.
    * Called once with the original choose input plus its returned accountId,
    * never for a used choice. Awaited before any later chooseAccount for the
-   * same session; errors are logged and swallowed. A model/agent change
+   * same session and kind, but not for other kinds, whose calls may overlap
+   * this one; errors are logged and swallowed. A model/agent change
    * releases the old choice before choosing afresh.
    */
   dropChoice?(
@@ -622,7 +630,8 @@ export interface OpenCode2AuthAdapter<
    * a non-shutdown terminal event for a retry without an output pin,
    * forgetting/deletion or eviction. Receives the original callback
    * input and returned accountId, once, never for a consumed recovery.
-   * Awaited before later selection for the session; errors are logged and swallowed.
+   * Awaited before later selection for the same session and kind, but not for
+   * other kinds, whose calls may overlap this one; errors are logged and swallowed.
    * A callback that declines or throws must clean up its own uncommitted state.
    */
   dropSameAccountRetry?(

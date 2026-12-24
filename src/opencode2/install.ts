@@ -90,8 +90,8 @@ interface FallbackGuard {
  * One attempt: an account chosen for one send of one session and request
  * kind. Several attempts of one session and kind can be open at once.
  * Neither quota headers nor stream events name the account, and the retry
- * hook names only the session, so every reading is attributed through the
- * attempt it was tied to.
+ * hook names only the session, agent and model, so every reading is attributed
+ * through the attempt it was tied to.
  */
 interface AttemptRecord<A> {
   /** Unique within the installation; also the attempt's `attemptId`. */
@@ -126,6 +126,12 @@ interface AttemptRecord<A> {
   /** An adapter's response, event or chooser veto belongs to this attempt only. */
   hostRetry?: RetryDisposition['hostRetry']
   limit?: { readonly signal: LimitSignal; readonly delivered: Promise<void> }
+  /**
+   * Set while a retry hook call decides about this attempt. The adapter can
+   * keep that call waiting for minutes, and another call must not judge the
+   * attempt again meanwhile.
+   */
+  deciding?: boolean
   /** Set once the retry hook has decided about this attempt. */
   judged?: boolean
   /** Set when the retry hook asked the host to retry it on another account. */
@@ -367,7 +373,7 @@ async function installAuth<Q, A>(
   let warnedFallbackLimit = false
   // A shared clock orders retries and terminal observations without retaining session state.
   let retryOrder = 0
-  // The host names only session/kind for frames and only session for retry.
+  // The host names only session/kind for frames, and for retry no kind at all.
   // A transport's prepared credential, never global login state, owns these.
   const ownedSockets = new Set<string>()
   const latestTransportOwned = new Map<string, boolean>()
@@ -486,31 +492,31 @@ async function installAuth<Q, A>(
     return true
   }
 
-  // Adapter choices may enqueue work by session. Serialize their consumption
-  // and release so a new choice cannot overtake cleanup, even after forgetting.
+  // Adapter choices may enqueue work by session and request kind. Serialize
+  // their consumption and release so a new choice of that kind cannot overtake
+  // cleanup, even after forgetting. Kinds have separate queues because the
+  // adapter may wait for minutes in one: a title must not wait for the main
+  // task's next account, nor the main task for a background compaction's.
   const choiceWork = new Map<string, Promise<void>>()
-  const inChoiceOrder = <T>(
-    sessionID: string,
-    run: () => Promise<T>,
-  ): Promise<T> => {
-    const result = (choiceWork.get(sessionID) ?? Promise.resolve()).then(run)
+  const inChoiceOrder = <T>(key: string, run: () => Promise<T>): Promise<T> => {
+    const result = (choiceWork.get(key) ?? Promise.resolve()).then(run)
     const settled = result.then(
       () => {},
       () => {},
     )
-    choiceWork.set(sessionID, settled)
+    choiceWork.set(key, settled)
     void settled.then(() => {
-      if (choiceWork.get(sessionID) === settled) choiceWork.delete(sessionID)
+      if (choiceWork.get(key) === settled) choiceWork.delete(key)
     })
     return result
   }
   const afterChoiceWork = <T>(
-    sessionID: string,
+    key: string,
     run: () => Promise<T>,
   ): Promise<T> => {
-    const pending = choiceWork.get(sessionID)
+    const pending = choiceWork.get(key)
     // A request-side choice runs outside the queue but may enqueue its own release.
-    return pending ? pending.then(() => afterChoiceWork(sessionID, run)) : run()
+    return pending ? pending.then(() => afterChoiceWork(key, run)) : run()
   }
   const releaseChoice = async (next: NonNullable<PendingRetry['next']>) => {
     if (disposal) return
@@ -555,8 +561,7 @@ async function installAuth<Q, A>(
   const discardPending = (key: string) => {
     const pending = pendingRetries.get(key)
     pendingRetries.delete(key)
-    if (pending)
-      void inChoiceOrder(pending.sessionID, () => releaseRetry(pending))
+    if (pending) void inChoiceOrder(key, () => releaseRetry(pending))
   }
 
   const emit = async <E extends OpenCode2AuthEventName>(
@@ -823,6 +828,19 @@ async function installAuth<Q, A>(
     }
   }
 
+  /** Runs a retry hook call's decision and keeps other calls off its attempt. */
+  const whileDeciding = async (
+    rec: AttemptRecord<A>,
+    run: Parameters<typeof withSelection<void>>[1],
+  ) => {
+    rec.deciding = true
+    try {
+      await withSelection(rec.scope, run)
+    } finally {
+      delete rec.deciding
+    }
+  }
+
   const guard = (scope: RequestScope, headers: Iterable<[string, string]>) => {
     for (const [name, value] of headers) {
       if (forbidden.some((secret) => value.includes(secret))) {
@@ -867,7 +885,7 @@ async function installAuth<Q, A>(
     onRequest: (request: RequestToken) => void,
   ): Promise<AttemptRecord<A>> => {
     const key = keyOf(scope.sessionID, scope.kind)
-    const selected = await afterChoiceWork(scope.sessionID, async () => {
+    const selected = await afterChoiceWork(key, async () => {
       assertActive()
       const retried = pendingRetries.get(key)
       const fallback = fallbackGuards.get(key)
@@ -946,13 +964,11 @@ async function installAuth<Q, A>(
           : { wake, hostAttempt: next?.input.hostAttempt }),
       }
       if (next && !committed) {
-        await inChoiceOrder(scope.sessionID, () => releaseChoice(next))
+        await inChoiceOrder(key, () => releaseChoice(next))
         assertActive()
       }
       if (sameAccount && !sameRoute) {
-        await inChoiceOrder(scope.sessionID, () =>
-          releaseSameAccount(sameAccount),
-        )
+        await inChoiceOrder(key, () => releaseSameAccount(sameAccount))
         assertActive()
       }
       if (
@@ -963,11 +979,8 @@ async function installAuth<Q, A>(
             mixed(scope.sessionID)))
       ) {
         if (sameRoute)
-          await inChoiceOrder(scope.sessionID, () =>
-            releaseSameAccount(sameAccount),
-          )
-        if (committed)
-          await inChoiceOrder(scope.sessionID, () => releaseChoice(committed))
+          await inChoiceOrder(key, () => releaseSameAccount(sameAccount))
+        if (committed) await inChoiceOrder(key, () => releaseChoice(committed))
         throw noAccount(scope)
       }
       // An HTTP fallback or its approved pre-response transport retry
@@ -999,11 +1012,9 @@ async function installAuth<Q, A>(
       ) {
         const denied = accountId
         if (sameRoute && sameAccount)
-          await inChoiceOrder(scope.sessionID, () =>
-            releaseSameAccount(sameAccount),
-          )
+          await inChoiceOrder(key, () => releaseSameAccount(sameAccount))
         else if (denied !== undefined)
-          await inChoiceOrder(scope.sessionID, () =>
+          await inChoiceOrder(key, () =>
             releaseChoice(committed ?? { accountId: denied, input }),
           )
         if (outputRoute && !fallback) throw noAccount(scope)
@@ -1062,7 +1073,7 @@ async function installAuth<Q, A>(
             previousAccountId: account,
             rerouteFrom: { accountId: account, limit: error.limit },
           }
-          const next = await afterChoiceWork(scope.sessionID, async () =>
+          const next = await afterChoiceWork(key, async () =>
             trackAdapterWork(() => adapter.chooseAccount(input)),
           )
           const chosen = typeof next === 'string' ? next : undefined
@@ -1070,7 +1081,7 @@ async function installAuth<Q, A>(
             chosen !== undefined &&
             (usedUp.has(chosen) || mixed(scope.sessionID))
           )
-            await inChoiceOrder(scope.sessionID, () =>
+            await inChoiceOrder(key, () =>
               releaseChoice({ accountId: chosen, input }),
             )
           else if (chosen !== undefined) {
@@ -1364,19 +1375,43 @@ async function installAuth<Q, A>(
     (rec.status !== undefined && rec.status >= 400)
 
   /**
-   * The attempt a retry is about. The retry hook names only the session, so:
-   * the newest refusal since the latest start, unless already rerouted;
-   * else, among the session's primary attempts (or all of them when it has
-   * none), the only one, the newest that failed and was not yet judged,
-   * the only one still open, or the newest. Two or more open with nothing
-   * else to tell them apart is `ambiguous`: deciding for one could reroute
-   * or end the other.
+   * The attempt a retry is about. The retry hook names the session, agent and
+   * model, but not the request kind. OpenCode 2.2.7 and 2.6.7 give it the same
+   * agent and model as the request's other hooks, and run it only for primary
+   * requests and compactions: a failed title is dropped, and generated text is
+   * retried without asking plugins.
+   *
+   * So only attempts with that agent and model are candidates, and titles and
+   * generated text only when no primary or compaction attempt is among them. An
+   * attempt that another hook call is still deciding about is left out. Of the
+   * candidates it is the newest refusal since the latest start, unless already
+   * rerouted; else a compaction that failed and was not yet judged, when no
+   * primary one did; else, among the primary ones (or all when none is
+   * primary), the only one, the newest that failed and was not yet judged, the
+   * only one still open, or the newest. Two or more open with nothing else to tell them apart
+   * is `ambiguous`: deciding for one could reroute or end the other.
+   *
+   * A running hook call passes its `own` attempt to check that it still is the
+   * one to retry. Then only attempts of the same request kind compete with it:
+   * other kinds go on while the adapter keeps the call waiting, and what they
+   * send or how they fail says nothing about this attempt.
    */
   const pickForRetry = (
-    sessionID: string,
+    failure: Pick<HookDraft, 'sessionID' | 'agent' | 'model'>,
+    own?: AttemptRecord<A>,
   ): AttemptRecord<A> | 'ambiguous' | undefined => {
-    const held = [...attempts.values()].filter(
-      (rec) => rec.scope.sessionID === sessionID,
+    const matching = [...attempts.values()].filter(
+      (rec) =>
+        rec.scope.sessionID === failure.sessionID &&
+        rec.scope.agent === failure.agent &&
+        rec.scope.modelID === failure.model.id &&
+        (own === undefined || rec.key === own.key),
+    )
+    const asked = matching.filter(
+      ({ scope: { kind } }) => kind === 'primary' || kind === 'compaction',
+    )
+    const held = (asked.length > 0 ? asked : matching).filter(
+      (rec) => rec === own || !rec.deciding,
     )
     const newest = held.at(-1)
     if (!newest) return undefined
@@ -1397,10 +1432,23 @@ async function installAuth<Q, A>(
     if (refused) return refused
     const primary = held.filter((rec) => rec.scope.kind === 'primary')
     const pool = primary.length > 0 ? primary : held
+    const newestFailed = (recs: AttemptRecord<A>[]) =>
+      recs.filter((rec) => !rec.judged && failedOutcome(rec)).at(-1)
+    if (pool.length < held.length && !newestFailed(pool)) {
+      // Nothing primary is known to have failed, but a compaction is: the
+      // retry is about that one. One that was cancelled or replaced is not
+      // retried, so it doesn't count.
+      const other = newestFailed(
+        held.filter(
+          (rec) =>
+            rec.endError?.reason === 'failed' ||
+            (rec.status !== undefined && rec.status >= 400),
+        ),
+      )
+      if (other) return other
+    }
     if (pool.length <= 1) return pool[0]
-    const failed = pool
-      .filter((rec) => !rec.judged && failedOutcome(rec))
-      .at(-1)
+    const failed = newestFailed(pool)
     if (failed) return failed
     const open = pool.filter((rec) => rec.attempt && !rec.ended)
     if (open.length > 1) return 'ambiguous'
@@ -1860,7 +1908,7 @@ async function installAuth<Q, A>(
           await hostDecides()
           return
         }
-        const picked = pickForRetry(draft.sessionID)
+        const picked = pickForRetry(draft)
         if (!picked) return
         if (picked === 'ambiguous') {
           // Nothing tells which open attempt failed: keep the host's
@@ -1880,7 +1928,7 @@ async function installAuth<Q, A>(
         // whole hook. Once the user stops the run, the host discards this hook's
         // decision: it may still record limits, but must queue no account for
         // the next prompt to inherit.
-        await withSelection(rec.scope, async (assertActive, interrupted) => {
+        await whileDeciding(rec, async (assertActive, interrupted) => {
           const checkRetryActive = assertActive
           const retrySameAccount = adapter.retrySameAccount?.bind(adapter)
           const handle = rec.attempt
@@ -1950,134 +1998,131 @@ async function installAuth<Q, A>(
           ) {
             if (rec.ended) await rec.ended
             if (rec.limit) await rec.limit.delivered
-            const retried = await inChoiceOrder(
-              rec.scope.sessionID,
-              async () => {
-                checkRetryActive()
-                const accountId = handle.accountId
-                const active = () =>
-                  !interrupted() &&
-                  attempts.has(rec.id) &&
-                  rec.accountId === accountId &&
-                  pickForRetry(draft.sessionID) === rec &&
-                  rec.outputStarted === afterOutput &&
-                  (!afterOutput || canContinue()) &&
-                  canRecoverPinned() &&
-                  (!vetoed() || mixed(draft.sessionID)) &&
-                  (!ownership ||
-                    latestTransportOwned.get(draft.sessionID) === true)
-                if (!active() || recoveryUsed()) return false
-                rec.sameAccountRetry = true
-                rec.continuesRead = false
-                const input: SameAccountRetryInput = {
-                  ...rec.scope,
-                  signal: abort.signal,
-                  accountId,
-                  error: draft.error,
-                  attempt: draft.attempt,
-                  ...(rec.limit ? { limit: rec.limit.signal } : {}),
-                  ...(afterOutput
-                    ? { continuation: 'interrupted-read' as const }
-                    : {}),
-                }
-                let result: SameAccountRetryResult | undefined
-                let usedUp: LimitSignal | undefined
-                try {
-                  result = await trackAdapterWork(() => retrySameAccount(input))
-                } catch (error) {
-                  if (disposal) checkRetryActive()
-                  if (
-                    (afterOutput || pinned) &&
-                    error instanceof AccountLimitError &&
-                    error.limit.exhausted
-                  )
-                    usedUp = error.limit
-                  else
-                    warn(
-                      'opencode2 auth retrySameAccount threw; recovery declined',
-                      {
-                        sessionID: draft.sessionID,
-                        error: describe(error),
-                      },
-                    )
-                }
-                if (usedUp) {
-                  checkRetryActive()
-                  if (!active()) return false
-                  // The shown reply goes on, but its account is used up: the
-                  // continuation chooses another one when it is sent.
-                  const old = pendingRetries.get(rec.key)
-                  pendingRetries.delete(rec.key)
-                  if (old) await releaseRetry(old)
-                  checkRetryActive()
-                  if (!active()) return false
-                  releaseOutputRoute(rec.key, rec.request)
-                  rec.request.excluded.add(accountId)
-                  rec.rerouted = true
-                  rec.judged = true
-                  pendingRetries.set(rec.key, {
-                    request: rec.request,
-                    attemptId: rec.id,
-                    sessionID: rec.scope.sessionID,
-                    order: ++retryOrder,
-                    accountId,
-                    rerouteFrom: { accountId, limit: usedUp },
-                  })
-                  draft.decision = afterOutput
-                    ? hostDecision
-                    : { retry: true, delay: 0 }
-                  return 'reroute'
-                }
+            const retried = await inChoiceOrder(rec.key, async () => {
+              checkRetryActive()
+              const accountId = handle.accountId
+              const active = () =>
+                !interrupted() &&
+                attempts.has(rec.id) &&
+                rec.accountId === accountId &&
+                pickForRetry(draft, rec) === rec &&
+                rec.outputStarted === afterOutput &&
+                (!afterOutput || canContinue()) &&
+                canRecoverPinned() &&
+                (!vetoed() || mixed(draft.sessionID)) &&
+                (!ownership ||
+                  latestTransportOwned.get(draft.sessionID) === true)
+              if (!active() || recoveryUsed()) return false
+              rec.sameAccountRetry = true
+              rec.continuesRead = false
+              const input: SameAccountRetryInput = {
+                ...rec.scope,
+                signal: abort.signal,
+                accountId,
+                error: draft.error,
+                attempt: draft.attempt,
+                ...(rec.limit ? { limit: rec.limit.signal } : {}),
+                ...(afterOutput
+                  ? { continuation: 'interrupted-read' as const }
+                  : {}),
+              }
+              let result: SameAccountRetryResult | undefined
+              let usedUp: LimitSignal | undefined
+              try {
+                result = await trackAdapterWork(() => retrySameAccount(input))
+              } catch (error) {
                 if (disposal) checkRetryActive()
-                if (!result) {
-                  checkRetryActive()
-                  return false
-                }
-                const sameAccount = {
-                  accountId: result.accountId,
-                  input,
-                  ...(afterOutput || pinned ? { continuation: true } : {}),
-                }
-                try {
-                  checkRetryActive()
-                } catch (error) {
-                  await releaseSameAccount(sameAccount)
-                  throw error
-                }
-                if (!active() || result.accountId !== accountId) {
-                  await releaseSameAccount(sameAccount)
-                  return false
-                }
+                if (
+                  (afterOutput || pinned) &&
+                  error instanceof AccountLimitError &&
+                  error.limit.exhausted
+                )
+                  usedUp = error.limit
+                else
+                  warn(
+                    'opencode2 auth retrySameAccount threw; recovery declined',
+                    {
+                      sessionID: draft.sessionID,
+                      error: describe(error),
+                    },
+                  )
+              }
+              if (usedUp) {
+                checkRetryActive()
+                if (!active()) return false
+                // The shown reply goes on, but its account is used up: the
+                // continuation chooses another one when it is sent.
                 const old = pendingRetries.get(rec.key)
                 pendingRetries.delete(rec.key)
                 if (old) await releaseRetry(old)
-                try {
-                  checkRetryActive()
-                } catch (error) {
-                  await releaseSameAccount(sameAccount)
-                  throw error
-                }
-                if (!active()) {
-                  await releaseSameAccount(sameAccount)
-                  return false
-                }
-                // Reuse the route so token refresh or path recovery cannot
-                // switch accounts in a session with both owned and foreign sends.
+                checkRetryActive()
+                if (!active()) return false
+                releaseOutputRoute(rec.key, rec.request)
+                rec.request.excluded.add(accountId)
+                rec.rerouted = true
+                rec.judged = true
                 pendingRetries.set(rec.key, {
                   request: rec.request,
                   attemptId: rec.id,
                   sessionID: rec.scope.sessionID,
                   order: ++retryOrder,
                   accountId,
-                  sameAccount,
+                  rerouteFrom: { accountId, limit: usedUp },
                 })
-                rec.judged = true
                 draft.decision = afterOutput
                   ? hostDecision
                   : { retry: true, delay: 0 }
-                return true
-              },
-            )
+                return 'reroute'
+              }
+              if (disposal) checkRetryActive()
+              if (!result) {
+                checkRetryActive()
+                return false
+              }
+              const sameAccount = {
+                accountId: result.accountId,
+                input,
+                ...(afterOutput || pinned ? { continuation: true } : {}),
+              }
+              try {
+                checkRetryActive()
+              } catch (error) {
+                await releaseSameAccount(sameAccount)
+                throw error
+              }
+              if (!active() || result.accountId !== accountId) {
+                await releaseSameAccount(sameAccount)
+                return false
+              }
+              const old = pendingRetries.get(rec.key)
+              pendingRetries.delete(rec.key)
+              if (old) await releaseRetry(old)
+              try {
+                checkRetryActive()
+              } catch (error) {
+                await releaseSameAccount(sameAccount)
+                throw error
+              }
+              if (!active()) {
+                await releaseSameAccount(sameAccount)
+                return false
+              }
+              // Reuse the route so token refresh or path recovery cannot
+              // switch accounts in a session with both owned and foreign sends.
+              pendingRetries.set(rec.key, {
+                request: rec.request,
+                attemptId: rec.id,
+                sessionID: rec.scope.sessionID,
+                order: ++retryOrder,
+                accountId,
+                sameAccount,
+              })
+              rec.judged = true
+              draft.decision = afterOutput
+                ? hostDecision
+                : { retry: true, delay: 0 }
+              return true
+            })
             checkRetryActive()
             if (retried) {
               await emitRetry({
@@ -2129,282 +2174,276 @@ async function installAuth<Q, A>(
             return { decision, reason: 'output-started' as const }
           }
           // No outcome means the user stopped the run before a retry was queued.
-          const retryOutcome = await inChoiceOrder(
-            rec.scope.sessionID,
-            async () => {
-              checkRetryActive()
-              // Any retry still held belongs to the interrupt's own cleanup, or
-              // to a newer run.
-              if (interrupted()) return undefined
-              if (mixed(draft.sessionID) && !pinned) return mixedOutcome()
-              const old = pendingRetries.get(rec.key)
-              pendingRetries.delete(rec.key)
-              if (old) await releaseRetry(old)
-              checkRetryActive()
-              if (interrupted()) return undefined
-              if (mixed(draft.sessionID)) return mixedOutcome()
-              let decision: SessionRetryDecision = hostDecision
-              let reason: RetryReason
-              let rerouteFrom: PendingRetry['rerouteFrom']
-              let next: PendingRetry['next']
-              let wake: PendingRetry['wake']
-              // A chooser result is not a local reply until the HTTP hook has answered.
-              const local = rec.status === undefined ? undefined : rec.local
-              if (!local && (rec.accountId === undefined || !attempt)) {
-                decision = { retry: false }
-                reason = 'no-account'
-              } else if (
-                rec.outputStarted ||
-                (pinned && rec.accountId !== outputAccount)
-              ) {
-                // Only the guarded same-account path may continue partial output.
-                decision = { retry: false }
-                reason = 'output-started'
-              } else if (vetoed()) {
-                // Refusals formatted by the adapter carry policy on the attributed attempt,
-                // not in message wording or a session-wide flag.
-                decision = { retry: false }
-                reason = 'adapter-veto'
-              } else {
-                if (rec.limit || local) {
-                  // The account that showed the reply is used up and this
-                  // continuation has shown nothing, so another account may go
-                  // on with it. The host continues in a new assistant message.
-                  const released =
-                    pinned && rec.limit?.signal.exhausted === true
-                  if (released) releaseOutputRoute(rec.key, rec.request)
-                  const refused =
-                    rec.limit && rec.accountId !== undefined
-                      ? { accountId: rec.accountId, limit: rec.limit.signal }
-                      : undefined
-                  const hostReason = local
-                    ? 'local-limit-host-decides'
-                    : 'host-decides-last-account'
-                  // Ask before the next request so the host can skip its wait
-                  // when an eligible account is ready. An account that just
-                  // refused still needs the host's delay or an explicit hold.
-                  let choice: Awaited<ReturnType<typeof adapter.chooseAccount>>
-                  const input: ChooseAccountInput = {
-                    ...rec.scope,
-                    signal: abort.signal,
-                    phase: 'retry',
-                    ...exclusions(rec.request),
-                    hostAttempt: draft.attempt,
-                    ...(local
-                      ? { localLimit: local }
-                      : {
-                          previousAccountId: refused?.accountId,
-                          rerouteFrom: refused,
-                        }),
-                    ...(outputAccount === undefined || released
-                      ? {}
-                      : { pinnedAccountId: outputAccount }),
-                  }
-                  try {
-                    choice = await trackAdapterWork(() =>
-                      adapter.chooseAccount(input),
-                    )
-                  } catch (error) {
-                    if (disposal) checkRetryActive()
-                    // Treated as no other account: the host's own decision
-                    // stands, and the next attempt asks the adapter again.
-                    warn(
-                      local
-                        ? 'opencode2 auth chooseAccount threw after a local rate limit reply; the host decides the retry'
-                        : 'opencode2 auth chooseAccount threw while the retry hook looked for another account; the host decides the retry',
-                      {
-                        sessionID: rec.scope.sessionID,
-                        error: describe(error),
-                      },
-                    )
-                  }
-                  if (disposal) checkRetryActive()
-                  const chosenAccount =
-                    typeof choice === 'string'
-                      ? choice
-                      : !local &&
-                          choice &&
-                          typeof choice === 'object' &&
-                          'hold' in choice
-                        ? rec.accountId
-                        : undefined
-                  if (rejectsExcluded(chosenAccount, input, rec.request)) {
-                    if (chosenAccount !== undefined)
-                      await releaseChoice({ accountId: chosenAccount, input })
-                    choice = undefined
-                  }
-                  const hold =
-                    !local &&
-                    choice &&
-                    typeof choice === 'object' &&
-                    'hold' in choice
-                      ? choice.hold
-                      : undefined
-                  const wait =
-                    choice &&
-                    typeof choice === 'object' &&
-                    'waitThenReselect' in choice
-                      ? choice.waitThenReselect
-                      : undefined
-                  const disposition =
-                    choice &&
-                    typeof choice === 'object' &&
-                    'hostRetry' in choice
-                      ? choice.hostRetry
-                      : undefined
-                  const accountId =
-                    typeof choice === 'string'
-                      ? choice
-                      : hold
-                        ? rec.accountId
-                        : undefined
-                  if (accountId !== undefined) next = { accountId, input }
-                  try {
-                    checkRetryActive()
-                  } catch (error) {
-                    // A selection revoked while the adapter was choosing cannot be used.
-                    if (next) await releaseChoice(next)
-                    throw error
-                  }
-                  if (interrupted()) {
-                    if (next) await releaseChoice(next)
-                    return undefined
-                  }
-                  // A foreign transport may have arrived while choosing. Do not
-                  // publish or retain a retry choice for an unidentified call.
-                  if (mixed(draft.sessionID)) {
-                    if (next) await releaseChoice(next)
-                    return mixedOutcome()
-                  }
-                  if (vetoed() || disposition === 'veto') {
-                    if (next) await releaseChoice(next)
-                    next = undefined
-                    checkRetryActive()
-                    if (mixed(draft.sessionID)) return mixedOutcome()
-                    rec.hostRetry = 'veto'
-                    decision = { retry: false }
-                    reason = 'adapter-veto'
-                  } else if (!(remainingHostRetries(draft.attempt) >= 1)) {
-                    if (next) await releaseChoice(next)
-                    next = undefined
-                    if (pinned) decision = { retry: false }
-                    reason = pinned ? 'output-started' : hostReason
-                  } else if (
-                    wait &&
-                    Number.isFinite(wait.delayMs) &&
-                    wait.delayMs >= 0 &&
-                    wait.delayMs <=
-                      (local && wait.kind === 'terminal'
-                        ? MAX_TERMINAL_HOLD_MS
-                        : MAX_RETRY_HOLD_MS)
-                  ) {
-                    // Only the failed attempt's context is kept. No next choice
-                    // exists to dispatch or release when the host wakes or cancels.
-                    decision = { retry: true, delay: Math.ceil(wait.delayMs) }
-                    reason = 'wait-then-reselect'
-                  } else if (
-                    hold &&
-                    Number.isFinite(hold.delayMs) &&
-                    hold.delayMs >= 0 &&
-                    hold.delayMs <=
-                      (hold.kind === 'terminal'
-                        ? MAX_TERMINAL_HOLD_MS
-                        : MAX_RETRY_HOLD_MS)
-                  ) {
-                    // A recognised account limit can be recoverable even when
-                    // the host treats its provider error as final.
-                    decision = {
-                      retry: true,
-                      delay: Math.ceil(hold.delayMs),
-                    }
-                    if (hold.target !== undefined) {
-                      wake = {
-                        target: hold.target,
-                        ...(hold.checkpoint === undefined
-                          ? {}
-                          : { checkpoint: hold.checkpoint }),
-                        ...(hold.kind === undefined ? {} : { kind: hold.kind }),
-                      }
-                    }
-                    reason = 'hold'
-                  } else if (
-                    pinned &&
-                    !released &&
-                    (hold || accountId !== outputAccount || !hostDecision.retry)
-                  ) {
-                    decision = { retry: false }
-                    reason = 'output-started'
-                  } else if (
-                    !hold &&
-                    accountId !== undefined &&
-                    accountId !== rec.accountId
-                  ) {
-                    rec.rerouted = true
-                    if (refused) {
-                      rec.request.excluded.add(refused.accountId)
-                      rerouteFrom = refused
-                    }
-                    // The next attempt takes this choice rather than asking
-                    // again, so an account limited between here and the host's
-                    // retry costs one refused send, which this hook judges
-                    // again, rather than a `no-account` refusal.
-                    // No delay: the next attempt goes to another account, and the
-                    // host would otherwise wait out the refused account's backoff,
-                    // or not retry at all for errors it deems final.
-                    decision = { retry: true, delay: 0 }
-                    reason = 'reroute'
-                  } else {
-                    if (hold && next) {
-                      await releaseChoice(next)
-                      next = undefined
-                    }
-                    // A refused account can serve after the host's wait.
-                    // Without a choice, the next request chooses afresh.
-                    reason = hostReason
-                  }
-                } else {
-                  reason = 'host-decides'
+          const retryOutcome = await inChoiceOrder(rec.key, async () => {
+            checkRetryActive()
+            // Any retry still held belongs to the interrupt's own cleanup, or
+            // to a newer run.
+            if (interrupted()) return undefined
+            if (mixed(draft.sessionID) && !pinned) return mixedOutcome()
+            const old = pendingRetries.get(rec.key)
+            pendingRetries.delete(rec.key)
+            if (old) await releaseRetry(old)
+            checkRetryActive()
+            if (interrupted()) return undefined
+            if (mixed(draft.sessionID)) return mixedOutcome()
+            let decision: SessionRetryDecision = hostDecision
+            let reason: RetryReason
+            let rerouteFrom: PendingRetry['rerouteFrom']
+            let next: PendingRetry['next']
+            let wake: PendingRetry['wake']
+            // A chooser result is not a local reply until the HTTP hook has answered.
+            const local = rec.status === undefined ? undefined : rec.local
+            if (!local && (rec.accountId === undefined || !attempt)) {
+              decision = { retry: false }
+              reason = 'no-account'
+            } else if (
+              rec.outputStarted ||
+              (pinned && rec.accountId !== outputAccount)
+            ) {
+              // Only the guarded same-account path may continue partial output.
+              decision = { retry: false }
+              reason = 'output-started'
+            } else if (vetoed()) {
+              // Refusals formatted by the adapter carry policy on the attributed attempt,
+              // not in message wording or a session-wide flag.
+              decision = { retry: false }
+              reason = 'adapter-veto'
+            } else {
+              if (rec.limit || local) {
+                // The account that showed the reply is used up and this
+                // continuation has shown nothing, so another account may go
+                // on with it. The host continues in a new assistant message.
+                const released = pinned && rec.limit?.signal.exhausted === true
+                if (released) releaseOutputRoute(rec.key, rec.request)
+                const refused =
+                  rec.limit && rec.accountId !== undefined
+                    ? { accountId: rec.accountId, limit: rec.limit.signal }
+                    : undefined
+                const hostReason = local
+                  ? 'local-limit-host-decides'
+                  : 'host-decides-last-account'
+                // Ask before the next request so the host can skip its wait
+                // when an eligible account is ready. An account that just
+                // refused still needs the host's delay or an explicit hold.
+                let choice: Awaited<ReturnType<typeof adapter.chooseAccount>>
+                const input: ChooseAccountInput = {
+                  ...rec.scope,
+                  signal: abort.signal,
+                  phase: 'retry',
+                  ...exclusions(rec.request),
+                  hostAttempt: draft.attempt,
+                  ...(local
+                    ? { localLimit: local }
+                    : {
+                        previousAccountId: refused?.accountId,
+                        rerouteFrom: refused,
+                      }),
+                  ...(outputAccount === undefined || released
+                    ? {}
+                    : { pinnedAccountId: outputAccount }),
                 }
+                try {
+                  choice = await trackAdapterWork(() =>
+                    adapter.chooseAccount(input),
+                  )
+                } catch (error) {
+                  if (disposal) checkRetryActive()
+                  // Treated as no other account: the host's own decision
+                  // stands, and the next attempt asks the adapter again.
+                  warn(
+                    local
+                      ? 'opencode2 auth chooseAccount threw after a local rate limit reply; the host decides the retry'
+                      : 'opencode2 auth chooseAccount threw while the retry hook looked for another account; the host decides the retry',
+                    {
+                      sessionID: rec.scope.sessionID,
+                      error: describe(error),
+                    },
+                  )
+                }
+                if (disposal) checkRetryActive()
+                const chosenAccount =
+                  typeof choice === 'string'
+                    ? choice
+                    : !local &&
+                        choice &&
+                        typeof choice === 'object' &&
+                        'hold' in choice
+                      ? rec.accountId
+                      : undefined
+                if (rejectsExcluded(chosenAccount, input, rec.request)) {
+                  if (chosenAccount !== undefined)
+                    await releaseChoice({ accountId: chosenAccount, input })
+                  choice = undefined
+                }
+                const hold =
+                  !local &&
+                  choice &&
+                  typeof choice === 'object' &&
+                  'hold' in choice
+                    ? choice.hold
+                    : undefined
+                const wait =
+                  choice &&
+                  typeof choice === 'object' &&
+                  'waitThenReselect' in choice
+                    ? choice.waitThenReselect
+                    : undefined
+                const disposition =
+                  choice && typeof choice === 'object' && 'hostRetry' in choice
+                    ? choice.hostRetry
+                    : undefined
+                const accountId =
+                  typeof choice === 'string'
+                    ? choice
+                    : hold
+                      ? rec.accountId
+                      : undefined
+                if (accountId !== undefined) next = { accountId, input }
+                try {
+                  checkRetryActive()
+                } catch (error) {
+                  // A selection revoked while the adapter was choosing cannot be used.
+                  if (next) await releaseChoice(next)
+                  throw error
+                }
+                if (interrupted()) {
+                  if (next) await releaseChoice(next)
+                  return undefined
+                }
+                // A foreign transport may have arrived while choosing. Do not
+                // publish or retain a retry choice for an unidentified call.
+                if (mixed(draft.sessionID)) {
+                  if (next) await releaseChoice(next)
+                  return mixedOutcome()
+                }
+                if (vetoed() || disposition === 'veto') {
+                  if (next) await releaseChoice(next)
+                  next = undefined
+                  checkRetryActive()
+                  if (mixed(draft.sessionID)) return mixedOutcome()
+                  rec.hostRetry = 'veto'
+                  decision = { retry: false }
+                  reason = 'adapter-veto'
+                } else if (!(remainingHostRetries(draft.attempt) >= 1)) {
+                  if (next) await releaseChoice(next)
+                  next = undefined
+                  if (pinned) decision = { retry: false }
+                  reason = pinned ? 'output-started' : hostReason
+                } else if (
+                  wait &&
+                  Number.isFinite(wait.delayMs) &&
+                  wait.delayMs >= 0 &&
+                  wait.delayMs <=
+                    (local && wait.kind === 'terminal'
+                      ? MAX_TERMINAL_HOLD_MS
+                      : MAX_RETRY_HOLD_MS)
+                ) {
+                  // Only the failed attempt's context is kept. No next choice
+                  // exists to dispatch or release when the host wakes or cancels.
+                  decision = { retry: true, delay: Math.ceil(wait.delayMs) }
+                  reason = 'wait-then-reselect'
+                } else if (
+                  hold &&
+                  Number.isFinite(hold.delayMs) &&
+                  hold.delayMs >= 0 &&
+                  hold.delayMs <=
+                    (hold.kind === 'terminal'
+                      ? MAX_TERMINAL_HOLD_MS
+                      : MAX_RETRY_HOLD_MS)
+                ) {
+                  // A recognised account limit can be recoverable even when
+                  // the host treats its provider error as final.
+                  decision = {
+                    retry: true,
+                    delay: Math.ceil(hold.delayMs),
+                  }
+                  if (hold.target !== undefined) {
+                    wake = {
+                      target: hold.target,
+                      ...(hold.checkpoint === undefined
+                        ? {}
+                        : { checkpoint: hold.checkpoint }),
+                      ...(hold.kind === undefined ? {} : { kind: hold.kind }),
+                    }
+                  }
+                  reason = 'hold'
+                } else if (
+                  pinned &&
+                  !released &&
+                  (hold || accountId !== outputAccount || !hostDecision.retry)
+                ) {
+                  decision = { retry: false }
+                  reason = 'output-started'
+                } else if (
+                  !hold &&
+                  accountId !== undefined &&
+                  accountId !== rec.accountId
+                ) {
+                  rec.rerouted = true
+                  if (refused) {
+                    rec.request.excluded.add(refused.accountId)
+                    rerouteFrom = refused
+                  }
+                  // The next attempt takes this choice rather than asking
+                  // again, so an account limited between here and the host's
+                  // retry costs one refused send, which this hook judges
+                  // again, rather than a `no-account` refusal.
+                  // No delay: the next attempt goes to another account, and the
+                  // host would otherwise wait out the refused account's backoff,
+                  // or not retry at all for errors it deems final.
+                  decision = { retry: true, delay: 0 }
+                  reason = 'reroute'
+                } else {
+                  if (hold && next) {
+                    await releaseChoice(next)
+                    next = undefined
+                  }
+                  // A refused account can serve after the host's wait.
+                  // Without a choice, the next request chooses afresh.
+                  reason = hostReason
+                }
+              } else {
+                reason = 'host-decides'
               }
-              if (disposal) checkRetryActive()
-              // The user can also stop the run while an unused choice is released.
-              if (interrupted()) {
-                if (next) await releaseChoice(next)
-                return undefined
-              }
-              draft.decision = decision
-              // The host's retry runs `model.request` again for this attempt's
-              // session and kind; that next attempt, and no other attempt of the
-              // session, is told what this one ended with.
-              if (
-                decision.retry &&
-                (rec.accountId !== undefined || local) &&
-                attempts.has(rec.id)
-              ) {
-                pendingRetries.set(rec.key, {
-                  request: rec.request,
-                  attemptId: rec.id,
-                  sessionID: rec.scope.sessionID,
-                  order: ++retryOrder,
-                  accountId: rec.accountId,
-                  ...(reason === 'host-decides' &&
-                  draft.error.type === 'provider.transport' &&
-                  fallbackGuards.get(rec.key)?.httpAttemptId === rec.id
-                    ? { reuseFallbackAccount: true }
-                    : {}),
-                  ...(rerouteFrom === undefined ? {} : { rerouteFrom }),
-                  ...(next === undefined ? {} : { next }),
-                  ...(wake === undefined ? {} : { wake }),
-                })
-              } else if (next) {
-                // Only the computed decision is final here: an incoming veto may
-                // have been overridden by a reroute to another account.
-                await releaseChoice(next)
-              }
-              if (!decision.retry) retireRequest(rec.request)
-              return { decision, reason }
-            },
-          )
+            }
+            if (disposal) checkRetryActive()
+            // The user can also stop the run while an unused choice is released.
+            if (interrupted()) {
+              if (next) await releaseChoice(next)
+              return undefined
+            }
+            draft.decision = decision
+            // The host's retry runs `model.request` again for this attempt's
+            // session and kind; that next attempt, and no other attempt of the
+            // session, is told what this one ended with.
+            if (
+              decision.retry &&
+              (rec.accountId !== undefined || local) &&
+              attempts.has(rec.id)
+            ) {
+              pendingRetries.set(rec.key, {
+                request: rec.request,
+                attemptId: rec.id,
+                sessionID: rec.scope.sessionID,
+                order: ++retryOrder,
+                accountId: rec.accountId,
+                ...(reason === 'host-decides' &&
+                draft.error.type === 'provider.transport' &&
+                fallbackGuards.get(rec.key)?.httpAttemptId === rec.id
+                  ? { reuseFallbackAccount: true }
+                  : {}),
+                ...(rerouteFrom === undefined ? {} : { rerouteFrom }),
+                ...(next === undefined ? {} : { next }),
+                ...(wake === undefined ? {} : { wake }),
+              })
+            } else if (next) {
+              // Only the computed decision is final here: an incoming veto may
+              // have been overridden by a reroute to another account.
+              await releaseChoice(next)
+            }
+            if (!decision.retry) retireRequest(rec.request)
+            return { decision, reason }
+          })
           checkRetryActive()
           if (!retryOutcome) {
             draft.decision = { retry: false }
@@ -2474,20 +2513,26 @@ async function installAuth<Q, A>(
       if (selections) selections.interruptGeneration++
       clearFallbackGuards(sessionID)
     }
-    void inChoiceOrder(sessionID, async () => {
-      for (const [key, pending] of pendingRetries) {
-        if (disposal) return
+    // Only retries published before this event belong to it, and all of those
+    // are in the map now: a hook call still running publishes with a later
+    // order. Each kind's queue checks again, since work ahead of the release
+    // can consume or replace the retry.
+    for (const [key, { sessionID: owner }] of pendingRetries) {
+      if (owner !== sessionID) continue
+      void inChoiceOrder(key, async () => {
+        const pending = pendingRetries.get(key)
         if (
-          pending.sessionID === sessionID &&
-          pending.order < observedOrder &&
-          (userInterrupted || !pending.request.outputRoute)
-        ) {
-          pendingRetries.delete(key)
-          retireRequest(pending.request)
-          await releaseRetry(pending)
-        }
-      }
-    })
+          disposal ||
+          !pending ||
+          pending.order >= observedOrder ||
+          (!userInterrupted && pending.request.outputRoute)
+        )
+          return
+        pendingRetries.delete(key)
+        retireRequest(pending.request)
+        await releaseRetry(pending)
+      })
+    }
   }
 
   const events = ctx.event

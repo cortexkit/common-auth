@@ -375,6 +375,8 @@ async function runScenario(
     gateOnPlaceholder?: boolean
     singularPackage?: boolean
     holdDelayMs?: number
+    /** Keep the main request's retry waiting until a title was answered. */
+    titleDuringRetry?: boolean
     /**
      * Leave the provider without a configured key and sign in with the test
      * plugin's vault method through `opencode auth login` before the turns;
@@ -399,6 +401,9 @@ async function runScenario(
     ...(options.holdDelayMs === undefined
       ? {}
       : { COMMON_AUTH_E2E_HOLD_DELAY_MS: String(options.holdDelayMs) }),
+    ...(options.titleDuringRetry
+      ? { COMMON_AUTH_E2E_TITLE_DURING_RETRY: '1' }
+      : {}),
     ...(options.markFrames ? { COMMON_AUTH_E2E_MARK_FRAMES: '1' } : {}),
     ...(options.receiptOnWire ? { COMMON_AUTH_E2E_RECEIPT_ON_WIRE: '1' } : {}),
     ...(options.gateOnPlaceholder
@@ -1037,6 +1042,27 @@ describe.skipIf(!ENABLED)('OpenCode 2 placement contract', () => {
         ),
       ).toHaveLength(1)
       expect(result.stdout[0]).toContain('-A')
+    })
+  }, 180_000)
+
+  test('a title is answered while the refused main request waits for an account', async () => {
+    const result = await runScenario(
+      'http',
+      [{ account: 'A', reject: 'usage-limit' }],
+      { titleDuringRetry: true },
+    )
+    verify(result, () => {
+      expect(result.exits).toEqual([0])
+      expectRecipeFired(result)
+      expect(pick(result.wire, 'kind', 'identity', 'rejected')).toEqual([
+        'primary:A:usage-limit',
+        'title:B:',
+        'primary:B:',
+      ])
+      expect(pick(events(result.plugin, 'retry'), 'kind', 'reason')).toEqual([
+        'primary:reroute',
+      ])
+      expect(result.stdout[0]).toContain('-B')
     })
   }, 180_000)
 

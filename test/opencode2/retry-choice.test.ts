@@ -316,7 +316,7 @@ describe('committed retry choice', () => {
     expect(s.drops).toHaveLength(1)
   })
 
-  test('forgetting queues release before a different kind reuses the session', async () => {
+  test('forgetting queues release before the same kind reuses the session, and no other kind waits for it', async () => {
     const s = await setup()
     s.answer('B')
     await s.retry()
@@ -327,13 +327,15 @@ describe('committed retry choice', () => {
       await release.promise
     })
     s.installation.forgetSession('ses_1')
-    const next = s.request(scopeFor('title'))
+    const next = s.request()
     await Promise.race([entered.promise, next])
-    expect(s.choices).toHaveLength(2)
+    await s.request(scopeFor('title'))
+    expect(s.choices).toHaveLength(3)
+    expect(s.choices[2]).toMatchObject({ kind: 'title', phase: 'request' })
     release.resolve()
     await next
-    expect(s.choices[2]).toMatchObject({ kind: 'title', phase: 'request' })
-    expect(s.choices[2]?.previousAccountId).toBeUndefined()
+    expect(s.choices[3]).toMatchObject({ kind: 'primary', phase: 'request' })
+    expect(s.choices[3]?.previousAccountId).toBeUndefined()
     expect(s.drops).toEqual([{ ...retryInput, accountId: 'B' }])
     await s.installation.dispose()
   })

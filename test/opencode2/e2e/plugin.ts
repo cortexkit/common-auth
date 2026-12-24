@@ -34,6 +34,13 @@ const HOLD_DELAY_MS = Number(process.env.COMMON_AUTH_E2E_HOLD_DELAY_MS)
  */
 const VAULT_METHOD_ID = process.env.COMMON_AUTH_E2E_VAULT_METHOD ?? ''
 const VAULT_REFUSE = process.env.COMMON_AUTH_E2E_VAULT_REFUSE ?? ''
+/**
+ * Set by the test to keep the main request's retry waiting for an account
+ * until a title was sent and answered. The title starts only once that wait
+ * has begun, so it can't slip out before it.
+ */
+const TITLE_DURING_RETRY =
+  process.env.COMMON_AUTH_E2E_TITLE_DURING_RETRY === '1'
 const MARK = 'common-auth-e2e'
 const ACCOUNTS: Record<string, { token: string; id: string }> = {
   A: { token: 'tok-A', id: 'acct-A' },
@@ -101,6 +108,18 @@ export default {
         },
       })
     }
+    const retryWaits = Promise.withResolvers<void>()
+    const titleAnswered = Promise.withResolvers<void>()
+    if (TITLE_DURING_RETRY) {
+      // Registered before the installer, so its own hook runs after this wait.
+      await ctx.session.hook(
+        'model.request',
+        async (draft) => {
+          if (draft.kind === 'title') await retryWaits.promise
+        },
+        { providerID: 'openai' },
+      )
+    }
     // Registered before the installer, so they run before its transport
     // hooks: they record the attempt mark the host carried from
     // model.request onto the request and the handshake.
@@ -133,7 +152,11 @@ export default {
       ctx,
       {
         providerID: 'openai',
-        chooseAccount(input) {
+        async chooseAccount(input) {
+          if (TITLE_DURING_RETRY && input.phase === 'retry') {
+            retryWaits.resolve()
+            await titleAnswered.promise
+          }
           if (
             input.phase === 'retry' &&
             input.rerouteFrom &&
@@ -214,6 +237,7 @@ export default {
             outputStarted: outcome.outputStarted,
             error: outcome.error?.reason,
           })
+          if (attempt.kind === 'title') titleAnswered.resolve()
         },
         ...(MARK_FRAMES
           ? {
