@@ -600,6 +600,8 @@ export interface OpenCode2AuthAdapter<
    * No choice was committed through chooseAccount; unused recovery state is
    * released through dropSameAccountRetry instead of dropChoice.
    * Errors are logged and treated as declining the retry.
+   * `AccountLimitError` with an `exhausted` limit is the exception for a reply
+   * already shown: it continues with the account that chooseAccount then names.
    * After output it also gates a host-approved continuation when the attributed
    * HTTP body reader failed or a WebSocket response stopped after output without
    * a terminal frame, no limit or veto exists, ownership is unmixed and

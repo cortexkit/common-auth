@@ -1981,17 +1981,52 @@ async function installAuth<Q, A>(
                     : {}),
                 }
                 let result: SameAccountRetryResult | undefined
+                let usedUp: LimitSignal | undefined
                 try {
                   result = await trackAdapterWork(() => retrySameAccount(input))
                 } catch (error) {
                   if (disposal) checkRetryActive()
-                  warn(
-                    'opencode2 auth retrySameAccount threw; recovery declined',
-                    {
-                      sessionID: draft.sessionID,
-                      error: describe(error),
-                    },
+                  if (
+                    (afterOutput || pinned) &&
+                    error instanceof AccountLimitError &&
+                    error.limit.exhausted
                   )
+                    usedUp = error.limit
+                  else
+                    warn(
+                      'opencode2 auth retrySameAccount threw; recovery declined',
+                      {
+                        sessionID: draft.sessionID,
+                        error: describe(error),
+                      },
+                    )
+                }
+                if (usedUp) {
+                  checkRetryActive()
+                  if (!active()) return false
+                  // The shown reply goes on, but its account is used up: the
+                  // continuation chooses another one when it is sent.
+                  const old = pendingRetries.get(rec.key)
+                  pendingRetries.delete(rec.key)
+                  if (old) await releaseRetry(old)
+                  checkRetryActive()
+                  if (!active()) return false
+                  releaseOutputRoute(rec.key, rec.request)
+                  rec.request.excluded.add(accountId)
+                  rec.rerouted = true
+                  rec.judged = true
+                  pendingRetries.set(rec.key, {
+                    request: rec.request,
+                    attemptId: rec.id,
+                    sessionID: rec.scope.sessionID,
+                    order: ++retryOrder,
+                    accountId,
+                    rerouteFrom: { accountId, limit: usedUp },
+                  })
+                  draft.decision = afterOutput
+                    ? hostDecision
+                    : { retry: true, delay: 0 }
+                  return 'reroute'
                 }
                 if (disposal) checkRetryActive()
                 if (!result) {
@@ -2050,7 +2085,12 @@ async function installAuth<Q, A>(
                 accountId: rec.accountId,
                 kind: rec.scope.kind,
                 attempt: draft.attempt,
-                reason: afterOutput ? 'continue-same-account' : 'same-account',
+                reason:
+                  retried === 'reroute'
+                    ? 'reroute'
+                    : afterOutput
+                      ? 'continue-same-account'
+                      : 'same-account',
                 hostDecision,
                 decision: draft.decision,
                 handle: rec.attempt,

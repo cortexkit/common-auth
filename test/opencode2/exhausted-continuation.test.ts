@@ -226,6 +226,29 @@ for (const transport of ['http', 'ws'] as const) {
     }
   })
 
+  test(`a cut reply whose recovery finds the account used up goes on with another one (${transport})`, async () => {
+    const t = await continuing(transport, true)
+    try {
+      await t.cut(t.continuation)
+      t.adapter.retrySameAccount = () => {
+        throw new AccountLimitError('used up', {
+          reason: 'used-up',
+          exhausted: true,
+        })
+      }
+      expect(await t.lost(3)).toEqual({ retry: true, delay: 37 })
+      expect(t.retries.at(-1)?.reason).toBe('reroute')
+      expect((await t.send()).account).toBe('B')
+      expect(t.choices.at(-1)).toMatchObject({
+        phase: 'request',
+        rerouteFrom: { accountId: 'A', limit: { exhausted: true } },
+      })
+      expect(t.choices.at(-1)).not.toHaveProperty('pinnedAccountId')
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
   test(`the request fails once every account is used up (${transport})`, async () => {
     const t = await knownUsedUp(true, ['A', 'B'])
     try {
