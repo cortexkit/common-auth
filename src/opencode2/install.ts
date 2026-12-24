@@ -637,6 +637,10 @@ async function installAuth<Q, A>(
     if (error) rec.endError = error
     // An error status can end before retry runs, and a limit may have arrived
     // on an earlier event. Neither is a successful logical request.
+    // Only the exclusions end here, not the pin to the account whose output was
+    // shown: the host can cancel a body it stopped waiting for, or read one that
+    // closed empty, and then retry the same request. A new prompt starts a new
+    // request without the pin.
     if (
       fallbackGuards.get(rec.key)?.request !== rec.request &&
       (!rec.fallbackHandoff || rec.fallbackHandoff.httpAttemptId === rec.id) &&
@@ -645,7 +649,7 @@ async function installAuth<Q, A>(
           !rec.limit &&
           (rec.status === undefined || rec.status < 400)))
     )
-      retireRequest(rec.request)
+      rec.request.excluded.clear()
     rec.endOrder = ++attemptOrder
     // Mark the attempt before calling the adapter, which may reenter disposal.
     const { promise, resolve } = Promise.withResolvers<void>()
