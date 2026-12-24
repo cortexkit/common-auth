@@ -173,6 +173,12 @@ export type RoutingRefusal = {
       | 'account_selection_final'
       | 'concurrency_full'
     routingCode?: string
+    /**
+     * The limit behind `account_limit_exhausted`, as routing names it:
+     * `credit` for a used-up balance, `five_hour`, `seven_day` or
+     * `seven_day_model`. Treat a name you don't know as some limit.
+     */
+    limitWindow?: string
     reason?: string
     retryAfterSecs?: number
     resetsAtMs?: number
@@ -779,8 +785,10 @@ function refusalFor(value: unknown): RoutingRefusal | undefined {
     return undefined
   }
   const refused: RoutingRefusal['refused'] = { code }
-  const { routing_code: routingCode, reason } = value
+  const { routing_code: routingCode, limit_window: window, reason } = value
   if (isRoutingCode(routingCode)) refused.routingCode = routingCode
+  if (code === 'account_limit_exhausted' && isRoutingCode(window))
+    refused.limitWindow = window
   if (isRoutingCode(reason)) refused.reason = reason
   const retryAfterSecs = value.retry_after_secs
   if (

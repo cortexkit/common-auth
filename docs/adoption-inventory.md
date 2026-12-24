@@ -2042,12 +2042,15 @@ until the user signs in. Use `askRoutingUntilCapacity` when the caller can
 wait and re-ask on a capacity refusal.
 
 **Opt-in refusals.** With `refusals: true`, a routing answer of
-`{ refused: { code, routing_code?, reason?, retry_after_secs?, resets_at_ms? } }` returns
-`{ refused: { code, routingCode?, reason?, retryAfterSecs?, resetsAtMs? } }`. The code must
+`{ refused: { code, routing_code?, limit_window?, reason?, retry_after_secs?, resets_at_ms? } }`
+returns `{ refused: { code, routingCode?, limitWindow?, reason?, retryAfterSecs?, resetsAtMs? } }`. The code must
 be exactly `account_limit_exhausted`, `account_selection_refused`,
 `account_selection_final` or `concurrency_full`. A missing or unknown code or a non-object `refused`
 yields `undefined`, as does any refusal when the caller has not opted in.
-Optional members are copied only when valid: `routing_code` and `reason` must match
+`limitWindow` comes only with `account_limit_exhausted` and names the limit as routing
+does: `credit` (a used-up balance), `five_hour`, `seven_day`, `seven_day_model` or a
+newer name, which means some limit.
+Optional members are copied only when valid: `routing_code`, `limit_window` and `reason` must match
 `^[a-z0-9._-]{1,64}$`, `retry_after_secs` must be finite and non-negative, and
 `resets_at_ms` must be a positive safe integer. An invalid optional member is
 dropped without losing the refusal, except that `concurrency_full` requires a

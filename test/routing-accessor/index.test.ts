@@ -569,6 +569,8 @@ describe('askRouting', () => {
   test.each([
     ['routing_code', 'routingCode', 'quota.daily-1_exhausted'],
     ['routing_code', 'routingCode', 'a'.repeat(64)],
+    ['limit_window', 'limitWindow', 'credit'],
+    ['limit_window', 'limitWindow', 'a_newer.name'],
     ['retry_after_secs', 'retryAfterSecs', 0],
     ['retry_after_secs', 'retryAfterSecs', 1.5],
     ['resets_at_ms', 'resetsAtMs', 1],
@@ -589,6 +591,15 @@ describe('askRouting', () => {
     },
   )
 
+  test('names a limit only for a refusal that is about one', async () => {
+    answerWith({
+      refused: { code: 'account_selection_final', limit_window: 'credit' },
+    })
+    expect(await askRouting({ ...input, refusals: true })).toStrictEqual({
+      refused: { code: 'account_selection_final' },
+    })
+  })
+
   const invalidOptionalMembers = [
     ...[
       undefined,
@@ -601,7 +612,10 @@ describe('askRouting', () => {
       'trailing\n',
       'a'.repeat(65),
     ].flatMap((value) =>
-      (['routing_code', 'reason'] as const).map((wire) => ({ wire, value })),
+      (['routing_code', 'limit_window', 'reason'] as const).map((wire) => ({
+        wire,
+        value,
+      })),
     ),
     ...[undefined, null, '1', -1, NaN, Infinity, -Infinity].map((value) => ({
       wire: 'retry_after_secs' as const,
@@ -625,8 +639,9 @@ describe('askRouting', () => {
     async ({ wire, value }) => {
       answerWith({
         refused: {
-          code: 'account_selection_refused',
+          code: 'account_limit_exhausted',
           routing_code: 'quota.daily',
+          limit_window: 'five_hour',
           reason: 'quota_exhausted',
           retry_after_secs: 2.5,
           resets_at_ms: 1234,
@@ -635,19 +650,21 @@ describe('askRouting', () => {
       })
       const validMembers: Record<string, unknown> = {
         routingCode: 'quota.daily',
+        limitWindow: 'five_hour',
         reason: 'quota_exhausted',
         retryAfterSecs: 2.5,
         resetsAtMs: 1234,
       }
       const localName = {
         routing_code: 'routingCode',
+        limit_window: 'limitWindow',
         reason: 'reason',
         retry_after_secs: 'retryAfterSecs',
         resets_at_ms: 'resetsAtMs',
       }
       delete validMembers[localName[wire]]
       expect(await askRouting({ ...input, refusals: true })).toEqual({
-        refused: { code: 'account_selection_refused', ...validMembers },
+        refused: { code: 'account_limit_exhausted', ...validMembers },
       })
     },
   )
