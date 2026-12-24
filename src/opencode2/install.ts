@@ -922,6 +922,7 @@ async function installAuth<Q, A>(
           ...exclusions(request),
           ...(previousAccountId === undefined ? {} : { previousAccountId }),
           ...(retried?.rerouteFrom ? { rerouteFrom: retried.rerouteFrom } : {}),
+          ...(outputRoute ? { pinnedAccountId: outputRoute.accountId } : {}),
           ...(wake === undefined
             ? {}
             : { wake, hostAttempt: next?.input.hostAttempt }),
@@ -2022,6 +2023,9 @@ async function installAuth<Q, A>(
                           previousAccountId: refused?.accountId,
                           rerouteFrom: refused,
                         }),
+                    ...(outputAccount === undefined
+                      ? {}
+                      : { pinnedAccountId: outputAccount }),
                   }
                   try {
                     choice = await trackAdapterWork(() =>

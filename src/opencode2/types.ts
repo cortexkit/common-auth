@@ -110,6 +110,12 @@ export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
     readonly accountId: string
     readonly limit: LimitSignal
   }
+  /**
+   * Set while the request continues a reply whose output was already shown: the
+   * account that showed it. Any other answer is released and ends the turn, so
+   * the adapter need not wait or ask for another account.
+   */
+  readonly pinnedAccountId?: string
   /** Set in phase `retry` after a local 429, without a previous or refused account. */
   readonly localLimit?: RequestRateLimit['rateLimited']
 }

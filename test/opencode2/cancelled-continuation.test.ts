@@ -188,6 +188,10 @@ for (const gated of [true, false]) {
               delay: 37,
             })
             expect((await t.http()).headers.get('x-account')).toBe('A')
+            expect(t.choices[0]).not.toHaveProperty('pinnedAccountId')
+            expect(t.choices.slice(1).length).toBeGreaterThan(0)
+            for (const choice of t.choices.slice(1))
+              expect(choice).toMatchObject({ pinnedAccountId: 'A' })
             expect(t.dropChoice).not.toHaveBeenCalled()
           } finally {
             await t.auth.dispose()
@@ -244,6 +248,7 @@ for (const gated of [true, false]) {
             t.plan.limited.add('A')
             t.plan.next = 'B'
             expect((await t.http()).headers.get('x-account')).toBe('B')
+            expect(t.choices.at(-1)).not.toHaveProperty('pinnedAccountId')
             expect(t.dropChoice).not.toHaveBeenCalled()
             expect(t.dropSameAccountRetry).not.toHaveBeenCalled()
           } finally {
