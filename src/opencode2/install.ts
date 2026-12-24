@@ -137,6 +137,8 @@ interface AttemptRecord<A> {
    * many times, so new output permits one more continuation.
    */
   continuesRead?: boolean
+  /** The provider sent the reply's terminal event. */
+  complete?: boolean
   /** Set when the attempt ended; settles once `onAttemptEnd` has. */
   ended?: Promise<void>
   /** Why the attempt ended without completing, when it did. */
@@ -208,7 +210,7 @@ function isHeadersResult<A>(
  */
 function trackBody(
   source: ReadableStream<Uint8Array>,
-  onEnd: (error?: AttemptError) => void,
+  onEnd: (error?: AttemptError) => boolean | undefined,
 ): ReadableStream<Uint8Array> {
   const reader = source.getReader()
   return new ReadableStream<Uint8Array>({
@@ -217,11 +219,12 @@ function trackBody(
       try {
         chunk = await reader.read()
       } catch (error) {
-        onEnd({
+        const complete = onEnd({
           reason: 'failed',
           message: error instanceof Error ? error.message : String(error),
         })
-        controller.error(error)
+        if (complete) controller.close()
+        else controller.error(error)
         return
       }
       if (chunk.done) {
@@ -1239,7 +1242,10 @@ async function installAuth<Q, A>(
     if (verdict.limit) noteLimit(rec, verdict.limit, transport)
     if (verdict.error !== undefined)
       finish(rec, { reason: 'failed', message: verdict.error })
-    else if (verdict.done) finish(rec)
+    else if (verdict.done) {
+      rec.complete = true
+      finish(rec)
+    }
   }
 
   /** Moves an attempt to the account that answered its response. */
@@ -1539,10 +1545,10 @@ async function installAuth<Q, A>(
             wrappedBody = trackBody(body, (error) => {
               if (disposal) return
               if (error?.reason === 'failed') {
+                // The reply is complete. If the host saw the lost connection,
+                // it would ask for the whole reply again.
+                if (rec.complete) return true
                 rec.readFailed = true
-                // A terminal event already ended this attempt, so the
-                // continued reply is complete and must not be asked for again.
-                if (rec.ended) rec.continuesRead = false
               }
               finish(rec, error)
             })

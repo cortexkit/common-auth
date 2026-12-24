@@ -451,27 +451,66 @@ describe('interrupted HTTP output', () => {
     })
   }
 
-  test('a continuation that is complete before its body breaks is not asked for again', async () => {
-    const t = await setup()
-    const { inspectEvent } = t.adapter
-    t.adapter.inspectEvent = (event) =>
-      JSON.parse(event.data).type === 'done'
-        ? { done: true }
-        : inspectEvent?.(event)
-    try {
-      await t.interrupt((await t.send()).request)
-      expect((await t.retry(2)).decision.retry).toBe(true)
-      await t.interrupt((await t.send()).request, [
-        { type: 'delta' },
-        { type: 'done' },
-      ])
-      expect((await t.retry(3)).decision).toEqual({ retry: false })
-      expect(t.retries.at(-1)?.reason).toBe('output-started')
-      expect(t.retrySameAccount).toHaveBeenCalledTimes(1)
-    } finally {
-      await t.auth.dispose()
-    }
-  })
+  for (const continued of [false, true])
+    test(`a reply that is complete before its body breaks ends normally (continued=${continued})`, async () => {
+      const t = await setup()
+      const { inspectEvent } = t.adapter
+      t.adapter.inspectEvent = (event) =>
+        JSON.parse(event.data).type === 'done'
+          ? { done: true }
+          : inspectEvent?.(event)
+      const events = sse([{ type: 'delta' }, { type: 'done' }])
+      try {
+        if (continued) {
+          await t.interrupt((await t.send()).request)
+          expect((await t.retry(2)).decision.retry).toBe(true)
+        }
+        const { response } = await t.host.fire('http.response', {
+          ...scopeFor(),
+          request: (await t.send()).request,
+          response: new Response(
+            new ReadableStream<Uint8Array>({
+              start: (controller) =>
+                controller.enqueue(new TextEncoder().encode(events)),
+              pull: (controller) => controller.error(new Error('ECONNRESET')),
+            }),
+          ),
+        })
+        // The host sees a finished reply, not a lost connection to retry.
+        expect(await response.text()).toBe(events)
+        expect(t.retries).toHaveLength(continued ? 1 : 0)
+      } finally {
+        await t.auth.dispose()
+      }
+    })
+
+  for (const between of ['before', 'after'] as const)
+    test(`a user stop ${between} the second continuation starts no further one`, async () => {
+      const t = await setup()
+      const stop = () =>
+        t.host.publish('session.execution.interrupted', {
+          sessionID: scopeFor().sessionID,
+          reason: 'user',
+        })
+      try {
+        await t.interrupt((await t.send()).request)
+        expect((await t.retry(2)).decision.retry).toBe(true)
+        await t.interrupt((await t.send()).request)
+        if (between === 'before') await stop()
+        else {
+          expect((await t.retry(3)).decision.retry).toBe(true)
+          await stop()
+        }
+        // The next request is a new prompt, so it chooses freely.
+        t.plan.next = 'B'
+        expect((await t.send()).request.headers.get('x-account')).toBe('B')
+        expect(t.retrySameAccount).toHaveBeenCalledTimes(
+          between === 'before' ? 1 : 2,
+        )
+      } finally {
+        await t.auth.dispose()
+      }
+    })
 
   test('a lost read after a recovery before output is not continued', async () => {
     const t = await setup()
