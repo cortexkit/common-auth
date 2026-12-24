@@ -373,4 +373,104 @@ describe('interrupted HTTP output', () => {
       await t.auth.dispose()
     }
   })
+
+  test('each lost read of one reply continues on the same account until the host retries end', async () => {
+    const t = await setup()
+    const accounts: (string | null)[] = []
+    const reasons: string[] = []
+    try {
+      // hostRetryLimit 4: the retry labels 2 to 5 have room, and 6 has none.
+      for (let label = 2; label <= 6; label += 1) {
+        const request = (await t.send()).request
+        accounts.push(request.headers.get('x-account'))
+        await t.interrupt(request)
+        t.plan.next = 'B'
+        const { decision } = await t.retry(label)
+        reasons.push(t.retries.at(-1)?.reason ?? 'none')
+        // The host sends no more requests after a refusal.
+        if (!decision.retry) break
+        expect(decision.delay).toBe(37)
+      }
+      expect(accounts).toEqual(['A', 'A', 'A', 'A', 'A'])
+      expect(reasons).toEqual([
+        'continue-same-account',
+        'continue-same-account',
+        'continue-same-account',
+        'continue-same-account',
+        'output-started',
+      ])
+      expect(t.retrySameAccount).toHaveBeenCalledTimes(4)
+      expect(t.chooseAccount).toHaveBeenCalledTimes(1)
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
+  test('one lost read of a continuation is continued only once', async () => {
+    const t = await setup()
+    try {
+      await t.interrupt((await t.send()).request)
+      expect((await t.retry(2)).decision.retry).toBe(true)
+      await t.interrupt((await t.send()).request)
+      expect((await t.retry(3)).decision.retry).toBe(true)
+      expect((await t.retry(3)).decision).toEqual({ retry: false })
+      expect(t.retrySameAccount).toHaveBeenCalledTimes(2)
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
+  for (const loss of ['no-output', 'refused-401'] as const) {
+    test(`a continuation with ${loss} is not recovered again`, async () => {
+      const t = await setup()
+      try {
+        await t.interrupt((await t.send()).request)
+        expect((await t.retry(2)).decision.retry).toBe(true)
+        const continued = (await t.send()).request
+        if (loss === 'no-output')
+          await t.interrupt(continued, [{ type: 'started' }])
+        else
+          await t.host.fire('http.response', {
+            ...scopeFor(),
+            request: continued,
+            response: new Response('refused', { status: 401 }),
+          })
+        await t.retry(
+          3,
+          undefined,
+          loss === 'no-output'
+            ? undefined
+            : { type: 'provider.auth', message: '401', status: 401 },
+        )
+        expect(t.retries).toHaveLength(2)
+        expect(t.retries.at(-1)?.reason).toBe('host-decides')
+        expect(t.retrySameAccount).toHaveBeenCalledTimes(1)
+      } finally {
+        await t.auth.dispose()
+      }
+    })
+  }
+
+  test('a lost read after a recovery before output is not continued', async () => {
+    const t = await setup()
+    try {
+      const first = (await t.send()).request
+      await t.host.fire('http.response', {
+        ...scopeFor(),
+        request: first,
+        response: new Response('refused', { status: 401 }),
+      })
+      await t.retry(2, undefined, {
+        type: 'provider.auth',
+        message: '401',
+        status: 401,
+      })
+      expect(t.retries.at(-1)?.reason).toBe('same-account')
+      await t.interrupt((await t.send()).request)
+      expect((await t.retry(3)).decision).toEqual({ retry: false })
+      expect(t.retrySameAccount).toHaveBeenCalledTimes(1)
+    } finally {
+      await t.auth.dispose()
+    }
+  })
 })

@@ -10,7 +10,7 @@ import {
   type SameAccountRetryInput,
   type SameAccountRetryResult,
 } from '../../src/opencode2/index.js'
-import { fakeAdapter, fakeHost, PROVIDER, scopeFor } from './fake-host.js'
+import { fakeAdapter, fakeHost, PROVIDER, scopeFor, sse } from './fake-host.js'
 
 function deferred() {
   let resolve!: () => void
@@ -242,6 +242,70 @@ describe('interrupted WebSocket output', () => {
       }
     })
   }
+
+  test('each WebSocket cut of one reply continues on the same account', async () => {
+    const t = await setup()
+    try {
+      for (const label of [2, 3, 4]) {
+        expect((await t.send()).headers).toMatchObject({ 'x-account': 'A' })
+        await t.frame('delta')
+        t.plan.next = 'B'
+        expect((await t.retry(label)).decision).toEqual({
+          retry: true,
+          delay: 37,
+        })
+        expect(t.retries.at(-1)?.reason).toBe('continue-same-account')
+      }
+      expect(t.retrySameAccount).toHaveBeenCalledTimes(3)
+      expect(t.chooseAccount).toHaveBeenCalledTimes(1)
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
+  test('a continuation that falls back to HTTP can continue again', async () => {
+    const t = await setup()
+    try {
+      await t.send()
+      await t.frame('delta')
+      expect((await t.retry(2)).decision.retry).toBe(true)
+      // The upgrade gets no frame, so the host sends the same request over HTTP.
+      await t.send()
+      t.plan.next = 'B'
+      const { request } = await t.host.fire('http.request', {
+        ...scopeFor(),
+        request: new Request('https://provider.invalid/response', {
+          headers: { authorization: `Bearer ${placeholderSecret(PROVIDER)}` },
+        }),
+      })
+      expect(request.headers.get('x-account')).toBe('A')
+      let fail!: () => void
+      const { response } = await t.host.fire('http.response', {
+        ...scopeFor(),
+        request,
+        response: new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(sse([{ type: 'delta' }])),
+              )
+              fail = () => controller.error(new Error('ECONNRESET'))
+            },
+          }),
+        ),
+      })
+      const reader = response.body!.getReader()
+      expect((await reader.read()).done).toBe(false)
+      fail()
+      await expect(reader.read()).rejects.toThrow('ECONNRESET')
+      expect((await t.retry(3)).decision.retry).toBe(true)
+      expect(t.retries.at(-1)?.reason).toBe('continue-same-account')
+      expect(t.retrySameAccount).toHaveBeenCalledTimes(2)
+      expect(t.chooseAccount).toHaveBeenCalledTimes(1)
+    } finally {
+      await t.auth.dispose()
+    }
+  })
 
   test('attempt-end feedback settles before recovery and late frames cannot reopen the cut attempt', async () => {
     const t = await setup()
