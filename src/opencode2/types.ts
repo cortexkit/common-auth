@@ -299,8 +299,9 @@ export interface SameAccountRetryInput
    */
   readonly limit?: LimitSignal
   /**
-   * Set only when output had already started and our own HTTP body reader saw
-   * the read fail, so the host is offering to continue the step rather than
+   * Set only when output had already started and the attempt lost its read: our
+   * HTTP body reader saw it fail, or a WebSocket response stopped before its
+   * terminal frame. The host is offering to continue the step rather than
    * retry it. The adapter approves by returning the same accountId when the
    * account and identity are still usable; it has no prepared recovery state
    * to consume, and `limit` is always absent here.
@@ -578,19 +579,22 @@ export interface OpenCode2AuthAdapter<
    * in mixed-ownership sessions. The next matching owned request skips selection
    * and calls accountHeaders again for this account, so newer credentials or a
    * changed transport path can take effect without changing accounts. Runs at
-   * most once per attempt, never on the attempt sent by this recovery, so retries
-   * cannot chain. Use input.limit to consume state prepared by a response/frame
-   * trigger; without one, the callback may handle input.error itself. Do not
+   * most once per attempt, never on the attempt sent by a recovery before output,
+   * so those retries cannot chain. The attempt that continues an interrupted
+   * read can run it again after it also gave output and lost its read. Use
+   * input.limit to consume state prepared by a response/frame trigger; without
+   * one, the callback may handle input.error itself. Do not
    * refresh again when the trigger has already prepared the new credential.
    * No choice was committed through chooseAccount; unused recovery state is
    * released through dropSameAccountRetry instead of dropChoice.
    * Errors are logged and treated as declining the retry.
    * After output it also gates a host-approved continuation when the attributed
-   * HTTP body reader failed, no limit or veto exists, ownership is unmixed and
+   * HTTP body reader failed or a WebSocket response stopped after output without
+   * a terminal frame, no limit or veto exists, ownership is unmixed and
    * the host retry budget remains. The host's decision and delay are preserved;
    * the callback must decline if the account is no longer usable or its identity
-   * changed. Native WebSocket failures and clean but incomplete streams lack
-   * the structured host error fields needed to allow this exception.
+   * changed. Clean but incomplete streams, and an HTTP body that the host cancels
+   * at its own read timeout, do not get this exception.
    */
   retrySameAccount?(
     input: SameAccountRetryInput,
