@@ -81,6 +81,7 @@ interface FallbackGuard {
   readonly request: RequestToken
   readonly route: NonNullable<RequestToken['outputRoute']>
   readonly sameAccountRetry: boolean
+  readonly continuesRead: boolean
   wsAttemptId: string
   httpAttemptId?: string
 }
@@ -131,6 +132,11 @@ interface AttemptRecord<A> {
   rerouted?: boolean
   /** A recovery was checked, or this send is itself a same-account recovery. */
   sameAccountRetry?: boolean
+  /**
+   * This send continues an interrupted read. One reply can lose its connection
+   * many times, so new output permits one more continuation.
+   */
+  continuesRead?: boolean
   /** Set when the attempt ended; settles once `onAttemptEnd` has. */
   ended?: Promise<void>
   /** Why the attempt ended without completing, when it did. */
@@ -754,6 +760,7 @@ async function installAuth<Q, A>(
         request: rec.request,
         route,
         sameAccountRetry: rec.sameAccountRetry === true,
+        continuesRead: rec.continuesRead === true,
         wsAttemptId: rec.id,
       })
     }
@@ -849,7 +856,7 @@ async function installAuth<Q, A>(
     signal = abort.signal,
   ): Promise<AttemptRecord<A>> => {
     const key = keyOf(scope.sessionID, scope.kind)
-    const { input, accountId, local, sameAccountRetry, request, handoff } =
+    const { input, accountId, local, recovery, request, handoff } =
       await afterChoiceWork(scope.sessionID, async () => {
         assertActive()
         const retried = pendingRetries.get(key)
@@ -998,7 +1005,12 @@ async function installAuth<Q, A>(
           input,
           accountId,
           local,
-          sameAccountRetry: sameRoute || fallback?.sameAccountRetry === true,
+          recovery: {
+            sameAccountRetry: sameRoute || fallback?.sameAccountRetry === true,
+            continuesRead: sameRoute
+              ? sameAccount.input.continuation === 'interrupted-read'
+              : fallback?.continuesRead === true,
+          },
           request,
           handoff,
         }
@@ -1055,7 +1067,7 @@ async function installAuth<Q, A>(
       ...(local === undefined ? {} : { local }),
       ...(transport === undefined ? {} : { transport }),
       outputStarted: false,
-      sameAccountRetry,
+      ...recovery,
     }
     remember(rec)
     if (rec.attempt) {
@@ -1814,13 +1826,15 @@ async function installAuth<Q, A>(
             !handle?.reboundFrom &&
             !vetoed() &&
             !mixed(draft.sessionID)
+          const recoveryUsed = () =>
+            rec.sameAccountRetry && !(afterOutput && rec.continuesRead)
           if (
             retrySameAccount &&
             handle &&
             (!afterOutput || canContinue()) &&
             canRecoverPinned() &&
             (!vetoed() || mixed(draft.sessionID)) &&
-            !rec.sameAccountRetry
+            !recoveryUsed()
           ) {
             if (rec.ended) await rec.ended
             if (rec.limit) await rec.limit.delivered
@@ -1840,8 +1854,9 @@ async function installAuth<Q, A>(
                   (!vetoed() || mixed(draft.sessionID)) &&
                   (!ownership ||
                     latestTransportOwned.get(draft.sessionID) === true)
-                if (!active() || rec.sameAccountRetry) return false
+                if (!active() || recoveryUsed()) return false
                 rec.sameAccountRetry = true
+                rec.continuesRead = false
                 const input: SameAccountRetryInput = {
                   ...rec.scope,
                   signal: abort.signal,
