@@ -259,6 +259,46 @@ for (const gated of [true, false]) {
     })
   }
 
+  for (const transport of ['http', 'ws'] as const) {
+    for (const failing of ['accountHeaders', 'chooseAccount'] as const) {
+      test(`a continuation that ${failing} fails to start never moves accounts (${transport}, gated=${gated})`, async () => {
+        const t = await setup(gated)
+        const send = async () =>
+          transport === 'http' ? (await t.http()).headers : await t.handshake()
+        try {
+          if (failing === 'chooseAccount') await endContinuation(t, 'http')
+          else {
+            const first = await t.http()
+            const { reader, fail } = await t.answer(first, [{ type: 'delta' }])
+            fail()
+            await expect(reader.read()).rejects.toThrow('ECONNRESET')
+          }
+          expect((await t.retry(2, 'Connection lost')).decision.retry).toBe(
+            true,
+          )
+          const works = t.adapter[failing]
+          Object.assign(t.adapter, {
+            [failing]: () => {
+              throw new Error('vault away')
+            },
+          })
+          await expect(send()).rejects.toThrow('vault away')
+          Object.assign(t.adapter, { [failing]: works })
+          t.plan.limited.add('A')
+          t.plan.next = 'B'
+          // The turn ends here, and only a new prompt may choose B.
+          expect((await t.retry(3, 'vault away')).decision).toEqual({
+            retry: false,
+          })
+          expect(t.retries.at(-1)?.reason).toBe('no-account')
+          expect((await send()).get('x-account')).toBe('B')
+        } finally {
+          await t.auth.dispose()
+        }
+      })
+    }
+  }
+
   // A WebSocket has no body the host can cancel: a timed-out socket reaches the
   // plugin only as the retry hook's error, with the attempt still open.
   for (const frames of [0, 1]) {

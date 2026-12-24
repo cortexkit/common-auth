@@ -852,12 +852,13 @@ async function installAuth<Q, A>(
     }
   }
 
-  const select = async (
+  const selectAttempt = async (
     scope: RequestScope,
     hook: SelectingHook,
     assertActive: () => void,
-    transport?: Transport,
-    signal = abort.signal,
+    transport: Transport | undefined,
+    signal: AbortSignal,
+    onRequest: (request: RequestToken) => void,
   ): Promise<AttemptRecord<A>> => {
     const key = keyOf(scope.sessionID, scope.kind)
     const { input, accountId, local, recovery, request, handoff } =
@@ -907,6 +908,7 @@ async function installAuth<Q, A>(
         }
         const request = fallback?.request ??
           retried?.request ?? { excluded: new Set<string>() }
+        onRequest(request)
         const previousAccountId =
           retried?.accountId ??
           fallback?.route.accountId ??
@@ -1089,6 +1091,56 @@ async function installAuth<Q, A>(
       })
     }
     return rec
+  }
+
+  /**
+   * Starts an attempt. When that fails for a request that continues a reply
+   * already shown, a record without an account stays behind: the retry hook
+   * then ends the turn. With nothing left, the host's retry would count as a
+   * new request and could move the reply to another account.
+   */
+  const select = async (
+    scope: RequestScope,
+    hook: SelectingHook,
+    assertActive: () => void,
+    transport?: Transport,
+    signal = abort.signal,
+  ): Promise<AttemptRecord<A>> => {
+    let request: RequestToken | undefined
+    try {
+      return await selectAttempt(
+        scope,
+        hook,
+        assertActive,
+        transport,
+        signal,
+        (token) => {
+          request = token
+        },
+      )
+    } catch (error) {
+      let active = true
+      try {
+        assertActive()
+      } catch {
+        active = false
+      }
+      if (active && request?.outputRoute)
+        remember({
+          id: `attempt-${++seq}`,
+          startOrder: ++attemptOrder,
+          key: keyOf(scope.sessionID, scope.kind),
+          scope,
+          request,
+          accountId: undefined,
+          headers: {},
+          signal,
+          attempt: undefined,
+          ...(transport === undefined ? {} : { transport }),
+          outputStarted: false,
+        })
+      throw error
+    }
   }
 
   // The transport hooks normally follow `model.request` and carry the mark
