@@ -403,6 +403,10 @@ export interface OpenCode2AuthAdapter<
    * Called once per attempt, when the account is chosen. Returning
    * `{headers, attempt}` instead of the bare edits stores `attempt` as the
    * attempt's `data`, handed back on everything that belongs to the attempt.
+   *
+   * Throw `AccountLimitError` with an `exhausted` limit when the account turns
+   * out to be used up: `chooseAccount` is then asked for another one, even for
+   * the continuation of a reply that this account has shown.
    */
   accountHeaders(
     input: AccountRequest & AdapterHookInput,

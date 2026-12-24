@@ -1,6 +1,7 @@
 import { describe, expect, mock, test } from 'bun:test'
 import type { SessionRetryDecision } from '@opencode/plugin/promise/session'
 import {
+  AccountLimitError,
   installOpenCode2Auth,
   type OpenCode2AuthEvents,
   placeholderSecret,
@@ -118,6 +119,7 @@ async function continuing(transport: 'http' | 'ws', exhausted: boolean) {
   plan.limited.add('A')
   plan.next = 'B'
   return {
+    adapter,
     auth,
     choices,
     continuation: continuation.request,
@@ -184,6 +186,68 @@ test('a continuation whose WebSocket upgrade meets the limit goes on with anothe
     await t.auth.dispose()
   }
 })
+
+for (const transport of ['http', 'ws'] as const) {
+  // The cut reply itself used the account up, and the adapter knows it before
+  // it sends the continuation.
+  const knownUsedUp = async (exhausted: boolean, accounts: string[]) => {
+    const t = await continuing(transport, true)
+    await t.cut(t.continuation)
+    expect(await t.lost(3)).toEqual({ retry: true, delay: 37 })
+    const { accountHeaders } = t.adapter
+    t.adapter.accountHeaders = (input) => {
+      if (accounts.includes(input.accountId))
+        throw new AccountLimitError('used up', {
+          reason: 'used-up',
+          exhausted,
+        })
+      return accountHeaders(input)
+    }
+    return t
+  }
+
+  test(`a continuation whose account is known to be used up goes out on another one (${transport})`, async () => {
+    const t = await knownUsedUp(true, ['A'])
+    try {
+      const next = await t.send()
+      expect(next.account).toBe('B')
+      expect(t.choices).toHaveLength(2)
+      expect(t.choices[1]).toMatchObject({
+        phase: 'request',
+        previousAccountId: 'A',
+        rerouteFrom: { accountId: 'A', limit: { exhausted: true } },
+      })
+      expect(t.choices[1]).not.toHaveProperty('pinnedAccountId')
+      await t.cut(next.request)
+      expect(await t.lost(4)).toEqual({ retry: true, delay: 37 })
+      expect((await t.send()).account).toBe('B')
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
+  test(`the request fails once every account is used up (${transport})`, async () => {
+    const t = await knownUsedUp(true, ['A', 'B'])
+    try {
+      await expect(t.send()).rejects.toThrow('used up')
+      expect(t.choices).toHaveLength(3)
+      expect(t.dropChoice.mock.calls.map(([c]) => c.accountId)).toEqual(['B'])
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+
+  test(`an unconfirmed limit before the send ends the turn (${transport})`, async () => {
+    const t = await knownUsedUp(false, ['A'])
+    try {
+      await expect(t.send()).rejects.toThrow('used up')
+      expect(t.choices).toHaveLength(1)
+      expect(await t.lost(4)).toEqual({ retry: false })
+    } finally {
+      await t.auth.dispose()
+    }
+  })
+}
 
 test('a continuation that showed output before its limit stays on its account', async () => {
   const t = await continuing('ws', true)

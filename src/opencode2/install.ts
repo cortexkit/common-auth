@@ -1,7 +1,7 @@
 import type { SessionRetryDecision } from '@opencode/plugin/promise/session'
 import { MAX_TERMINAL_HOLD_MS } from '../limits/hold-bounds.js'
 import { hasVaultHost } from '../util/vault-host.js'
-import { OpenCode2AuthError } from './errors.js'
+import { AccountLimitError, OpenCode2AuthError } from './errors.js'
 import { placeholderSecret } from './integration.js'
 import { watchServerSentEvents } from './sse.js'
 import type {
@@ -735,6 +735,12 @@ async function installAuth<Q, A>(
       throw noAccount(scope)
   }
 
+  /** Lets another account go on with a shown reply. */
+  const releaseOutputRoute = (key: string, request: RequestToken) => {
+    delete request.outputRoute
+    if (fallbackGuards.get(key)?.request === request) fallbackGuards.delete(key)
+  }
+
   const onFallbackRefusal = (key: string, fallback: FallbackGuard) => {
     const { wsAttemptId, httpAttemptId } = fallback
     return () => {
@@ -861,177 +867,219 @@ async function installAuth<Q, A>(
     onRequest: (request: RequestToken) => void,
   ): Promise<AttemptRecord<A>> => {
     const key = keyOf(scope.sessionID, scope.kind)
-    const { input, accountId, local, recovery, request, handoff } =
-      await afterChoiceWork(scope.sessionID, async () => {
-        assertActive()
-        const retried = pendingRetries.get(key)
-        const fallback = fallbackGuards.get(key)
-        if (fallback) {
-          checkFallbackRoute(scope, fallback)
-          if (retried && retried.request !== fallback.request)
-            throw noAccount(scope)
-        }
-        const handoff = fallback && {
-          fallback,
-          refuse: onFallbackRefusal(key, fallback),
-        }
-        if (transport === 'ws' && retried?.request.outputRoute)
-          requireFallbackRoom(key, scope)
-        pendingRetries.delete(key)
-        const others = attemptsOf(key)
-        if (
-          retried &&
-          others.some(
-            (rec) =>
-              rec.id !== retried.attemptId &&
-              (rec.attempt || rec.local) &&
-              !rec.ended,
-          )
+    const selected = await afterChoiceWork(scope.sessionID, async () => {
+      assertActive()
+      const retried = pendingRetries.get(key)
+      const fallback = fallbackGuards.get(key)
+      if (fallback) {
+        checkFallbackRoute(scope, fallback)
+        if (retried && retried.request !== fallback.request)
+          throw noAccount(scope)
+      }
+      const handoff = fallback && {
+        fallback,
+        refuse: onFallbackRefusal(key, fallback),
+      }
+      if (transport === 'ws' && retried?.request.outputRoute)
+        requireFallbackRoom(key, scope)
+      pendingRetries.delete(key)
+      const others = attemptsOf(key)
+      if (
+        retried &&
+        others.some(
+          (rec) =>
+            rec.id !== retried.attemptId &&
+            (rec.attempt || rec.local) &&
+            !rec.ended,
         )
-          warn(
-            'opencode2 auth bound a pending retry to an ambiguous concurrent request; keeping its exclusions',
-            {
-              sessionID: scope.sessionID,
-              kind: scope.kind,
-            },
-          )
-        if (!retried && !fallback) {
-          // A failed attempt that the host never retried must not seed the next
-          // logical request. Live attempts keep their own independent tokens.
-          const live = new Set(
-            others
-              .filter((rec) => (rec.attempt || rec.local) && !rec.ended)
-              .map((rec) => rec.request),
-          )
-          for (const rec of others)
-            if (!live.has(rec.request)) retireRequest(rec.request)
-        }
-        const request = fallback?.request ??
-          retried?.request ?? { excluded: new Set<string>() }
-        onRequest(request)
-        const previousAccountId =
-          retried?.accountId ??
-          fallback?.route.accountId ??
-          newestOf(key)?.accountId
-        supersede(key)
-        if (disposal) assertActive()
-        const next = retried?.next
-        const sameAccount = retried?.sameAccount
-        const sameRoute =
-          sameAccount !== undefined &&
-          sameAccount.input.modelID === scope.modelID &&
-          sameAccount.input.agent === scope.agent
-        const matches =
-          next !== undefined &&
-          next.input.modelID === scope.modelID &&
-          next.input.agent === scope.agent
-        const wake = retried?.wake
-        const committed = matches && wake === undefined ? next : undefined
-        const outputRoute = fallback?.route ?? request.outputRoute
-        const input: ChooseAccountInput = {
-          ...scope,
-          signal,
-          phase: 'request',
-          ...exclusions(request),
-          ...(previousAccountId === undefined ? {} : { previousAccountId }),
-          ...(retried?.rerouteFrom ? { rerouteFrom: retried.rerouteFrom } : {}),
-          ...(outputRoute ? { pinnedAccountId: outputRoute.accountId } : {}),
-          ...(wake === undefined
-            ? {}
-            : { wake, hostAttempt: next?.input.hostAttempt }),
-        }
-        if (next && !committed) {
-          await inChoiceOrder(scope.sessionID, () => releaseChoice(next))
-          assertActive()
-        }
-        if (sameAccount && !sameRoute) {
+      )
+        warn(
+          'opencode2 auth bound a pending retry to an ambiguous concurrent request; keeping its exclusions',
+          {
+            sessionID: scope.sessionID,
+            kind: scope.kind,
+          },
+        )
+      if (!retried && !fallback) {
+        // A failed attempt that the host never retried must not seed the next
+        // logical request. Live attempts keep their own independent tokens.
+        const live = new Set(
+          others
+            .filter((rec) => (rec.attempt || rec.local) && !rec.ended)
+            .map((rec) => rec.request),
+        )
+        for (const rec of others)
+          if (!live.has(rec.request)) retireRequest(rec.request)
+      }
+      const request = fallback?.request ??
+        retried?.request ?? { excluded: new Set<string>() }
+      onRequest(request)
+      const previousAccountId =
+        retried?.accountId ??
+        fallback?.route.accountId ??
+        newestOf(key)?.accountId
+      supersede(key)
+      if (disposal) assertActive()
+      const next = retried?.next
+      const sameAccount = retried?.sameAccount
+      const sameRoute =
+        sameAccount !== undefined &&
+        sameAccount.input.modelID === scope.modelID &&
+        sameAccount.input.agent === scope.agent
+      const matches =
+        next !== undefined &&
+        next.input.modelID === scope.modelID &&
+        next.input.agent === scope.agent
+      const wake = retried?.wake
+      const committed = matches && wake === undefined ? next : undefined
+      const outputRoute = fallback?.route ?? request.outputRoute
+      const input: ChooseAccountInput = {
+        ...scope,
+        signal,
+        phase: 'request',
+        ...exclusions(request),
+        ...(previousAccountId === undefined ? {} : { previousAccountId }),
+        ...(retried?.rerouteFrom ? { rerouteFrom: retried.rerouteFrom } : {}),
+        ...(outputRoute ? { pinnedAccountId: outputRoute.accountId } : {}),
+        ...(wake === undefined
+          ? {}
+          : { wake, hostAttempt: next?.input.hostAttempt }),
+      }
+      if (next && !committed) {
+        await inChoiceOrder(scope.sessionID, () => releaseChoice(next))
+        assertActive()
+      }
+      if (sameAccount && !sameRoute) {
+        await inChoiceOrder(scope.sessionID, () =>
+          releaseSameAccount(sameAccount),
+        )
+        assertActive()
+      }
+      if (
+        (sameAccount?.continuation && (!sameRoute || mixed(scope.sessionID))) ||
+        (outputRoute &&
+          (outputRoute.modelID !== scope.modelID ||
+            outputRoute.agent !== scope.agent ||
+            mixed(scope.sessionID)))
+      ) {
+        if (sameRoute)
           await inChoiceOrder(scope.sessionID, () =>
             releaseSameAccount(sameAccount),
           )
-          assertActive()
-        }
-        if (
-          (sameAccount?.continuation &&
-            (!sameRoute || mixed(scope.sessionID))) ||
-          (outputRoute &&
-            (outputRoute.modelID !== scope.modelID ||
-              outputRoute.agent !== scope.agent ||
-              mixed(scope.sessionID)))
-        ) {
-          if (sameRoute)
-            await inChoiceOrder(scope.sessionID, () =>
-              releaseSameAccount(sameAccount),
-            )
-          if (committed)
-            await inChoiceOrder(scope.sessionID, () => releaseChoice(committed))
-          throw noAccount(scope)
-        }
-        // An HTTP fallback or its approved pre-response transport retry
-        // needs no new choice; a quota hold must not skip its recheck.
-        let choice: ChooseAccountResult = sameRoute
-          ? sameAccount.accountId
-          : committed?.accountId
-        if (choice === undefined) {
-          if (!fallback)
-            choice = await trackAdapterWork(() => adapter.chooseAccount(input))
-          else if (!retried || retried.reuseFallbackAccount)
-            choice = fallback.route.accountId
-        }
-        if (disposal) assertActive()
-        const local =
-          choice &&
-          typeof choice === 'object' &&
-          'rateLimited' in choice &&
-          Number.isFinite(choice.rateLimited.retryAfterMs) &&
-          choice.rateLimited.retryAfterMs > 0 &&
-          !hasVaultHost()
-            ? choice.rateLimited
-            : undefined
-        let accountId = typeof choice === 'string' ? choice : undefined
-        if (
-          (outputRoute &&
-            (accountId !== outputRoute.accountId || mixed(scope.sessionID))) ||
-          rejectsExcluded(accountId, input, request)
-        ) {
-          const denied = accountId
-          if (sameRoute && sameAccount)
-            await inChoiceOrder(scope.sessionID, () =>
-              releaseSameAccount(sameAccount),
-            )
-          else if (denied !== undefined)
-            await inChoiceOrder(scope.sessionID, () =>
-              releaseChoice(committed ?? { accountId: denied, input }),
-            )
-          if (outputRoute && !fallback) throw noAccount(scope)
-          handoff?.refuse()
-          accountId = undefined
-          assertActive()
-        }
-        return {
-          input,
-          accountId,
-          local,
-          recovery: {
-            sameAccountRetry: sameRoute || fallback?.sameAccountRetry === true,
-            continuesRead: sameRoute
-              ? sameAccount.input.continuation === 'interrupted-read'
-              : fallback?.continuesRead === true,
-          },
-          request,
-          handoff,
-        }
-      })
+        if (committed)
+          await inChoiceOrder(scope.sessionID, () => releaseChoice(committed))
+        throw noAccount(scope)
+      }
+      // An HTTP fallback or its approved pre-response transport retry
+      // needs no new choice; a quota hold must not skip its recheck.
+      let choice: ChooseAccountResult = sameRoute
+        ? sameAccount.accountId
+        : committed?.accountId
+      if (choice === undefined) {
+        if (!fallback)
+          choice = await trackAdapterWork(() => adapter.chooseAccount(input))
+        else if (!retried || retried.reuseFallbackAccount)
+          choice = fallback.route.accountId
+      }
+      if (disposal) assertActive()
+      const local =
+        choice &&
+        typeof choice === 'object' &&
+        'rateLimited' in choice &&
+        Number.isFinite(choice.rateLimited.retryAfterMs) &&
+        choice.rateLimited.retryAfterMs > 0 &&
+        !hasVaultHost()
+          ? choice.rateLimited
+          : undefined
+      let accountId = typeof choice === 'string' ? choice : undefined
+      if (
+        (outputRoute &&
+          (accountId !== outputRoute.accountId || mixed(scope.sessionID))) ||
+        rejectsExcluded(accountId, input, request)
+      ) {
+        const denied = accountId
+        if (sameRoute && sameAccount)
+          await inChoiceOrder(scope.sessionID, () =>
+            releaseSameAccount(sameAccount),
+          )
+        else if (denied !== undefined)
+          await inChoiceOrder(scope.sessionID, () =>
+            releaseChoice(committed ?? { accountId: denied, input }),
+          )
+        if (outputRoute && !fallback) throw noAccount(scope)
+        handoff?.refuse()
+        accountId = undefined
+        assertActive()
+      }
+      return {
+        input,
+        accountId,
+        local,
+        recovery: {
+          sameAccountRetry: sameRoute || fallback?.sameAccountRetry === true,
+          continuesRead: sameRoute
+            ? sameAccount.input.continuation === 'interrupted-read'
+            : fallback?.continuesRead === true,
+        },
+        request,
+        handoff,
+      }
+    })
     assertActive()
+    const { local, request } = selected
+    let { input, accountId, recovery, handoff } = selected
     let preparedAccountId = accountId
     let headers: HeaderEdits = {}
     let data: A | undefined
-    if (accountId !== undefined) {
+    const usedUp = new Set<string>()
+    while (accountId !== undefined) {
+      const account = accountId
+      accountId = undefined
       let result: Awaited<ReturnType<typeof adapter.accountHeaders>> | undefined
       try {
         result = await trackAdapterWork(() =>
-          adapter.accountHeaders({ ...scope, accountId, signal }),
+          adapter.accountHeaders({ ...scope, accountId: account, signal }),
         )
       } catch (error) {
+        if (
+          error instanceof AccountLimitError &&
+          error.limit.exhausted &&
+          !mixed(scope.sessionID)
+        ) {
+          assertActive()
+          // The account is used up before anything was sent, so the request may
+          // go to another one, and a shown reply is no longer tied to it.
+          usedUp.add(account)
+          request.excluded.add(account)
+          releaseOutputRoute(key, request)
+          handoff = undefined
+          recovery = { sameAccountRetry: false, continuesRead: false }
+          input = {
+            ...scope,
+            signal,
+            phase: 'request',
+            ...exclusions(request),
+            previousAccountId: account,
+            rerouteFrom: { accountId: account, limit: error.limit },
+          }
+          const next = await afterChoiceWork(scope.sessionID, async () =>
+            trackAdapterWork(() => adapter.chooseAccount(input)),
+          )
+          const chosen = typeof next === 'string' ? next : undefined
+          if (
+            chosen !== undefined &&
+            (usedUp.has(chosen) || mixed(scope.sessionID))
+          )
+            await inChoiceOrder(scope.sessionID, () =>
+              releaseChoice({ accountId: chosen, input }),
+            )
+          else if (chosen !== undefined) {
+            assertActive()
+            accountId = preparedAccountId = chosen
+            continue
+          }
+          throw error
+        }
         if (!handoff) throw error
         assertActive()
         handoff.refuse()
@@ -2084,11 +2132,7 @@ async function installAuth<Q, A>(
                   // on with it. The host continues in a new assistant message.
                   const released =
                     pinned && rec.limit?.signal.exhausted === true
-                  if (released) {
-                    delete rec.request.outputRoute
-                    if (fallbackGuards.get(rec.key)?.request === rec.request)
-                      fallbackGuards.delete(rec.key)
-                  }
+                  if (released) releaseOutputRoute(rec.key, rec.request)
                   const refused =
                     rec.limit && rec.accountId !== undefined
                       ? { accountId: rec.accountId, limit: rec.limit.signal }

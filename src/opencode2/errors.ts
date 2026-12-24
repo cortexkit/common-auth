@@ -1,3 +1,5 @@
+import type { LimitSignal } from './types.js'
+
 /**
  * Why an OpenCode 2 auth hook refused a request.
  *
@@ -39,5 +41,21 @@ export class OpenCode2AuthError extends Error {
     this.providerID = details.providerID
     this.sessionID = details.sessionID
     this.requestKind = details.requestKind
+  }
+}
+
+/**
+ * Thrown by an adapter's `accountHeaders` when it knows, before anything is
+ * sent, that the account can't serve because of a limit the provider reported.
+ * With `limit.exhausted`, the installer asks `chooseAccount` for another
+ * account instead of failing the request.
+ */
+export class AccountLimitError extends Error {
+  readonly limit: LimitSignal
+
+  constructor(message: string, limit: LimitSignal) {
+    super(message)
+    this.name = 'AccountLimitError'
+    this.limit = limit
   }
 }
