@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect } from 'bun:test'
+import { beforeEach, describe, expect, spyOn } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
@@ -8,7 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
+import os, { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   createCaptureSink,
@@ -352,6 +352,21 @@ it('names the home folder as a tilde in every line', async () => {
     expect(text).toContain('cannot open ~')
     expect(text).not.toContain(JSON.stringify(homedir()).slice(1, -1))
   }
+})
+
+it('logs without a home folder', async () => {
+  const home = spyOn(os, 'homedir').mockImplementation(() => {
+    throw new Error('no entry for this user')
+  })
+  try {
+    initLogger({ file: logFile })
+    expect(home).toHaveBeenCalled()
+  } finally {
+    home.mockRestore()
+  }
+  createLogger('home').warn('still written')
+  await flushLogs()
+  expect(readFileSync(logFile, 'utf8')).toContain('still written')
 })
 
 it('capture sink receives only scrubbed messages and payloads', () => {

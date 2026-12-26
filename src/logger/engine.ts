@@ -6,7 +6,7 @@ import {
   statSync,
 } from 'node:fs'
 import { type FileHandle, open } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import os from 'node:os'
 import { dirname, resolve } from 'node:path'
 import {
   createPrivateBytes,
@@ -246,12 +246,22 @@ function createEngine(options?: LoggerOptions): Engine {
     return next
   }
 
+  // Node throws here without HOME when the system doesn't list the user, as in
+  // some containers. Logging must not stop the plugin then.
+  function homeFolder(): string | undefined {
+    try {
+      return os.homedir()
+    } catch {
+      return undefined
+    }
+  }
+
   function configure(next: LoggerOptions): void {
     if (windowsPrivateFiles && next.file !== logFileSource)
       void queueWindows(() => closeWindowsFile(windowsFile)).catch(() => {})
     logFileSource = next.file
     initLevelSource = next.level
-    redactor = createRedactor({ home: homedir(), ...next })
+    redactor = createRedactor({ home: homeFolder(), ...next })
     captureSink = next.captureSink
   }
 
