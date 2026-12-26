@@ -111,6 +111,12 @@ export type AskRoutingInput<
   holdWaitMaxS?: number
   /** Plugin sticky choice's vault credential id; an eligible-account hint, not a pin. */
   warmCredentialId?: string
+  /**
+   * Set this only when the plugin copies a selection's `paidCredits` to the
+   * billing report of every attempt it sends on that selection. Routing then
+   * marks the selections that it made for bought credit or paid extra usage.
+   */
+  paidCredits?: boolean
 } & (
   | {
       mode?: never
@@ -163,6 +169,12 @@ export interface RoutingSelection<
   hold?: RoutingHold
   /** Opaque id for this attempt's `model_retired` report, when routing supports it. */
   admissionId?: string
+  /**
+   * Routing chose this account for its bought credit or paid extra usage. The
+   * mark belongs to this selection, not to the account: a later selection
+   * without it is not paid. Sent only for an ask with `paidCredits: true`.
+   */
+  paidCredits?: true
 }
 
 export type RoutingRefusal = {
@@ -420,6 +432,12 @@ export type ReportRoutingInput =
       status?: number
       attempt?: number
       chargeBasis?: 'subscription_included' | 'metered_api'
+      /**
+       * `paidCredits` of the selection this attempt was sent on, not of the
+       * session's newest one. It says what routing chose, not what the
+       * provider charged.
+       */
+      paidCredits?: boolean
       usage?: BillingUsage
       usageByModel?: readonly { modelUsed: string; usage: BillingUsage }[]
       cache?: {
@@ -761,6 +779,11 @@ function selectionFor<Candidate extends RoutingCandidate>(
   } catch {
     // An unreadable optional id must not discard the selected account.
   }
+  try {
+    if (answer.paid_credits === true) selection.paidCredits = true
+  } catch {
+    // An unreadable optional mark must not discard the selected account.
+  }
   const hold = answer.hold
   const retryAfterMs = isObject(hold) ? hold.retry_after_ms : undefined
   if (
@@ -897,6 +920,7 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
       request.hold_wait_max_s = Math.max(0, Math.floor(cap))
     }
     if (input.refusals === true) request.refusals = true
+    if (input.paidCredits === true) request.paid_credits = true
     if (waitsForCapacity) request.waits_for_capacity = true
     if (waitsForCapacity && sendsSelectionWait(input))
       request.waits_for_selection = true
@@ -1305,6 +1329,7 @@ export function reportRouting(input: ReportRoutingInput): void {
             status,
             attempt,
             chargeBasis,
+            paidCredits,
             usage: inputUsage,
             usageByModel: inputUsageByModel,
             cache: inputCache,
@@ -1378,6 +1403,7 @@ export function reportRouting(input: ReportRoutingInput): void {
             chargeBasis === 'metered_api'
               ? { charge_basis: chargeBasis }
               : {}),
+            ...(paidCredits === true ? { paid_credits: true } : {}),
             ...(usage ? { usage } : {}),
             ...(usageByModel.length > 0
               ? { usage_by_model: usageByModel }

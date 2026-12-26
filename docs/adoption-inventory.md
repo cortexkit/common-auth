@@ -1816,7 +1816,7 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
-| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection keeps the original `candidate` with its inferred type and may include `admissionId` for a model retirement report | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
+| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step?, paidCredits? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection keeps the original `candidate` with its inferred type and may include `admissionId` for a model retirement report and `paidCredits` for billing reports | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, after?, exhausted }` to the base input | Sends `mode`, `request_id`, optional `after` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid `after` or `exhausted.startedAtMs` is omitted; validation of the rest of the proof is unchanged |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
 | `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep?, currentCandidates? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
@@ -1825,7 +1825,7 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 | `reportRouting(input)` (model retired) | `{ sessionId, accountId, credentialId, admissionId, kind: 'model_retired', provider, model, status: 410, providerCode }`; all fields required | `void`; sends `{ kind: 'model_retired', admission_id, provider, model, account_id, credential_id, status: 410, provider_code }` through the session handle without waiting | never throws; invalid input is dropped, with one warning per process that includes no input values |
 | `turnNotes(sessionId)` | session id | `readonly { afterToolUseId: string, text: string }[]` in the order returned by `turn_notes()`; fresh objects | never throws; if no routing handle is available or reading it fails, returns `[]`; invalid entries are dropped |
 | `reportRouting(input)` (turn notes) | `{ sessionId, kind: 'turn_notes_supported', model: string, supported: boolean }` or `{ sessionId, kind: 'turn_note_skipped', after_tool_use_id: string, reason: 'anchor_missing' \| 'before_user_message' \| 'unsupported_model' \| 'not_oauth' }` | `void`; one fire-and-forget call per event, never batched | never throws; invalid payloads send nothing |
-| `reportRouting(input)` (billing) | `{ sessionId, kind: 'billing', attemptId, requestKind, credentialId, provider, model, outcome, accountId?, providerRequestId?, providerResponseId?, userMessageId?, status?, attempt?, chargeBasis?, usage?, usageByModel?, cache?, fallback? }` | `void`; synchronous and fire-and-forget, never waits for the handle | never throws; invalid required fields send nothing, invalid optional members are omitted |
+| `reportRouting(input)` (billing) | `{ sessionId, kind: 'billing', attemptId, requestKind, credentialId, provider, model, outcome, accountId?, providerRequestId?, providerResponseId?, userMessageId?, status?, attempt?, chargeBasis?, paidCredits?, usage?, usageByModel?, cache?, fallback? }` | `void`; synchronous and fire-and-forget, never waits for the handle | never throws; invalid required fields send nothing, invalid optional members are omitted |
 | `reportRouting(input)` (wait) | `{ sessionId, kind: 'wait', phase, waitId, reason: PluginWaitReason, nextMs?, attempt?, message?, outcome? }` | `void`; fire-and-forget through the session handle's `report({ kind: 'wait', phase, wait_id, reason, next_ms?, attempt?, message?, outcome? })`, with no session or account fields on the wire | never throws; invalid required fields send nothing, invalid optional members are dropped, and `outcome` is dropped on `start`; missing or throwing accessors are ignored |
 | `reportRouting(input)` (fallback attempt) | `{ sessionId, kind: 'fallback_attempt', requestId, by, cause }` | `void`; fire-and-forget through the session handle's `report({ kind: 'fallback_attempt', request_id, by, cause })` | never throws; invalid inputs send nothing |
 
@@ -1892,7 +1892,7 @@ out without dropping the report. Input names are camelCase; the handle receives
 only `kind`, `attempt_id`, `request_kind`, `credential_id`, `provider`, `model`,
 `outcome` and the valid optional `account_id`, `provider_request_id`,
 `provider_response_id`, `user_message_id`, `status`, `attempt`, `charge_basis`,
-`usage`, `usage_by_model`, `cache` and `fallback`. The session id is used to find
+`paid_credits`, `usage`, `usage_by_model`, `cache` and `fallback`. The session id is used to find
 the handle, not sent in the payload. Unknown input members are never copied.
 
 `BillingUsage` accepts optional `input`, `output`, `cacheRead`, `cacheWrite`,
@@ -1999,9 +1999,17 @@ copies `admission_id` to `selection.admissionId` unchanged if it is a non-empty
 string of at most 128 characters. An absent or invalid id is omitted without
 affecting the selection or its hold.
 
+With `paidCredits: true` in the ask, the plugin promises to repeat the mark on
+its bills, and Thalamus marks a selection that routing made for bought credit
+or paid extra usage: `selection.paidCredits` is then `true`, otherwise missing.
+Keep the mark with the selection and put it on the `billing` report of each
+attempt sent on that selection. A resend without a new ask keeps its mark; a
+new selection replaces it, also when it has none. Never set it from a quota
+reading: it says what routing chose, not what the provider charged.
+
 The account question includes the provider and model id, with the deadline in
 the call options. The optional fields are `hold_wait_max_s`, `refusals` (only
-when exactly `true`), `warm_credential`, `request_id`, `mode`, `step` (only when
+when exactly `true`), `paid_credits` (likewise), `warm_credential`, `request_id`, `mode`, `step` (only when
 exactly `'main'`), and `candidates`.
 Use a unique `requestId` per question (for example a fresh UUID), reused only
 to retry that same question. The accessor sends it as `request_id` only if it
