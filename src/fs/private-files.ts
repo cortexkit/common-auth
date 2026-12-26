@@ -163,6 +163,9 @@ export async function privateOperation<T>(
   }
 }
 
+const BUSY_FOLDER_RETRIES = 25
+const BUSY_FOLDER_RETRY_MS = 20
+
 // Tests inject metadata into safe-parent checks, including checks deep inside
 // callers that take no policy options. Production never sets this.
 let safeParentOptionsForTest: PosixOwnerOnlyPathAsyncOptions | undefined
@@ -181,7 +184,24 @@ export async function verifySafeDirectory(
   path = resolve(path)
   options ??= safeParentOptionsForTest
   await privateOperation(path, 'safe-parent', async () => {
-    const result = await (await loadBackend()).verifySafeParent(path, options)
+    const api = await loadBackend()
+    let result = await api.verifySafeParent(path, options)
+    // On Windows, a folder that another process is just creating can't be
+    // opened until that process has checked and closed it. Two plugins starting
+    // for the first time would then refuse each other's new folder. The result
+    // has no Windows error code to tell that apart, so repeat any failure to
+    // read a folder that exists, for up to half a second.
+    for (
+      let retries = 0;
+      result.ok === false &&
+      result.reason === 'io-error' &&
+      retries < BUSY_FOLDER_RETRIES;
+      retries++
+    ) {
+      await lstat(path)
+      await new Promise((done) => setTimeout(done, BUSY_FOLDER_RETRY_MS))
+      result = await api.verifySafeParent(path, options)
+    }
     if (result.ok === false) {
       // Preserve an absent parent's ENOENT so callers can create it privately.
       if (result.reason === 'io-error' || result.reason === 'wrong-kind')
