@@ -3,6 +3,7 @@ import {
   askRouting,
   askRoutingUntilCapacity,
   canContinueBilling,
+  reportRouting,
 } from '../../src/routing-accessor/index.js'
 
 const symbol = Symbol.for('cortexkit.routing')
@@ -33,6 +34,7 @@ const proof = {
   ...a,
   limitWindow: 'billing_exhausted',
   admissionId: 'original',
+  attemptId: 'bill-a',
   status: 402,
   providerCode: 'openrouter_credits',
   startedAtMs: 1_798_000_000_000,
@@ -83,6 +85,7 @@ const continueQuestion = {
   exhausted: {
     limit_window: 'billing_exhausted',
     admission_id: 'original',
+    attempt_id: 'bill-a',
     account: 'a',
     credential_id: 'key-a',
     status: 402,
@@ -220,6 +223,8 @@ test.each([
 test.each([
   ['missing admission', { admissionId: undefined }],
   ['invalid admission', { admissionId: 'x'.repeat(129) }],
+  ['missing bill', { attemptId: undefined }],
+  ['invalid bill', { attemptId: 'bill\na' }],
   ['missing status', { status: undefined }],
   ['success status', { status: 200 }],
   ['server fault', { status: 503 }],
@@ -455,4 +460,28 @@ test('abort during a capacity wait ends the continuation without rechecking', as
   expect(sleep).toHaveBeenCalledTimes(1)
   expect(currentCandidates).not.toHaveBeenCalled()
   expect(accountFor).toHaveBeenCalledTimes(1)
+})
+
+test('only a capable runner sees that a billed attempt met an empty balance', () => {
+  const bill = {
+    sessionId: ask.sessionId,
+    kind: 'billing',
+    attemptId: 'bill-a',
+    requestKind: 'primary',
+    credentialId: a.credentialId,
+    provider: ask.provider,
+    model: ask.modelId,
+    outcome: 'failed',
+    status: 402,
+  } as const
+  const reported = (handle: object) => {
+    const report = mock((_payload: unknown) => {})
+    install(() => ({ ...handle, report }))
+    reportRouting({ ...bill, billingExhausted: true })
+    reportRouting(bill)
+    return report.mock.calls.map(([payload]) => payload)
+  }
+  const [marked, plain] = reported({ account_continue_billing: true })
+  expect(marked).toEqual({ ...(plain as object), billing_exhausted: true })
+  expect(reported({})).toEqual([plain, plain])
 })

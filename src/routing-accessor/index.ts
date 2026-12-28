@@ -87,6 +87,8 @@ type ContinueExhaustion = {
       /** The failed attempt ended before output and did not charge this key. */
       limitWindow: 'billing_exhausted'
       admissionId: string
+      /** The `attemptId` of the failed attempt's own billing report. */
+      attemptId: string
       status: number
       providerCode: string
       startedAtMs: number
@@ -475,6 +477,13 @@ export type ReportRoutingInput =
        * provider charged.
        */
       paidCredits?: boolean
+      /**
+       * The provider refused this attempt before output because the key's
+       * prepaid balance is empty, proved by its structured error. It is sent
+       * only where `canContinueBilling` is true for the session: an older
+       * runner may refuse a report with a member it doesn't know.
+       */
+      billingExhausted?: true
       usage?: BillingUsage
       usageByModel?: readonly { modelUsed: string; usage: BillingUsage }[]
       cache?: {
@@ -549,10 +558,18 @@ function billingExhaustion(
   credentialId: string,
   observedAtMs: number,
 ) {
-  const { admissionId, status, providerCode, uncharged, beforeOutput } = value
+  const {
+    admissionId,
+    attemptId,
+    status,
+    providerCode,
+    uncharged,
+    beforeOutput,
+  } = value
   const startedAtMs = roundedEpochMs(value.startedAtMs)
   if (
     !isAdmissionId(admissionId) ||
+    !isBoundedControlFreeString(attemptId, 256) ||
     typeof status !== 'number' ||
     !Number.isInteger(status) ||
     status < 400 ||
@@ -571,6 +588,7 @@ function billingExhaustion(
   return {
     limit_window: 'billing_exhausted' as const,
     admission_id: admissionId,
+    attempt_id: attemptId,
     account,
     credential_id: credentialId,
     status,
@@ -1537,6 +1555,7 @@ export function reportRouting(input: ReportRoutingInput): void {
             attempt,
             chargeBasis,
             paidCredits,
+            billingExhausted,
             usage: inputUsage,
             usageByModel: inputUsageByModel,
             cache: inputCache,
@@ -1611,6 +1630,9 @@ export function reportRouting(input: ReportRoutingInput): void {
               ? { charge_basis: chargeBasis }
               : {}),
             ...(paidCredits === true ? { paid_credits: true } : {}),
+            ...(billingExhausted === true && canContinueBilling(sessionId)
+              ? { billing_exhausted: true }
+              : {}),
             ...(usage ? { usage } : {}),
             ...(usageByModel.length > 0
               ? { usage_by_model: usageByModel }
