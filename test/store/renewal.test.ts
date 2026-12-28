@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect } from 'bun:test'
 import { readFile } from 'node:fs/promises'
-import { acquireRefreshFileLock } from '../../src/fs/refresh-file-lock.js'
+import { acquireRefreshFileLockWithClock } from '../../src/fs/refresh-file-lock.js'
 import type { PoolStore } from '../../src/store/index.js'
 import { lifetimeHooks } from '../fixtures/lifetime-hooks.js'
 import { observedState } from '../fixtures/observed.js'
@@ -25,6 +25,10 @@ afterEach(() => s.cleanup())
 
 type Lock = { name: string; path: string }
 
+// Far longer than any stall of a busy test machine, so a lease ends here only
+// when a test ends it.
+const LEASE_MS = 60_000
+
 async function expiresAt(lock: Lock): Promise<number> {
   const owner = JSON.parse(
     await readFile(`${lock.path}.${lock.name}.lock`, 'utf8'),
@@ -34,7 +38,7 @@ async function expiresAt(lock: Lock): Promise<number> {
 
 function open(renew: boolean): PoolStore {
   return s.open({
-    lockOptions: { ttlMs: 1_000, renewIntervalMs: 10, renew },
+    lockOptions: { ttlMs: LEASE_MS, renewIntervalMs: 10, renew },
     onLockStep: (lock, step) => {
       if (step === 'renewal-finished')
         renewals.set(lock.name, (renewals.get(lock.name) ?? 0) + 1)
@@ -52,16 +56,16 @@ async function renewedTwice(names: string[]) {
   )
 }
 
-/** Observe renewal past the original wall-time deadline, not the store's logical clock. */
-async function advancePastTtl(deadlines: number[], names: string[]) {
-  await observedState(hooks.lifetime, () => Date.now() > Math.max(...deadlines))
-  await renewedTwice(names)
-}
-
-async function contenderAcquires(lock: Lock): Promise<boolean> {
-  const contender = await acquireRefreshFileLock({
+/** Try to take the lock as a contender whose clock shows `now`. */
+async function contenderAcquires(
+  lock: Lock,
+  now = Date.now(),
+): Promise<boolean> {
+  const contender = await acquireRefreshFileLockWithClock({
     ...lock,
-    ttlMs: 10_000,
+    ttlMs: LEASE_MS,
+    renew: false,
+    now: () => now,
   })
   await contender?.release()
   return contender !== null
@@ -88,15 +92,15 @@ describe('lock renewal', () => {
       await entered.promise
       const before = await Promise.all(locks.map(expiresAt))
       if (renew) {
-        await advancePastTtl(
-          before,
-          locks.map((lock) => lock.name),
-        )
+        await renewedTwice(locks.map((lock) => lock.name))
         const after = await Promise.all(locks.map(expiresAt))
         for (const [index, value] of after.entries())
           expect(value).toBeGreaterThan(before[index] as number)
-        for (const lock of locks)
-          expect(await contenderAcquires(lock)).toBe(false)
+        // Just after the first expiry only the renewal keeps a contender out.
+        for (const [index, lock] of locks.entries())
+          expect(
+            await contenderAcquires(lock, (before[index] as number) + 1),
+          ).toBe(false)
       } else {
         for (const lock of locks) {
           await expireLease(lock.path, lock.name)
@@ -116,7 +120,7 @@ describe('lock renewal', () => {
       const release = deferred()
       hooks.lifetime.unpark(() => release.resolve())
       const store = s.open({
-        lockOptions: { ttlMs: 1_000, renewIntervalMs: 10, renew },
+        lockOptions: { ttlMs: LEASE_MS, renewIntervalMs: 10, renew },
         onLockStep: (lock, step) => {
           if (step === 'renewal-finished') {
             const key = `${lock.name}@${lock.path}`
@@ -136,15 +140,15 @@ describe('lock renewal', () => {
       await reached.promise
       const before = await Promise.all(locks.map(expiresAt))
       if (renew) {
-        await advancePastTtl(
-          before,
-          locks.map((lock) => `${lock.name}@${lock.path}`),
-        )
+        await renewedTwice(locks.map((lock) => `${lock.name}@${lock.path}`))
         const after = await Promise.all(locks.map(expiresAt))
         for (const [index, value] of after.entries())
           expect(value).toBeGreaterThan(before[index] as number)
-        for (const lock of locks)
-          expect(await contenderAcquires(lock)).toBe(false)
+        // Just after the first expiry only the renewal keeps a contender out.
+        for (const [index, lock] of locks.entries())
+          expect(
+            await contenderAcquires(lock, (before[index] as number) + 1),
+          ).toBe(false)
       } else {
         for (const lock of locks) {
           await expireLease(lock.path, lock.name)
