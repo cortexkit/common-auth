@@ -12,3 +12,13 @@ export function routingHandle(
     ? (handle as Record<string, unknown>)
     : undefined
 }
+
+export function supportsBillingContinuation(
+  handle: Record<string, unknown> | undefined,
+): boolean {
+  try {
+    return handle?.account_continue_billing === true
+  } catch {
+    return false
+  }
+}

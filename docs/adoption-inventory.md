@@ -1808,7 +1808,7 @@ Routing's account ids are vault account ids, not plugin route ids or local pool
 row ids. Local pool rows are unknown to routing. No auth plugin adopts this
 client yet.
 
-Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turnNotes`,
+Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `canContinueBilling`, `reportRouting`, `turnNotes`,
 `CACHE_WARM_STOP_REASONS`, `isCacheWarmStopReason`, `PLUGIN_WAIT_REASONS`. Type exports:
 `RoutingCandidate`, `AskRoutingInput`, `RoutingHold`, `RoutingSelection`, `RoutingRefusal`,
 `RoutingCapacityWaitReason`, `ReportRoutingInput`, `BillingUsage`, `BillingRequestKind`,
@@ -1816,8 +1816,10 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
-| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step?, paidCredits? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection keeps the original `candidate` with its inferred type and may include `admissionId` for a model retirement report and `paidCredits` for billing reports | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
+| `askRouting(input)` | `{ sessionId, provider, modelId, candidates: { accountId, credentialId, ...metadata }[], deadlineMs?, signal?, holdWaitMaxS?, refusals?, warmCredentialId?, requestId?, step?, paidCredits?, continueBilling? }`; deadline defaults to 1500 ms, allowing for slower responses without bypassing routing | `Promise<RoutingSelection<Candidate> \| undefined>`; `refusals: true` also admits `RoutingRefusal`. The selection keeps the original `candidate` with its inferred type and may include `admissionId` for a model retirement report, `paidCredits` for billing reports, and `continueBilling: true` when a capable runner confirms an opted-in admission can be continued | Rejects with the signal's abort reason on cancellation; bridge failures still return `undefined` |
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, after?, exhausted }` to the base input | Sends `mode`, `request_id`, optional `after` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid `after` or `exhausted.startedAtMs` is omitted; validation of the rest of the proof is unchanged |
+| `askRouting(input)` (billing continuation) | `{ mode: 'continue', requestId, after, exhausted: { limitWindow: 'billing_exhausted', admissionId, accountId, credentialId, status, providerCode, startedAtMs, observedAtMs, uncharged: true, beforeOutput: true } }`; `after` names the question that chose the key that just ran out | Only asks a capable runner; a confirmed selection keeps the original admission id, provides the answering `requestId`, and may include `continueBilling: true` for another continuation | An invalid proof sends nothing; an unsupported handle or unconfirmed answer gives `undefined` |
+| `canContinueBilling(sessionId)` | session id | `true` only if the current handle advertises `account_continue_billing: true` | Missing or unreadable capability returns `false` |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
 | `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep?, currentCandidates? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
 | `reportRouting(input)` | `{ sessionId, accountId, credentialId?, requestId?, startedAtMs? }` with `served` (`headers`), `exhausted` (`window: '5h' \| '7d', pool?, resetsAt?, observedAtMs?`), or `credential_refused` (`credentialId` required, `providerCode`) as `outcome` | `void`; fire-and-forget, never awaits routing | never throws; invalid request ids or times are omitted; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
@@ -1833,6 +1835,14 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `reportRouting`, `turn
 reads the answer. Routing uses it only while it holds no account for the
 conversation and only if that account passes its normal checks. Thalamus's relay
 forwards the hint only while routing advertises the capability.
+
+**Empty paid balance.** If a billing continuation returns `undefined`, do not
+send again: end with the provider's refusal, not a local choice or a fresh ask.
+Do not also send a `credential_refused` report; the runner records the refusal
+from the proof. Only a capacity refusal triggers a recheck, with a new question
+id and the same `after` and proof. A missing answer during the wait repeats that
+question unchanged. Use the selection's returned `requestId` in the attempt's
+reports and as `after` if the next key also runs empty.
 
 **Spending checks (since 0.68.0).** Set `step: 'main'` on asks for the run's own
 model step so Thalamus can check the spending limit. Leave it out for titles,

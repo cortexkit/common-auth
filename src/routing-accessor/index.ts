@@ -11,7 +11,7 @@ import {
   type CacheWarmStopReason,
   isCacheWarmStopReason,
 } from './cache-policy.js'
-import { routingHandle } from './handle.js'
+import { routingHandle, supportsBillingContinuation } from './handle.js'
 
 const REQUEST_ID_MAX_LENGTH = 128
 const ADMISSION_ID_MAX_LENGTH = 128
@@ -43,6 +43,15 @@ export {
   sessionToolWait,
 } from './cache-policy.js'
 
+/** Whether the current session handle supports continuing an existing admission. */
+export function canContinueBilling(sessionId: string): boolean {
+  try {
+    return supportsBillingContinuation(routingHandle(sessionId))
+  } catch {
+    return false
+  }
+}
+
 /** An eligible vault route, not a local pool row. */
 export interface RoutingCandidate {
   /** Vault account id, not the plugin's route id. */
@@ -70,6 +79,19 @@ type ContinueExhaustion = {
     }
   | {
       limitWindow: 'signed_out'
+      pool?: never
+      resetsAtMs?: never
+      retryAfterS?: never
+    }
+  | {
+      /** The failed attempt ended before output and did not charge this key. */
+      limitWindow: 'billing_exhausted'
+      admissionId: string
+      status: number
+      providerCode: string
+      startedAtMs: number
+      uncharged: true
+      beforeOutput: true
       pool?: never
       resetsAtMs?: never
       retryAfterS?: never
@@ -120,6 +142,8 @@ export type AskRoutingInput<
 } & (
   | {
       mode?: never
+      /** Ask a capable runner for an admission that can continue on another paid key. */
+      continueBilling?: boolean
       /** One id per question (e.g. a fresh UUID); reuse it only to retry that same question. */
       requestId?: string
       after?: never
@@ -143,14 +167,19 @@ export type AskRoutingInput<
        * With `refusals: true`, a `{refused}` answer means keep the run paused
        * on its account until the reset or, for `signed_out`, until the user
        * signs in. Use `askRoutingUntilCapacity` to retry capacity waits.
+       * For `billing_exhausted`, an undefined answer means do not send; end with
+       * the provider's refusal, not a local choice or a fresh ask. Do not also
+       * send a `credential_refused` report: the runner records it from the proof.
        */
       mode: 'continue'
       /** One id per question (e.g. a fresh UUID); reuse it only to retry that same question. */
       requestId: string
       /** The question id that selected the login for the failed model request. */
       after?: string
-      /** Required on a continue: a proved usage limit or a definite sign-in signal. */
+      /** A proved usage limit, definite sign-in signal or proved empty balance. */
       exhausted: ContinueExhaustion
+      /** Billing continuations ask for the capability automatically. */
+      continueBilling?: never
       /** A continue ask always comes from a run that already holds an account. */
       waitsForSelection?: never
     }
@@ -169,6 +198,14 @@ export interface RoutingSelection<
   hold?: RoutingHold
   /** Opaque id for this attempt's `model_retired` report, when routing supports it. */
   admissionId?: string
+  /**
+   * ID of the question that a billing continuation answered. Use it instead of
+   * the ID passed in, as `requestId` in this attempt's reports and as `after` if
+   * this key also turns out to be empty.
+   */
+  requestId?: string
+  /** This admission can continue if the provider refuses this key's empty balance. */
+  continueBilling?: true
   /**
    * Routing chose this account for its bought credit or paid extra usage. The
    * mark belongs to this selection, not to the account: a later selection
@@ -506,6 +543,45 @@ function routingRequestMetadata(input: RoutingRequestMetadata) {
   }
 }
 
+function billingExhaustion(
+  value: Record<string, unknown>,
+  account: string,
+  credentialId: string,
+  observedAtMs: number,
+) {
+  const { admissionId, status, providerCode, uncharged, beforeOutput } = value
+  const startedAtMs = roundedEpochMs(value.startedAtMs)
+  if (
+    !isAdmissionId(admissionId) ||
+    typeof status !== 'number' ||
+    !Number.isInteger(status) ||
+    status < 400 ||
+    status > 499 ||
+    !isRoutingCode(providerCode) ||
+    startedAtMs === undefined ||
+    startedAtMs <= 0 ||
+    startedAtMs > observedAtMs ||
+    uncharged !== true ||
+    beforeOutput !== true ||
+    'pool' in value ||
+    'resetsAtMs' in value ||
+    'retryAfterS' in value
+  )
+    return undefined
+  return {
+    limit_window: 'billing_exhausted' as const,
+    admission_id: admissionId,
+    account,
+    credential_id: credentialId,
+    status,
+    provider_code: providerCode,
+    started_at_ms: startedAtMs,
+    observed_at_ms: observedAtMs,
+    uncharged,
+    before_output: beforeOutput,
+  }
+}
+
 function continueExhaustion(value: unknown) {
   if (!isObject(value) || Array.isArray(value)) return undefined
   const { accountId, credentialId, limitWindow, observedAtMs } = value
@@ -514,10 +590,15 @@ function continueExhaustion(value: unknown) {
     !isBoundedControlFreeString(credentialId, 256) ||
     typeof observedAtMs !== 'number' ||
     !Number.isSafeInteger(observedAtMs) ||
-    observedAtMs <= 0 ||
-    (limitWindow !== 'five_hour' &&
-      limitWindow !== 'seven_day' &&
-      limitWindow !== 'signed_out')
+    observedAtMs <= 0
+  )
+    return undefined
+  if (limitWindow === 'billing_exhausted')
+    return billingExhaustion(value, accountId, credentialId, observedAtMs)
+  if (
+    limitWindow !== 'five_hour' &&
+    limitWindow !== 'seven_day' &&
+    limitWindow !== 'signed_out'
   )
     return undefined
 
@@ -528,7 +609,7 @@ function continueExhaustion(value: unknown) {
     limit_window: limitWindow,
     observed_at_ms: observedAtMs,
     ...(startedAtMs !== undefined ? { started_at_ms: startedAtMs } : {}),
-  }
+  } as const
   if (limitWindow === 'signed_out') {
     if ('pool' in value || 'resetsAtMs' in value || 'retryAfterS' in value)
       return undefined
@@ -758,6 +839,8 @@ function candidateView(candidates: readonly RoutingCandidate[]) {
 function selectionFor<Candidate extends RoutingCandidate>(
   answer: unknown,
   candidates: readonly Candidate[],
+  asksContinueBilling: boolean,
+  billing?: BillingContinuation,
 ): RoutingSelection<Candidate> | undefined {
   if (!isObject(answer)) return undefined
   const accountId = answer.account_id
@@ -778,6 +861,34 @@ function selectionFor<Candidate extends RoutingCandidate>(
     if (isAdmissionId(admissionId)) selection.admissionId = admissionId
   } catch {
     // An unreadable optional id must not discard the selected account.
+  }
+  if (billing) {
+    const { proof, provider, modelId } = billing
+    const { provider: chosenProvider, modelId: chosenModelId, model } = answer
+    if (
+      selection.admissionId !== proof.admission_id ||
+      answer.continued_from !== proof.admission_id ||
+      (chosenProvider !== undefined && chosenProvider !== provider) ||
+      (chosenModelId !== undefined && chosenModelId !== modelId) ||
+      (model !== undefined && model !== modelId) ||
+      accountId === proof.account ||
+      credentialId === proof.credential_id ||
+      !billing.accounts.some(
+        (route) =>
+          route.account_id === accountId &&
+          route.credential_id === credentialId,
+      )
+    )
+      return undefined
+    selection.requestId = billing.requestId
+  }
+  if (asksContinueBilling && selection.admissionId !== undefined) {
+    try {
+      if (answer.account_continue_billing === true)
+        selection.continueBilling = true
+    } catch {
+      // An unreadable optional mark cannot promise another continuation.
+    }
   }
   try {
     if (answer.paid_credits === true) selection.paidCredits = true
@@ -834,10 +945,113 @@ function refusalFor(value: unknown): RoutingRefusal | undefined {
   return { refused }
 }
 
+interface BillingContinuation {
+  proof: NonNullable<ReturnType<typeof billingExhaustion>>
+  after: string
+  provider: string
+  modelId: string
+  requestId: string
+  accounts: ReturnType<typeof candidateView>['accounts']
+}
+
+interface RoutingQuestion {
+  request: Record<string, unknown>
+  asksContinueBilling: boolean
+  billing: BillingContinuation | undefined
+}
+
+function routingQuestion(
+  input: AskRoutingInput<RoutingCandidate, boolean>,
+  waitsForCapacity: boolean,
+  candidatesReread: boolean,
+  previousBilling?: BillingContinuation,
+): { handle: Record<string, unknown>; question: RoutingQuestion } | undefined {
+  const { provider, modelId, requestId } = input
+  const request: Record<string, unknown> = { provider, modelId }
+  let billing: BillingContinuation | undefined
+  if (input.mode === 'continue') {
+    if (!isBoundedControlFreeString(requestId, REQUEST_ID_MAX_LENGTH))
+      return undefined
+    const exhausted =
+      previousBilling?.proof ?? continueExhaustion(input.exhausted)
+    if (!exhausted) return undefined
+    request.mode = 'continue'
+    request.request_id = requestId
+    const after = previousBilling?.after ?? input.after
+    const validAfter = isBoundedControlFreeString(after, REQUEST_ID_MAX_LENGTH)
+    if (validAfter) request.after = after
+    if (exhausted.limit_window === 'billing_exhausted') {
+      if (!validAfter || after === requestId) return undefined
+      billing = {
+        proof: exhausted,
+        after,
+        provider,
+        modelId,
+        requestId,
+        accounts: [],
+      }
+    }
+    request.exhausted = exhausted
+  } else if (
+    input.mode === undefined &&
+    isBoundedControlFreeString(requestId, REQUEST_ID_MAX_LENGTH)
+  ) {
+    request.request_id = requestId
+  }
+  if (input.step === 'main') request.step = 'main'
+  const handle = routingHandle(input.sessionId)
+  if (!handle) return undefined
+  const asksContinueBilling =
+    (billing !== undefined ||
+      (input.mode === undefined && input.continueBilling === true)) &&
+    supportsBillingContinuation(handle)
+  if (billing && !asksContinueBilling) return undefined
+  const cap = input.holdWaitMaxS
+  if (typeof cap === 'number' && Number.isFinite(cap)) {
+    request.hold_wait_max_s = Math.max(0, Math.floor(cap))
+  }
+  if (input.refusals === true) request.refusals = true
+  if (input.paidCredits === true) request.paid_credits = true
+  if (asksContinueBilling) request.account_continue_billing = true
+  if (waitsForCapacity) request.waits_for_capacity = true
+  if (waitsForCapacity && sendsSelectionWait(input))
+    request.waits_for_selection = true
+  const warmCredentialId = input.warmCredentialId
+  if (
+    isBoundedControlFreeString(warmCredentialId, 256) &&
+    input.candidates.some(
+      (candidate) => candidate.credentialId === warmCredentialId,
+    )
+  ) {
+    request.warm_credential = warmCredentialId
+  }
+  const candidates = candidateView(input.candidates)
+  // A first ask with nothing usable sends no view, so routing is unrestricted
+  // as before. A continue ask always sends one: an empty view after the only
+  // account was refused tells routing nothing is left to offer, where a
+  // missing view would let it hand back the refused account.
+  if (
+    candidates.accounts.length > 0 ||
+    request.mode === 'continue' ||
+    candidatesReread
+  )
+    request.candidates = candidates
+  if (billing) billing.accounts = candidates.accounts
+  return { handle, question: { request, asksContinueBilling, billing } }
+}
+
+type BillingWait = {
+  question?: RoutingQuestion
+  recheck: boolean
+  sent: boolean
+}
+
 /**
  * Ask routing for an eligible vault route. Bridge failures and unfamiliar answers
  * yield undefined so the plugin can keep its own choice. Aborting rejects with
  * the signal's reason after the bridge settles or the join grace passes.
+ * For a billing continuation, undefined instead means do not send; end with the
+ * provider's refusal. Never use a local choice or make a fresh ask in that case.
  * Opted-in routing refusals withhold selection. This does not admit routes. Callers never
  * pass an account the vault refused. Beyond that, a plugin may leave accounts
  * out only under a user-configured eligibility rule, such as a killswitch floor
@@ -867,6 +1081,7 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
   waitsForCapacity: boolean,
   // The candidates were read again during a wait, so none left means none.
   candidatesReread = false,
+  billingWait?: BillingWait,
 ): Promise<RoutingSelection<Candidate> | RoutingRefusal | undefined> {
   const interrupted = Symbol()
   let signal: AbortSignal | undefined
@@ -875,31 +1090,18 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
   try {
     signal = input.signal
     signal?.throwIfAborted()
-    const request: Record<string, unknown> = {
-      provider: input.provider,
-      modelId: input.modelId,
-    }
-    const { requestId } = input
-    if (input.mode === 'continue') {
-      if (!isBoundedControlFreeString(requestId, REQUEST_ID_MAX_LENGTH))
-        return undefined
-      const exhausted = continueExhaustion(input.exhausted)
-      if (!exhausted) return undefined
-      request.mode = 'continue'
-      request.request_id = requestId
-      const { after } = input
-      if (isBoundedControlFreeString(after, REQUEST_ID_MAX_LENGTH))
-        request.after = after
-      request.exhausted = exhausted
-    } else if (
-      input.mode === undefined &&
-      isBoundedControlFreeString(requestId, REQUEST_ID_MAX_LENGTH)
-    ) {
-      request.request_id = requestId
-    }
-    if (input.step === 'main') request.step = 'main'
-    const handle = routingHandle(input.sessionId)
-    if (!handle) return undefined
+    const replay = billingWait?.recheck ? undefined : billingWait?.question
+    const prepared = replay
+      ? { handle: routingHandle(input.sessionId), question: replay }
+      : routingQuestion(
+          input,
+          waitsForCapacity,
+          candidatesReread,
+          billingWait?.question?.billing,
+        )
+    if (!prepared?.handle) return undefined
+    const { handle, question } = prepared
+    if (replay && !supportsBillingContinuation(handle)) return undefined
     const accountFor = handle.accountFor
     if (typeof accountFor !== 'function') return undefined
     const requested = input.deadlineMs ?? 1500
@@ -915,39 +1117,15 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
       timer = setTimeout(stop, deadlineMs)
       timer.unref()
     })
-    const cap = input.holdWaitMaxS
-    if (typeof cap === 'number' && Number.isFinite(cap)) {
-      request.hold_wait_max_s = Math.max(0, Math.floor(cap))
-    }
-    if (input.refusals === true) request.refusals = true
-    if (input.paidCredits === true) request.paid_credits = true
-    if (waitsForCapacity) request.waits_for_capacity = true
-    if (waitsForCapacity && sendsSelectionWait(input))
-      request.waits_for_selection = true
-    const warmCredentialId = input.warmCredentialId
-    if (
-      isBoundedControlFreeString(warmCredentialId, 256) &&
-      input.candidates.some(
-        (candidate) => candidate.credentialId === warmCredentialId,
-      )
-    ) {
-      request.warm_credential = warmCredentialId
-    }
-    const candidates = candidateView(input.candidates)
-    // A first ask with nothing usable sends no view, so routing is unrestricted
-    // as before. A continue ask always sends one: an empty view after the only
-    // account was refused tells routing nothing is left to offer, where a
-    // missing view would let it hand back the refused account.
-    if (
-      candidates.accounts.length > 0 ||
-      request.mode === 'continue' ||
-      candidatesReread
-    )
-      request.candidates = candidates
     signal?.throwIfAborted()
+    if (billingWait && question.billing) {
+      billingWait.question = question
+      billingWait.sent = true
+      billingWait.recheck = false
+    }
     const pending: unknown = accountFor.call(
       handle,
-      request,
+      question.request,
       signal ? { deadlineMs, signal } : { deadlineMs },
     )
     if (!isObject(pending) || typeof pending.then !== 'function')
@@ -964,10 +1142,19 @@ async function askRoutingOnce<Candidate extends RoutingCandidate>(
       return undefined
     }
     signal?.throwIfAborted()
-    if (input.refusals === true && isObject(answer) && 'refused' in answer) {
+    if (
+      question.request.refusals === true &&
+      isObject(answer) &&
+      'refused' in answer
+    ) {
       return refusalFor(answer.refused)
     }
-    return selectionFor(answer, input.candidates)
+    return selectionFor(
+      answer,
+      input.candidates,
+      question.asksContinueBilling,
+      question.billing,
+    )
   } catch {
     // The process-global bridge is optional and must not break authentication.
     return undefined
@@ -1024,9 +1211,14 @@ export type RoutingCapacityWaitReason = 'capacity' | 'no_answer' | 'selection'
 /**
  * Retry the same routing question until capacity opens or routing gives a
  * different answer. An initial missing answer returns undefined as usual.
- * Every retry keeps the original `requestId` and, for a continue, `after`.
- * Supply a `requestId` and use that same id in later account reports for model
- * requests sent on the login selected by this question.
+ * Retries keep the original `requestId` except for a billing continuation:
+ * rechecking a capacity refusal uses a fresh id with the same `after` and proof.
+ * A missing answer during that wait repeats the last billing question unchanged.
+ * Use the returned `requestId` for a billing continuation's account reports and
+ * as `after` for the next billing continuation; otherwise use the supplied id.
+ * An undefined billing continuation answer means do not send; end with the
+ * provider's refusal, not a local choice or a fresh ask. Do not separately report
+ * `credential_refused` for that refusal, which routing records from the proof.
  * After a capacity refusal, retry a missing answer after one second: routing
  * already reported a full cap, and silence does not show capacity has opened.
  * A custom `sleep(ms, signal, { reason })` gets `capacity` after a capacity
@@ -1034,7 +1226,8 @@ export type RoutingCapacityWaitReason = 'capacity' | 'no_answer' | 'selection'
  * while routing has no account to select.
  * Its details also carry `cause` when a capacity refusal names one, such as
  * `saved_reset` while Thalamus uses a saved limit reset for the run.
- * `currentCandidates` is called before each repeated ask, because a login can
+ * `currentCandidates` is called before each repeated ask (except for a billing
+ * question repeated after a missing answer), because a login can
  * change or stop being allowed during a long wait. Routing then picks among
  * the new list only; an empty list is sent as such. An error it throws ends
  * the wait. Without it, every ask offers `input.candidates`.
@@ -1095,11 +1288,18 @@ export async function askRoutingUntilCapacity<
             : randomUUID(),
         }
   const waitsForSelection = sendsSelectionWait(request)
+  const billingWait: BillingWait = { sent: false, recheck: false }
   let waitingForCapacity = false
   let candidatesReread = false
   while (true) {
     signal?.throwIfAborted()
-    const answer = await askRoutingOnce(request, true, candidatesReread)
+    billingWait.sent = false
+    const answer = await askRoutingOnce(
+      request,
+      true,
+      candidatesReread,
+      billingWait,
+    )
     signal?.throwIfAborted()
     let waitMs = CAPACITY_RETRY_MS
     let reason: RoutingCapacityWaitReason
@@ -1125,6 +1325,8 @@ export async function askRoutingUntilCapacity<
       waitMs = selectionRetryMs(answer.refused.retryAfterSecs)
       reason = 'selection'
     } else if (answer === undefined && waitingForCapacity) {
+      // If the handle no longer supports billing continuations, nothing was sent.
+      if (billingWait.question && !billingWait.sent) return undefined
       reason = 'no_answer'
     } else {
       return answer
@@ -1135,7 +1337,12 @@ export async function askRoutingUntilCapacity<
     } finally {
       signal?.throwIfAborted()
     }
-    if (currentCandidates) {
+    if (billingWait.question && reason === 'capacity') {
+      // A confirmed refusal belongs to the old id. Use a fresh id to ask again.
+      request = { ...request, requestId: randomUUID() }
+      billingWait.recheck = true
+    }
+    if (currentCandidates && (!billingWait.question || billingWait.recheck)) {
       request = { ...request, candidates: await currentCandidates() }
       candidatesReread = true
     }
