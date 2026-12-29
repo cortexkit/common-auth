@@ -51,6 +51,7 @@ import {
   type ReorderVaultRosterOptions,
   type ReorderVaultRosterResult,
   readChangedVaultRoster,
+  readFreshVaultRoster,
   readVaultRoster,
   readVaultRosterForRequest,
   readVaultRosterRowForRequest,
@@ -62,6 +63,11 @@ import {
   type VaultRosterRow,
   vaultRoutingRows,
 } from './roster.js'
+import {
+  readSavedRosterScope,
+  type SavedRosterScope,
+  sameSavedRosterScope,
+} from './saved-roster.js'
 import { drainShutdown, shutdownWarning } from './shutdown.js'
 import type {
   ClaustrumUsageReading,
@@ -78,6 +84,8 @@ export interface ClaustrumConsumerOptions<Q = QuotaObservation>
    * never holds a token.
    */
   rosterPath: string
+  /** Show saved routes before the first list, while still asking the vault on each send. */
+  useSavedRoster?: boolean
   /** This host's enrollment token, written by setup. */
   tokenPath: string
   family: ClaustrumFamily
@@ -200,6 +208,7 @@ export interface HubMemberPort {
    * read means: it runs its inactive transition on the first one.
    */
   readAuthority(): Promise<boolean>
+  validateSavedRoster(): Promise<boolean>
   acquire(signal?: AbortSignal): Promise<CustodyLease>
   /** False once a lease was released or its connection ended. */
   leaseLive(lease: CustodyLease): boolean
@@ -304,6 +313,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   #refreshing?: Promise<VaultRosterFile | undefined>
   #roster?: VaultRosterFile
   #memoryOnlyRoster = false
+  #savedReady?: PromiseWithResolvers<void>
+  #savedScope?: SavedRosterScope
   /**
    * The grants named by this instance's latest discovery, with the view that
    * discovery committed. Memory only: the roster file never carries it.
@@ -341,6 +352,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
 
   constructor(options: ClaustrumConsumerOptions<Q>) {
     this.#options = options
+    if (options.useSavedRoster) this.#savedReady = Promise.withResolvers()
     this.#logger = options.logger ?? createLogger('claustrum')
     this.#warnShutdown = shutdownWarning(this.#logger, this.#shutdown.signal)
     this.#releaseQuotaWriter = retainVaultQuotaWriter(
@@ -368,6 +380,50 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   async #active(): Promise<boolean> {
     if (hasVaultHost()) return true
     return (await this.#options.isCustodyActive?.()) ?? true
+  }
+
+  #finishSavedRead(): void {
+    this.#savedReady?.resolve()
+    this.#savedReady = undefined
+  }
+
+  #forgetSavedRoster(): void {
+    this.#savedScope = undefined
+    if (this.#roster?.saved) this.#roster = undefined
+  }
+
+  async #validateSavedRoster(): Promise<boolean> {
+    const scope = this.#savedScope
+    if (!scope) return false
+    const current = await readSavedRosterScope(this.#options.tokenPath)
+    const active = await this.#active()
+    if (this.#savedScope !== scope || this.#shutdown.signal.aborted)
+      return false
+    if (active && sameSavedRosterScope(scope, current)) return true
+    this.#forgetSavedRoster()
+    return false
+  }
+
+  async #loadSavedRoster(): Promise<void> {
+    if (!this.#savedReady) return
+    const scope = await readSavedRosterScope(this.#options.tokenPath)
+    if (!scope) return
+    const file = await readFreshVaultRoster(this.#options.rosterPath).catch(
+      () => undefined,
+    )
+    if (!file) return
+    const reserved = new Set(this.#options.reservedRouteIds?.() ?? [])
+    if (file.rows.some(({ routeId }) => reserved.has(routeId))) return
+    this.#savedScope = scope
+    if (!(await this.#validateSavedRoster())) return
+    const roster = { ...file, saved: true } as const
+    this.#roster = roster
+    this.#finishSavedRead()
+    try {
+      this.#options.onRoster?.(roster)
+    } catch (error) {
+      this.#options.onError?.(error)
+    }
   }
 
   #wait<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -482,7 +538,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     return this.#options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
   }
 
-  /** The last committed roster this instance saw, without any I/O. */
+  /** The installed roster, including a marked saved roster, without any I/O. */
   snapshot(): VaultRosterFile | undefined {
     return this.#roster
   }
@@ -538,7 +594,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     )
   }
 
-  /** Rows for `/routing`, from the last committed roster. */
+  /** Rows for `/routing`, from the installed roster. */
   routingRows(): RoutingRow[] {
     return vaultRoutingRows(this.#roster)
   }
@@ -553,8 +609,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     noticedView?: string,
   ): Promise<VaultRosterFile | undefined> {
     if (this.#refreshing) return this.#refreshing
-    this.#refreshing = (async () => {
+    const refreshing = (async () => {
       if (!(await this.#active())) {
+        this.#forgetSavedRoster()
         this.#roster = undefined
         this.#grantReach = undefined
         this.#stopWatch()
@@ -567,6 +624,15 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         this.#insula = undefined
         return undefined
       }
+      if (this.#savedReady) {
+        await this.#loadSavedRoster()
+        this.#finishSavedRead()
+        if (!(await this.#active())) {
+          this.#forgetSavedRoster()
+          return undefined
+        }
+      }
+      const savedScope = this.#savedScope
       const custody = await this.#getCustody()
       // Capture the inventory so its grant fields can be kept beside the roster;
       // the roster file itself never stores them.
@@ -580,7 +646,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         onInventory: (inventory) => {
           discovered = inventory
         },
-        isActive: () => this.#active(),
+        isActive: savedScope
+          ? () => this.#validateSavedRoster()
+          : () => this.#active(),
         signal: this.#shutdown.signal,
         projection: () => ({
           reservedRouteIds: new Set(this.#options.reservedRouteIds?.() ?? []),
@@ -593,12 +661,16 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
           now: (this.#options.now ?? Date.now)(),
         }),
       })
+      // The discovery lease can return a peer's file without listing. That
+      // does not complete this process's first list or replace its saved mark.
+      if (this.#roster?.saved && !discovered) return undefined
       if (roster && revision !== vaultQuotaFlushRevision(path)) {
         this.#assertOpen()
         roster = await this.#readRoster()
       } else roster = pendingVaultQuota(path, roster)
       this.#assertOpen()
-      const changed = roster?.view !== this.#roster?.view
+      const changed = this.#roster?.saved || roster?.view !== this.#roster?.view
+      this.#savedScope = undefined
       this.#roster = roster
       // Discovery may have installed a different file than the last watched
       // tick saw. The first tick after discovery takes a new cache token.
@@ -611,12 +683,23 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         this.#grantReach = discovered.grantReach
           ? { view: roster.view, reach: discovered.grantReach }
           : undefined
-      // Notify on view changes only: subscribers rewrite shared state on each
-      // notification, and the poll runs every few seconds.
+      // The first list replaces a saved snapshot even if the view is the same.
+      // After that, polling only notifies on view changes because subscribers
+      // may rewrite shared state on each notification.
       if (roster && changed) this.#options.onRoster?.(roster)
-      this.#discoveredAt = (this.#options.now ?? Date.now)()
+      if (discovered || !this.#options.useSavedRoster)
+        this.#discoveredAt = (this.#options.now ?? Date.now)()
       return roster
-    })().finally(() => {
+    })()
+    this.#refreshing = (
+      this.#options.useSavedRoster
+        ? refreshing.catch(async (error: unknown) => {
+            if (this.#savedScope) await this.#validateSavedRoster()
+            throw error
+          })
+        : refreshing
+    ).finally(() => {
+      this.#finishSavedRead()
       this.#refreshing = undefined
     })
     this.#track(this.#refreshing)
@@ -734,6 +817,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   #openWatch(): void {
     const custody = this.#custody
     if (this.#shutdown.signal.aborted || !custody) return
+    if (this.#options.useSavedRoster && this.#discoveredAt === undefined) return
     // The same entry point a host without a consumer uses, so both apply
     // notices, refusals and outages alike.
     this.#vaultWatch ??= custody.watchRoster({
@@ -936,8 +1020,11 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     if (this.#hub)
       return this.#hubAuthorize(this.#hub, routeId, signal, options)
     this.#assertOpen(signal)
-    const roster = this.#roster ?? (await this.#wait(this.refresh(), signal))
+    const roster = this.#options.useSavedRoster
+      ? await this.#rosterForRequest(routeId, () => this.refresh(), signal)
+      : (this.#roster ?? (await this.#wait(this.refresh(), signal)))
     if (!roster || !(await this.#active())) {
+      if (roster?.saved) this.#forgetSavedRoster()
       this.#custody?.close()
       this.#custody = undefined
       this.#stopWatch()
@@ -948,9 +1035,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         'Claustrum scoped custody is not active',
       )
     }
+    if (roster.saved) await this.#checkSavedDispatch(roster)
     const current = pendingVaultQuota(
       this.#options.rosterPath,
-      await readVaultRosterForRequest(this.#options.rosterPath),
+      await (roster.saved ? readFreshVaultRoster : readVaultRosterForRequest)(
+        this.#options.rosterPath,
+      ),
     )
     this.#assertOpen(signal)
     const observed = roster.rows.find((row) => row.routeId === routeId)
@@ -982,7 +1072,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       ...(signal ? [signal] : []),
     ])
     try {
-      return await custody.authorize(
+      if (roster.saved) await this.#checkSavedDispatch(roster)
+      const served = await custody.authorize(
         {
           credentialId: configured.credentialId,
           credentialType: configured.credentialType,
@@ -994,6 +1085,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         routeId,
         options,
       )
+      if (roster.saved) await this.#checkSavedDispatch(roster)
+      return served
     } finally {
       combined.dispose()
     }
@@ -1003,6 +1096,11 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   #hubHooks(): HubMemberHooks {
     return {
       discovery: (promise) => {
+        if (this.#savedReady)
+          void promise.then(
+            () => this.#finishSavedRead(),
+            () => this.#finishSavedRead(),
+          )
         const hub = this.#hub
         if (!hub || !this.#options.onDiscovery || this.#shutdown.signal.aborted)
           return
@@ -1013,9 +1111,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       },
       install: (roster, memoryOnly = false) => {
         if (this.#shutdown.signal.aborted) return
-        const changed = roster.view !== this.#roster?.view
+        const changed =
+          roster.saved !== this.#roster?.saved ||
+          roster.view !== this.#roster?.view
         this.#roster = pendingVaultQuota(this.#options.rosterPath, roster)
         this.#memoryOnlyRoster = memoryOnly
+        if (roster.saved) this.#finishSavedRead()
         // One subscriber's failure must not stop the hub's fan-out.
         if (changed)
           try {
@@ -1086,7 +1187,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     this.#assertOpen()
     if (!outcome) return undefined
     if (outcome.errors.has(hub.provider)) throw outcome.errors.get(hub.provider)
-    return this.#roster
+    return this.#roster?.saved ? undefined : this.#roster
   }
 
   /** Release this member's lease, or only `lease` when one is named. */
@@ -1094,6 +1195,37 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     if (lease && this.#lease !== lease) return
     this.#lease?.release()
     this.#lease = undefined
+  }
+
+  async #rosterForRequest(
+    routeId: string,
+    refresh: () => Promise<unknown>,
+    signal?: AbortSignal,
+  ): Promise<VaultRosterFile | undefined> {
+    const routable = () => {
+      const roster = this.#roster
+      return (
+        roster &&
+        (!roster.saved || roster.rows.some((row) => row.routeId === routeId))
+      )
+    }
+    if (routable()) return this.#roster
+    const refreshed = refresh()
+    const savedReady = this.#savedReady?.promise
+    if (savedReady) {
+      await this.#wait(Promise.race([savedReady, refreshed]), signal)
+      if (routable()) return this.#roster
+    }
+    await this.#wait(refreshed, signal)
+    return this.#roster
+  }
+
+  async #checkSavedDispatch(roster: VaultRosterFile): Promise<void> {
+    if (!roster.saved) return
+    const valid = await (this.#hub
+      ? this.#hub.validateSavedRoster()
+      : this.#validateSavedRoster())
+    if (!valid && (!this.#roster || this.#roster.saved)) throw notActive()
   }
 
   /** This member's lease, re-acquired once its connection has ended. */
@@ -1134,7 +1266,9 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     this.#assertOpen(signal)
     // A failed list rejects here; this member's own failed commit leaves it
     // without a roster, handled below.
-    if (!this.#roster) await this.#wait(hub.refresh(), signal)
+    if (this.#options.useSavedRoster) {
+      await this.#rosterForRequest(routeId, () => hub.refresh(), signal)
+    } else if (!this.#roster) await this.#wait(hub.refresh(), signal)
     const roster = this.#roster
     if (!(await hub.readAuthority())) {
       this.#dropLease()
@@ -1146,9 +1280,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         'route-unavailable',
         'Claustrum has no roster for this provider yet',
       )
+    if (roster.saved) await this.#checkSavedDispatch(roster)
     const current = pendingVaultQuota(
       this.#options.rosterPath,
-      await readVaultRosterForRequest(this.#options.rosterPath),
+      await (roster.saved ? readFreshVaultRoster : readVaultRosterForRequest)(
+        this.#options.rosterPath,
+      ),
     )
     this.#assertOpen(signal)
     const observed = roster.rows.find((row) => row.routeId === routeId)
@@ -1189,12 +1326,14 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       for (let attempt = 0; ; attempt++) {
         const lease = await this.#currentLease(hub, combined.signal)
         try {
+          if (roster.saved) await this.#checkSavedDispatch(roster)
           const served = await lease.custody.authorize(
             identity,
             combined.signal,
             routeId,
             options,
           )
+          if (roster.saved) await this.#checkSavedDispatch(roster)
           this.#issuedBy.set(served, lease)
           return served
         } catch (error) {
@@ -1231,7 +1370,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     reading: ClaustrumUsageReading
     receipt?: ClaustrumUsageReceipt
   }): void {
-    if (this.#shutdown.signal.aborted) return
+    if (this.#shutdown.signal.aborted || this.#roster?.saved) return
     try {
       const row = this.#roster?.rows.find(
         (row) => row.routeId === input.routeId,
@@ -1442,6 +1581,12 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
 
   async #readEditedRoster(): Promise<void> {
     const roster = await this.#readRoster()
+    // User edits may change the saved routing, but cannot confirm a vault list.
+    if (this.#roster?.saved) {
+      if (roster && roster.view === this.#roster.view)
+        this.#roster = { ...roster, saved: true }
+      return
+    }
     // Editing no routes writes nothing; a listed-empty hub member keeps
     // its memory roster even though there is still no file to read back.
     if (!roster && this.#memoryOnlyRoster) return
@@ -1462,6 +1607,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     attempt: QuotaReceipt,
   ): Promise<boolean> {
     this.#assertOpen()
+    if (this.#options.useSavedRoster && (!this.#roster || this.#roster.saved))
+      return false
     return recordVaultQuota(
       this.#options.rosterPath,
       {
@@ -1501,6 +1648,8 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
     personId?: string,
   ): Promise<boolean> {
     this.#assertOpen()
+    if (this.#options.useSavedRoster && (!this.#roster || this.#roster.saved))
+      return false
     return recordVaultAccountQuota(
       this.#options.rosterPath,
       {

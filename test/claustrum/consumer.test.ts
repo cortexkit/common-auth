@@ -151,6 +151,106 @@ function unauthorized() {
   return new Response(null, { status: 401 })
 }
 
+test('saved roster serves before the first list, and a new route waits for that list', async () => {
+  const f = await fixture()
+  const initial = await f.consumer.refresh()
+  const known = f.route(initial, 'oauth:test')
+  const later = f.route(initial, 'oauth:test:work')
+  const extra = f.rows.pop()
+  if (!extra) throw new Error('missing fixture row')
+  await f.consumer.refresh()
+  f.rows.push(extra)
+  await f.consumer.dispose()
+
+  const enteredList = deferred<void>()
+  const finishList = deferred<void>()
+  hooks.lifetime.unpark(() => finishList.resolve())
+  const published: VaultRosterFile[] = []
+  const firstAnswer = mock(() => {})
+  let refuse = false
+  const consumer = managedConsumer({
+    ...f.options,
+    useSavedRoster: true,
+    onRoster: (roster) => published.push(roster),
+    onFirstAnswer: firstAnswer,
+    connect: async () => ({
+      ...f.client,
+      getScoped: async (input) => {
+        if (refuse)
+          throw new ClaustrumCredentialError('not_found', 'permanent', 'gone')
+        return f.client.getScoped(input)
+      },
+      listScoped: async () => {
+        enteredList.resolve()
+        await finishList.promise
+        return { rows: f.rows, view: 'v', ...unknownGrants }
+      },
+    }),
+  })
+  const dispatch = mock(async () => new Response('served'))
+  const serving = consumer.send(known, dispatch, { site: 'model' })
+  await enteredList.promise
+  expect(published.map((roster) => roster.saved)).toEqual([true])
+  expect(await (await serving).text()).toBe('served')
+  expect(firstAnswer).toHaveBeenCalledTimes(1)
+  expect(f.gets.map(({ credentialId }) => credentialId)).toEqual(['oauth:test'])
+  refuse = true
+  await expect(
+    consumer.send(known, dispatch, { site: 'model' }),
+  ).rejects.toMatchObject({
+    code: 'not_found',
+  })
+  expect(dispatch).toHaveBeenCalledTimes(1)
+  refuse = false
+
+  const waiting = consumer.authorize(later)
+  expect(consumer.snapshot()?.saved).toBe(true)
+  finishList.resolve()
+  expect((await waiting).credentialId).toBe('oauth:test:work')
+  expect(consumer.snapshot()?.saved).toBeUndefined()
+  expect(published.map((roster) => roster.saved)).toEqual([true, undefined])
+})
+
+test('saved roster is not installed if vault mode goes off while its file is read', async () => {
+  const f = await fixture()
+  await f.consumer.refresh()
+  await f.consumer.dispose()
+  const read = rosterFile.readFreshVaultRoster
+  const entered = deferred<void>()
+  const gate = deferred<void>()
+  hooks.lifetime.unpark(() => gate.resolve())
+  let active = true
+  const onRoster = mock(() => {})
+  const connect = mock(async () => f.client)
+  const held = spyOn(rosterFile, 'readFreshVaultRoster').mockImplementation(
+    async (path) => {
+      const file = await read(path)
+      entered.resolve()
+      await gate.promise
+      return file
+    },
+  )
+  try {
+    const consumer = managedConsumer({
+      ...f.options,
+      useSavedRoster: true,
+      isCustodyActive: () => active,
+      onRoster,
+      connect,
+    })
+    const refreshing = consumer.refresh()
+    await entered.promise
+    active = false
+    gate.resolve()
+    expect(await refreshing).toBeUndefined()
+    expect(consumer.snapshot()).toBeUndefined()
+    expect(onRoster).not.toHaveBeenCalled()
+    expect(connect).not.toHaveBeenCalled()
+  } finally {
+    held.mockRestore()
+  }
+})
+
 test.each(['key', 'token', 'basic', { other: 'future-scheme' }] as const)(
   'send refuses unsupported served auth scheme %j before dispatch',
   async (scheme) => {

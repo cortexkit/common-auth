@@ -2687,6 +2687,109 @@ async function eventually(predicate: () => boolean) {
   }
 }
 
+for (const useSavedRoster of [true, undefined] as const) {
+  test(`hub saved roster ${useSavedRoster ? 'opt-in' : 'off by default'}: the real list still controls readiness`, async () => {
+    const seed = await hubFixture()
+    const seeded = seed.member('beta')
+    await seeded.refresh()
+    const route = seed.route(seeded, 'beta')
+    await seed.hub.dispose()
+
+    const f = await hubFixture({ dir: seed.dir, hub: { useSavedRoster } })
+    f.vault.holdConnects = true
+    f.vault.grants = 1
+    const gate = deferred<void>()
+    hooks.lifetime.unpark(() => gate.resolve())
+    f.vault.listGate = gate.promise
+    const beta = f.member('beta')
+    const refreshing = beta.refresh()
+    await until(() => f.vault.held.length === 1, 'the held connection')
+    expect(beta.snapshot()?.saved).toBe(useSavedRoster)
+    expect(f.vault.gets).toEqual([])
+    const authorize = beta.authorize(route)
+    f.vault.held[0]?.resolve()
+    await until(() => f.vault.lists === 1, 'the held list')
+    expect(f.hub.refusals()).toBeUndefined()
+    expect(beta.grantReach()).toBeUndefined()
+    expect(f.vault.watches).toBe(0)
+    if (useSavedRoster) {
+      expect((await authorize).credentialId).toBe('apikey:beta:main')
+      expect(f.vault.gets).toEqual(['apikey:beta:main'])
+      expect(
+        await beta.recordAccountQuota(route, 'beta-main', {
+          checkedAt: 100,
+          readings: [{ label: 'primary', usedPercent: 20 }],
+        }),
+      ).toBe(false)
+    } else {
+      expect(beta.snapshot()).toBeUndefined()
+      expect(f.vault.gets).toEqual([])
+    }
+    gate.resolve()
+    await refreshing
+    await authorize
+    expect(beta.grantReach()?.grants).toBe(1)
+    expect(f.rosters.beta.map((roster) => roster.saved)).toEqual(
+      useSavedRoster ? [true, undefined] : [undefined],
+    )
+    expect(
+      JSON.parse(await readFile(f.hub.rosterPath('beta'), 'utf8')),
+    ).not.toHaveProperty('saved')
+  })
+}
+
+for (const change of ['vault mode', 'enrollment token'] as const) {
+  test(`hub saved roster is cleared when the ${change} changes during startup`, async () => {
+    const seed = await hubFixture()
+    const seeded = seed.member('beta')
+    await seeded.refresh()
+    const route = seed.route(seeded, 'beta')
+    await seed.hub.dispose()
+
+    const f = await hubFixture({ dir: seed.dir, hub: { useSavedRoster: true } })
+    const gate = deferred<void>()
+    hooks.lifetime.unpark(() => gate.resolve())
+    f.vault.listGate = gate.promise
+    const beta = f.member('beta')
+    const refreshing = beta.refresh()
+    await until(() => f.vault.lists === 1, 'the held list')
+    expect(beta.snapshot()?.saved).toBe(true)
+    if (change === 'vault mode') f.setActive(false)
+    else await writeToken(f.dir, '02'.repeat(32))
+    await expect(beta.authorize(route)).rejects.toMatchObject({
+      kind: 'not-active',
+    })
+    expect(beta.snapshot()).toBeUndefined()
+    gate.resolve()
+    expect(await refreshing).toBeUndefined()
+    expect(f.vault.gets).toEqual([])
+    expect(f.rosters.beta.map((roster) => roster.saved)).toEqual([true])
+  })
+}
+
+test('hub saved roster survives a failed list but cannot serve through a cold outage', async () => {
+  const seed = await hubFixture()
+  const seeded = seed.member('beta')
+  await seeded.refresh()
+  const route = seed.route(seeded, 'beta')
+  await seed.hub.dispose()
+
+  const f = await hubFixture({
+    dir: seed.dir,
+    hub: { useSavedRoster: true, now: () => 10_000 },
+  })
+  f.vault.listFails = offline
+  f.vault.getFails = offline
+  const beta = f.member('beta')
+  await expect(beta.refresh()).rejects.toBeInstanceOf(ClaustrumUnreachableError)
+  expect(beta.snapshot()?.saved).toBe(true)
+  expect(f.hub.refusals()).toBeUndefined()
+  await expect(
+    exhaustReceiptWait(beta.authorize(route), f.timers),
+  ).rejects.toBeInstanceOf(ClaustrumUnreachableError)
+  expect(beta.snapshot()?.saved).toBe(true)
+})
+
 test('hub empty member: a list with no rows commits only to memory with no file writes or locks', async () => {
   const f = await hubFixture()
   const beta = f.member('beta')

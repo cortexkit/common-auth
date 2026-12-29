@@ -92,6 +92,8 @@ export interface VaultRosterRow {
 export interface VaultRosterFile {
   version: 1
   view?: string
+  /** Memory only: routing loaded from disk before this process listed. */
+  saved?: true
   /**
    * False when the vault's reply carried records this consumer could not use.
    * An incomplete reply never removes an account it may still hold: every

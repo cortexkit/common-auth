@@ -56,6 +56,11 @@ import {
   type VaultRosterSeed,
   vaultRosterSeed,
 } from './roster.js'
+import {
+  readSavedRosterScope,
+  type SavedRosterScope,
+  sameSavedRosterScope,
+} from './saved-roster.js'
 import { drainShutdown, shutdownWarning } from './shutdown.js'
 import { SAFETY_POLL_MS, type WatchMode } from './watch.js'
 
@@ -102,6 +107,8 @@ export interface ClaustrumDiscoveryHubOptions {
   groupByPerson?: boolean
   /** This host's enrollment token, written by setup. */
   tokenPath: string
+  /** Show saved routes before the first list, for every member. */
+  useSavedRoster?: boolean
   /**
    * The plugin's classifying family. A legacy `ClaustrumFamily` names no
    * member for any row and is refused.
@@ -269,7 +276,15 @@ interface PendingConnect {
 interface Run {
   /** Known once the run holds the hub's own lease. */
   generation?: Generation
+  /** Detects vault mode changes during the saved roster read, before the lease. */
+  epoch?: number
   readonly promise: Promise<HubRefreshOutcome | undefined>
+}
+
+type MemberBase = { file?: VaultRosterFile } | Error
+interface BaseRead {
+  folders?: Error
+  bases: Map<MemberEntry, MemberBase>
 }
 
 /** How one member's roster commit ended: its roster, or why it failed. */
@@ -455,6 +470,8 @@ export class ClaustrumDiscoveryHub {
   #active?: boolean
   /** Counts inactive transitions, so local work started before one stops. */
   #epoch = 0
+  #triedSavedRoster = false
+  #savedScope?: SavedRosterScope
   #committed?: Committed
   #discoveredAt?: number
   #timer?: ReturnType<typeof setTimeout>
@@ -554,6 +571,7 @@ export class ClaustrumDiscoveryHub {
       'family',
       'connect',
       'isCustodyActive',
+      'useSavedRoster',
       'insula',
       'pollIntervalMs',
       'routePrefix',
@@ -571,6 +589,7 @@ export class ClaustrumDiscoveryHub {
       start: () => this.start(),
       refresh: () => this.#refresh(),
       readAuthority: () => this.#readAuthority(),
+      validateSavedRoster: () => this.#validateSavedRoster(),
       acquire: (signal) => this.acquire(signal),
       leaseLive: (lease) => this.#leaseLive(lease),
       grantReach: (view) =>
@@ -589,6 +608,7 @@ export class ClaustrumDiscoveryHub {
     }
     const consumerOptions = {
       rosterPath: entry.path,
+      ...(this.#options.useSavedRoster && { useSavedRoster: true }),
       ...(options.reservedRouteIds && {
         reservedRouteIds: options.reservedRouteIds,
       }),
@@ -618,12 +638,14 @@ export class ClaustrumDiscoveryHub {
     const install = (roster: VaultRosterFile) => {
       // A peer cannot reactivate an off or closed member, or install routes
       // that collide with this plugin instance's local pool.
+      const current = hooks.roster()
       if (
         entry.closed ||
         this.#active !== true ||
         !this.#current ||
         !this.#live(this.#current) ||
-        !hooks.roster() ||
+        !current ||
+        current.saved ||
         this.#collides(hooks, roster)
       )
         return
@@ -951,6 +973,7 @@ export class ClaustrumDiscoveryHub {
   /** Vault mode went off. Kept receipts never survive into local mode. */
   #deactivate(): void {
     this.#epoch++
+    this.#savedScope = undefined
     const current = this.#current
     if (current) this.#end(current, notActive())
     this.#own = undefined
@@ -964,6 +987,19 @@ export class ClaustrumDiscoveryHub {
       entry.hooks?.reset()
       forgetPendingVaultDiscovery(entry.path)
     }
+  }
+
+  async #validateSavedRoster(): Promise<boolean> {
+    const scope = this.#savedScope
+    if (!scope) return false
+    const current = await readSavedRosterScope(this.#options.tokenPath)
+    if (!(await this.#readAuthority()) || this.#savedScope !== scope)
+      return false
+    if (sameSavedRosterScope(scope, current)) return true
+    this.#savedScope = undefined
+    for (const entry of this.#open())
+      if (entry.hooks?.roster()?.saved) entry.hooks.reset()
+    return false
   }
 
   // --- discovery ---
@@ -1004,8 +1040,13 @@ export class ClaustrumDiscoveryHub {
       return Promise.reject(error)
     }
     const running = this.#run
-    if (running && !running.generation?.ended) return running.promise
-    const run: { generation?: Generation; promise?: Run['promise'] } = {}
+    if (
+      running &&
+      !running.generation?.ended &&
+      (running.epoch === undefined || running.epoch === this.#epoch)
+    )
+      return running.promise
+    const run: Omit<Run, 'promise'> & { promise?: Run['promise'] } = {}
     const promise = this.#track(
       this.#discover(run).finally(() => {
         if (this.#run === run) this.#run = undefined
@@ -1025,59 +1066,61 @@ export class ClaustrumDiscoveryHub {
    * still current. A member that this list did not commit is marked pending,
    * so a later tick lists again.
    */
-  async #discover(run: {
-    generation?: Generation
-  }): Promise<HubRefreshOutcome | undefined> {
-    if (!(await this.#readAuthority())) return undefined
-    const own = await this.#ownLease()
+  async #discover(
+    run: Omit<Run, 'promise'>,
+  ): Promise<HubRefreshOutcome | undefined> {
+    if (!(await this.#readAuthority())) {
+      if (this.#options.useSavedRoster) this.#triedSavedRoster = true
+      return undefined
+    }
+    let baseRead: BaseRead | undefined
+    if (this.#options.useSavedRoster) {
+      const epoch = this.#epoch
+      run.epoch = epoch
+      if (!this.#triedSavedRoster) {
+        this.#triedSavedRoster = true
+        const live = () =>
+          epoch === this.#epoch && !this.#shutdown.signal.aborted
+        const scope = await readSavedRosterScope(this.#options.tokenPath)
+        baseRead = await this.#readBases(live)
+        if (!baseRead || !live() || !(await this.#readAuthority()) || !live())
+          return undefined
+        if (scope && !baseRead.folders)
+          await this.#installSavedRosters(scope, baseRead.bases, live)
+        if (!live()) return undefined
+      }
+    }
+    const savedScope = this.#savedScope
+    const savedStillCurrent = () =>
+      this.#savedScope === savedScope && this.#validateSavedRoster()
+    let own: LeaseState
+    try {
+      own = await this.#ownLease()
+    } catch (error) {
+      if (this.#savedScope) await this.#validateSavedRoster()
+      if (run.epoch !== undefined && run.epoch !== this.#epoch) return undefined
+      throw error
+    }
     const generation = own.generation
     run.generation = generation
+    if (savedScope && !(await savedStillCurrent())) return undefined
+    if (run.epoch !== undefined && run.epoch !== this.#epoch) return undefined
     if (!this.#live(generation)) return undefined
-    // Folders that could not be made owner-only fail every member's commit,
-    // as an unreadable base fails its member's: each is marked pending.
-    const folders = await this.#ensureRosterDirectories().then(
-      () => undefined,
-      (error: unknown) =>
-        error instanceof Error ? error : new Error(String(error)),
-    )
-    // A generation that ended may still have member commits in flight. A
-    // commit that passed its last generation check just before vault mode
-    // went off still renames its file afterwards, so its older listing can
-    // land after this run read that file. The base-view rule below would
-    // then take it for another process's newer commit and keep it over this
-    // list. The files are read only once every such commit has settled.
-    await this.#settleFanOuts()
-    if (!this.#live(generation)) return undefined
-    // What each member's file held before the list. Another process may
-    // commit while this list runs; the base-view rule then keeps its newer
-    // roster rather than replacing it with this older listing. Each file is
-    // read on its own, so the reads run together.
-    const bases = new Map<MemberEntry, { file?: VaultRosterFile } | Error>(
-      await Promise.all(
-        [...this.#members.values()].map(
-          async (entry) =>
-            [
-              entry,
-              await readFreshVaultRoster(entry.path).then(
-                (file) => (file ? { file } : {}),
-                (error: unknown) =>
-                  error instanceof Error ? error : new Error(String(error)),
-              ),
-            ] as const,
-        ),
-      ),
-    )
-    if (!this.#live(generation)) return undefined
+    baseRead ??= await this.#readBases(() => this.#live(generation))
+    if (!baseRead || !this.#live(generation)) return undefined
+    const { bases, folders } = baseRead
     let inventory: VaultInventory
     try {
       inventory = await own.custody.discover(generation.controller.signal)
     } catch (error) {
+      if (this.#savedScope) await this.#validateSavedRoster()
       if (!this.#live(generation)) return undefined
       // Every pending member missed this list too.
       for (const entry of this.#members.values())
         if (entry.pending) this.#markPending(entry)
       throw error
     }
+    if (savedScope && !(await savedStillCurrent())) return undefined
     if (!this.#live(generation)) return undefined
     // Every member's commit starts at once and none waits for another: each
     // touches only its own roster file and, if needed, takes its locks (its
@@ -1105,6 +1148,7 @@ export class ClaustrumDiscoveryHub {
     } finally {
       this.#fanOuts.delete(fanOut)
     }
+    if (savedScope && !(await savedStillCurrent())) return undefined
     if (!this.#live(generation)) return undefined
     const errors = new Map<string, unknown>()
     let complete = true
@@ -1149,6 +1193,11 @@ export class ClaustrumDiscoveryHub {
       } else this.#publishRoster(entry, roster)
     }
     if (!this.#live(generation)) return undefined
+    if (
+      this.#savedScope &&
+      !members.some((entry) => entry.hooks?.roster()?.saved)
+    )
+      this.#savedScope = undefined
     this.#retainUnion()
     // The committed view, and the refusals and grant reach tied to it, move
     // only when every member committed this listing.
@@ -1163,6 +1212,61 @@ export class ClaustrumDiscoveryHub {
     return { errors }
   }
 
+  async #readBases(live: () => boolean): Promise<BaseRead | undefined> {
+    // Folders that could not be made owner-only fail every commit; an
+    // unreadable base fails only that member's commit.
+    const folders = await this.#ensureRosterDirectories().then(
+      () => undefined,
+      (error: unknown) =>
+        error instanceof Error ? error : new Error(String(error)),
+    )
+    // A rename already permitted in a retired generation may finish after the
+    // generation ends. Wait so it cannot pass for a newer peer commit.
+    await this.#settleFanOuts()
+    if (!live()) return undefined
+    const bases = new Map<MemberEntry, MemberBase>(
+      await Promise.all(
+        [...this.#members.values()].map(
+          async (entry) =>
+            [
+              entry,
+              await readFreshVaultRoster(entry.path).then(
+                (file) => (file ? { file } : {}),
+                (error: unknown) =>
+                  error instanceof Error ? error : new Error(String(error)),
+              ),
+            ] as const,
+        ),
+      ),
+    )
+    return { folders, bases }
+  }
+
+  async #installSavedRosters(
+    scope: SavedRosterScope,
+    bases: ReadonlyMap<MemberEntry, MemberBase>,
+    live: () => boolean,
+  ): Promise<void> {
+    const current = await readSavedRosterScope(this.#options.tokenPath)
+    if (
+      !(await this.#readAuthority()) ||
+      !live() ||
+      !sameSavedRosterScope(scope, current)
+    )
+      return
+    for (const entry of this.#open()) {
+      const base = bases.get(entry)
+      const file = base instanceof Error ? undefined : base?.file
+      const hooks = entry.hooks
+      if (!file || !hooks || hooks.roster() || this.#collides(hooks, file))
+        continue
+      // Only this member is starting from this file. A disk seed is not a
+      // publication to peer hubs and does not advance the committed view.
+      this.#savedScope = scope
+      hooks.install({ ...file, saved: true })
+    }
+  }
+
   /**
    * Commit one member's share of `inventory` to its roster file over the
    * base view read before the list. Every failure is returned, not thrown,
@@ -1172,7 +1276,7 @@ export class ClaustrumDiscoveryHub {
     entry: MemberEntry,
     hooks: HubMemberHooks,
     inventory: VaultInventory,
-    base: { file?: VaultRosterFile } | Error | undefined,
+    base: MemberBase | undefined,
     generation: Generation,
   ): Promise<MemberCommit> {
     const share: VaultInventory = {
@@ -1370,6 +1474,7 @@ export class ClaustrumDiscoveryHub {
       const content = JSON.stringify(file)
       if (content === entry.seen) continue
       const memory = hooks.roster()
+      if (memory?.saved) continue
       if (!memory || memory.view !== file.view || this.#collides(hooks, file)) {
         entry.pending ??= { failures: 0, wait: 0 }
         continue
@@ -1403,6 +1508,7 @@ export class ClaustrumDiscoveryHub {
 
   /** Open the one vault watch on the hub's own lease, once per generation. */
   #openWatch(): void {
+    if (this.#options.useSavedRoster && this.#discoveredAt === undefined) return
     const own = this.#own
     const state = own && this.#leases.get(own)
     if (!own || !state || !this.#leaseLive(own) || this.#active !== true) return

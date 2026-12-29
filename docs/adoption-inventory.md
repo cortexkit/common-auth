@@ -840,7 +840,7 @@ Members are built only by `hub.member(provider, options)` with the new
 and throws `wrong-consumer` for a provider outside the member set, a second
 build of one provider, or a hub-owned field (`rosterPath`, `tokenPath`,
 `family`, `connect`, `isCustodyActive`, `insula`, `pollIntervalMs`,
-`routePrefix`, `mapAccount`, `groupByPerson`, `sameAccount`) passed through a cast. The hub gives member `P`
+`routePrefix`, `mapAccount`, `groupByPerson`, `sameAccount`, `useSavedRoster`) passed through a cast. The hub gives member `P`
 the roster path `hub.rosterPath(P)` =
 `<stateDir>/rosters/<hostGeneration>/<fingerprint>/<P>.json`, where the
 fingerprint is 16 hex digits of a SHA-256 over the canonical JSON of
@@ -862,8 +862,24 @@ shared custody's; `authorize()` holds one custody lease at a time;
 `decline()` retains kept receipts against the union of every member's roster;
 `close()`/`dispose()` release the lease and never close the shared custody.
 A member without a roster while vault mode is on fails `route-unavailable` on
-its own. `ClaustrumConsumerOptions` and consumers built with them are
-unchanged.
+its own.
+
+Set `useSavedRoster: true` on `ClaustrumConsumer` or on the hub for all its
+members. It is off by default. On startup the consumer can publish the saved
+roster for its configured path before the vault connects or lists. This
+snapshot has `saved: true`; the mark is not written to disk. A request for a
+saved route still checks the current file and asks the vault for that exact
+credential. A route not in the saved roster waits for the list. A failed list
+leaves the saved snapshot in place, but the normal vault outage rules still
+apply. Turning off vault mode or detecting a changed host or enrollment while
+starting clears the saved snapshot.
+
+Use the discovery promise to wait for the real list, not the first roster
+notification. The real list replaces the saved snapshot even if the file did
+not change. Grant reach, refusals, watches and quota writes still wait for the
+list. Installing a saved roster does not fire `onFirstAnswer` or `onReachable`;
+those still reflect a real vault answer, including an answer to a credential
+request before the list finishes.
 
 `hub.acquire(signal?)` returns a `CustodyLease { custody, generation, release()
 }`. Each connection is one generation; its lease count includes acquirers still
