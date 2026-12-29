@@ -315,6 +315,16 @@ export interface ClaustrumScopedAttempt {
    */
   readonly projectId?: string
   /**
+   * What the vault's list said about this credential when the receipt was
+   * served, for spending records. Neither member is a secret. It comes from the
+   * newest list this process held in memory when it asked for the receipt, and
+   * only if that row describes the record that was served. So it is absent
+   * before the first list, when that list has no single row for the credential,
+   * and when another sign-in has taken the credential's id. It never changes
+   * afterwards: a kept receipt repeats what it was first served with.
+   */
+  readonly rowFacts?: Pick<VaultRowFacts, 'providerIds' | 'authMethod'>
+  /**
    * Kept in memory only and hidden from JSON.stringify and object spreads, so
    * logging a receipt never leaks it. Authorize again for every dispatch and retry.
    */
@@ -358,6 +368,8 @@ interface ReceiptProvenance {
 interface AppliedListing {
   readonly listing: number
   readonly token: string
+  /** The rows as listed, whether or not this family can use them. */
+  readonly rows: readonly ScopedRow[]
   /** Absent when an undecodable row could be any credential. */
   readonly inventory?: VaultInventory
 }
@@ -682,6 +694,95 @@ function rowFactsOf(
     providerIds: includeProviderIds ? metadata.providerIds : undefined,
     authMethod: metadata.authMethod,
   }
+}
+
+interface ListedRowFacts {
+  readonly recordVersion: number
+  readonly accountIdentity?: string
+  readonly personId?: string
+  readonly facts: NonNullable<ClaustrumScopedAttempt['rowFacts']>
+}
+
+/**
+ * A frozen copy of what the one row listed for `credentialId` says, with the
+ * record it said it about. Rows are read only when a receipt is requested, not
+ * while listing, because discovery for a `ClaustrumFamily` must not depend on
+ * `providerIds`. These facts only describe a send, so a row that cannot be
+ * read leaves them out instead of failing it.
+ */
+function listedRowFacts(
+  rows: readonly ScopedRow[],
+  credentialId: string,
+): ListedRowFacts | undefined {
+  try {
+    const [row, duplicate] = rows.filter(({ id }) => id === credentialId)
+    // Two rows with one id may disagree, and nothing says which one applies.
+    if (!row || duplicate) return undefined
+    const { providerIds, authMethod } = rowFactsOf(row)
+    // The vault client turns a missing provider list into an empty one, so an
+    // empty list doesn't say anything.
+    const facts = {
+      ...(Array.isArray(providerIds) &&
+        providerIds.length > 0 &&
+        providerIds.every((id) => typeof id === 'string') && {
+          providerIds: Object.freeze([...providerIds]),
+        }),
+      ...(typeof authMethod === 'string' && authMethod && { authMethod }),
+    }
+    if (Object.keys(facts).length === 0) return undefined
+    return {
+      recordVersion: row.recordVersion,
+      accountIdentity: row.accountId?.trim() ? row.accountId : undefined,
+      personId: personIdOf(row),
+      facts: Object.freeze(facts),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The listed facts if they describe the record that was served. The vault can
+ * put another sign-in under the same credential id, so the id alone proves
+ * nothing. A token refresh raises the version without a new list; an older row
+ * therefore still counts, but only for the same account and person. Anything
+ * unclear leaves the facts out: a wrong sign-in in a spending record is worse
+ * than none.
+ */
+function factsOfServedRecord(
+  listed: ListedRowFacts | undefined,
+  served: {
+    readonly recordVersion: number
+    readonly accountIdentity: string | undefined
+    readonly personId: string | undefined
+  },
+  sameAccount: SameAccount | undefined,
+): ClaustrumScopedAttempt['rowFacts'] {
+  if (!listed || listed.recordVersion > served.recordVersion) return undefined
+  const sameVersion = listed.recordVersion === served.recordVersion
+  const { accountIdentity, personId } = listed
+  // One version is one record, so there a missing name is no contradiction.
+  if (accountIdentity === undefined || served.accountIdentity === undefined) {
+    if (!sameVersion) return undefined
+  } else {
+    try {
+      if (
+        !accountIdentityMatches(
+          accountIdentity,
+          served.accountIdentity,
+          sameAccount,
+        )
+      )
+        return undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (personId !== served.personId) {
+    const bothKnown = personId !== undefined && served.personId !== undefined
+    if (bothKnown || !sameVersion) return undefined
+  }
+  return listed.facts
 }
 
 /**
@@ -1313,7 +1414,8 @@ export class ClaustrumScopedCustody {
         })
     }
     const listing = this.#applyListedVersions(inventory.rows)
-    this.#lastListing = { listing, token }
+    const { rows } = inventory
+    this.#lastListing = { listing, token, rows }
     const decodeFailures = inventoryDecodeFailures(inventory)
     if (decodeFailures) {
       this.#logger.warn('undecodable vault rows', {
@@ -1408,7 +1510,7 @@ export class ClaustrumScopedCustody {
       ...(classifying && { notMine }),
       ...(grantReach && { grantReach }),
     }
-    this.#lastListing = { listing, token, inventory: result }
+    this.#lastListing = { listing, token, rows, inventory: result }
     return result
   }
 
@@ -2019,6 +2121,13 @@ export class ClaustrumScopedCustody {
         'Claustrum dispatch requires a known account identity',
       )
     const listing = this.#listings
+    // Taken before the request: a list that arrives while it runs can already
+    // name another sign-in under this id. A list read with another enrollment
+    // may come from another vault.
+    const listed =
+      this.#lastListing?.token === token
+        ? listedRowFacts(this.#lastListing.rows, credentialId)
+        : undefined
     const served = await this.#call(
       () =>
         this.#client.getScoped({
@@ -2119,6 +2228,15 @@ export class ClaustrumScopedCustody {
           : accountIdentity !== undefined
             ? 'expected'
             : 'none'
+    const rowFacts = factsOfServedRecord(
+      listed,
+      {
+        recordVersion: served.recordVersion,
+        accountIdentity: servedIdentity,
+        personId: assertedPersonId,
+      },
+      this.#sameAccount,
+    )
     const attempt = Object.freeze(
       Object.defineProperty(
         {
@@ -2144,6 +2262,7 @@ export class ClaustrumScopedCustody {
           ...(served.projectId !== undefined && {
             projectId: served.projectId,
           }),
+          ...(rowFacts && { rowFacts }),
           recordVersion: served.recordVersion,
           expiresAtMs,
         },

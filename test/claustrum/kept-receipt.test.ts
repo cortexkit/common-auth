@@ -204,6 +204,35 @@ test('kept receipt survives a stopped daemon and recovers fresh without changing
   ])
 })
 
+test('kept receipt through the consumer repeats its row facts and writes none to disk', async () => {
+  let facts: object = { providerIds: ['first'], authMethod: 'oauth' }
+  const s = await scenario(false, (listing) => ({
+    ...listing,
+    rows: listing.rows.map((row) => Object.assign({}, row, facts)),
+  }))
+  const stored = await readFile(s.options.rosterPath, 'utf8')
+  await s.send()
+  facts = { providerIds: ['second'], authMethod: 'chatgpt' }
+  await s.consumer.refresh()
+  s.record.refuse = 'unavailable'
+  await s.send()
+  delete s.record.refuse
+  await s.consumer.refresh()
+  await s.send()
+  expect(s.sends.map((r) => [r.fromKeptReceipt, r.rowFacts])).toEqual([
+    [undefined, { providerIds: ['first'], authMethod: 'oauth' }],
+    [true, { providerIds: ['first'], authMethod: 'oauth' }],
+    [undefined, { providerIds: ['second'], authMethod: 'chatgpt' }],
+  ])
+  expect(await readFile(s.options.rosterPath, 'utf8')).toBe(stored)
+  for (const file of await readdir(s.dir, { withFileTypes: true })) {
+    if (!file.isFile()) continue
+    expect(await readFile(join(s.dir, file.name), 'utf8')).not.toMatch(
+      /providerIds|authMethod|rowFacts/,
+    )
+  }
+})
+
 const refusals = [
   'enrollment_revoked',
   'enrollment_invalid',

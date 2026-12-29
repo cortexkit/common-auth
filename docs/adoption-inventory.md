@@ -1808,11 +1808,11 @@ Routing's account ids are vault account ids, not plugin route ids or local pool
 row ids. Local pool rows are unknown to routing. No auth plugin adopts this
 client yet.
 
-Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `canContinueBilling`, `reportRouting`, `turnNotes`,
+Runtime exports: `accountChoice`, `askRouting`, `askRoutingUntilCapacity`, `billingSignIn`, `canContinueBilling`, `reportRouting`, `turnNotes`,
 `CACHE_WARM_STOP_REASONS`, `isCacheWarmStopReason`, `PLUGIN_WAIT_REASONS`. Type exports:
 `RoutingCandidate`, `AskRoutingInput`, `RoutingHold`, `RoutingSelection`, `RoutingRefusal`,
 `RoutingCapacityWaitReason`, `ReportRoutingInput`, `BillingUsage`, `BillingRequestKind`,
-`BillingOutcome`, `PluginWaitReason`.
+`BillingOutcome`, `BillingSignIn`, `PluginWaitReason`.
 
 | export | parameters | returns | errors |
 | --- | --- | --- | --- |
@@ -1820,6 +1820,8 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `canContinueBilling`, 
 | `askRouting(input)` (continue) | Adds `{ mode: 'continue', requestId, after?, exhausted }` to the base input | Sends `mode`, `request_id`, optional `after` and `exhausted` for a proved quota limit or definite sign-in signal | Invalid `after` or `exhausted.startedAtMs` is omitted; validation of the rest of the proof is unchanged |
 | `askRouting(input)` (billing continuation) | `{ mode: 'continue', requestId, after, exhausted: { limitWindow: 'billing_exhausted', admissionId, attemptId, accountId, credentialId, status, providerCode, startedAtMs, observedAtMs, uncharged: true, beforeOutput: true } }`; `after` names the question that chose the key that just ran out | Only asks a capable runner; a confirmed selection keeps the original admission id, provides the answering `requestId`, and may include `continueBilling: true` for another continuation | An invalid proof sends nothing; an unsupported handle or unconfirmed answer gives `undefined` |
 | `canContinueBilling(sessionId)` | session id | `true` only if the current handle advertises `account_continue_billing: true` | Missing or unreadable capability returns `false` |
+| `accountChoice(sessionId)` | session id | `string \| undefined`: what the handle's `account_choice()` says now | never throws and never logs; a missing function, a promise, a throw or a value that is not a non-empty string of at most 256 characters without control characters returns `undefined` |
+| `billingSignIn(facts, provider)` | a receipt's `rowFacts` (or `undefined`) and the provider id the plugin asked for | `{ provider?, authMethod? } \| undefined`, for `signIn` in a billing report | pure; `undefined` when neither member is known |
 | `askRouting(input)` (warm account hint) | Optional `warmCredentialId`: the vault credential id of the account the plugin's own sticky choice has this session on | Adds `warm_credential` to the account question only for a non-empty string of at most 256 characters, with no control characters (U+0000–U+001F or U+007F–U+009F), equal to a candidate's `credentialId` | Invalid or filtered-out hints are omitted without failing the call |
 | `askRoutingUntilCapacity(input, options)` | Same input, plus `{ signal?, now?, sleep?, currentCandidates? }`; a first ask may set `waitsForSelection: true` when the run holds no account yet | Waits on `concurrency_full` and retries missing answers while waiting; with `waitsForSelection`, also waits on `account_selection_refused` / `account_selection_unavailable`; otherwise returns the answer with the same type as `askRouting` with refusals enabled | Rejects with the signal's abort reason on cancellation |
 | `reportRouting(input)` | `{ sessionId, accountId, credentialId?, requestId?, startedAtMs? }` with `served` (`headers`), `exhausted` (`window: '5h' \| '7d', pool?, resetsAt?, observedAtMs?`), or `credential_refused` (`credentialId` required, `providerCode`) as `outcome` | `void`; fire-and-forget, never awaits routing | never throws; invalid request ids or times are omitted; invalid exhausted windows or pools, or invalid credential-refusal codes or credential ids, send nothing |
@@ -1827,7 +1829,7 @@ Runtime exports: `askRouting`, `askRoutingUntilCapacity`, `canContinueBilling`, 
 | `reportRouting(input)` (model retired) | `{ sessionId, accountId, credentialId, admissionId, kind: 'model_retired', provider, model, status: 410, providerCode }`; all fields required | `void`; sends `{ kind: 'model_retired', admission_id, provider, model, account_id, credential_id, status: 410, provider_code }` through the session handle without waiting | never throws; invalid input is dropped, with one warning per process that includes no input values |
 | `turnNotes(sessionId)` | session id | `readonly { afterToolUseId: string, text: string }[]` in the order returned by `turn_notes()`; fresh objects | never throws; if no routing handle is available or reading it fails, returns `[]`; invalid entries are dropped |
 | `reportRouting(input)` (turn notes) | `{ sessionId, kind: 'turn_notes_supported', model: string, supported: boolean }` or `{ sessionId, kind: 'turn_note_skipped', after_tool_use_id: string, reason: 'anchor_missing' \| 'before_user_message' \| 'unsupported_model' \| 'not_oauth' }` | `void`; one fire-and-forget call per event, never batched | never throws; invalid payloads send nothing |
-| `reportRouting(input)` (billing) | `{ sessionId, kind: 'billing', attemptId, requestKind, credentialId, provider, model, outcome, accountId?, providerRequestId?, providerResponseId?, userMessageId?, status?, attempt?, chargeBasis?, paidCredits?, billingExhausted?, usage?, usageByModel?, cache?, fallback? }` | `void`; synchronous and fire-and-forget, never waits for the handle | never throws; invalid required fields send nothing, invalid optional members are omitted |
+| `reportRouting(input)` (billing) | `{ sessionId, kind: 'billing', attemptId, requestKind, credentialId, provider, model, outcome, accountId?, providerRequestId?, providerResponseId?, userMessageId?, status?, attempt?, chargeBasis?, paidCredits?, billingExhausted?, signIn?, usage?, usageByModel?, cache?, fallback? }` | `void`; synchronous and fire-and-forget, never waits for the handle | never throws; invalid required fields send nothing, invalid optional members are omitted |
 | `reportRouting(input)` (wait) | `{ sessionId, kind: 'wait', phase, waitId, reason: PluginWaitReason, nextMs?, attempt?, message?, outcome? }` | `void`; fire-and-forget through the session handle's `report({ kind: 'wait', phase, wait_id, reason, next_ms?, attempt?, message?, outcome? })`, with no session or account fields on the wire | never throws; invalid required fields send nothing, invalid optional members are dropped, and `outcome` is dropped on `start`; missing or throwing accessors are ignored |
 | `reportRouting(input)` (fallback attempt) | `{ sessionId, kind: 'fallback_attempt', requestId, by, cause }` | `void`; fire-and-forget through the session handle's `report({ kind: 'fallback_attempt', request_id, by, cause })` | never throws; invalid inputs send nothing |
 
@@ -1889,6 +1891,14 @@ a session field or account identity in the payload. `model` and
 the four skip reasons above form a closed set. Reporting once per session and
 model or anchor is the caller's responsibility; the accessor does not deduplicate.
 
+**Account choice.** A plugin that asks for an account once per user turn can call
+`accountChoice(sessionId)` before each request. The host changes the value when
+the account must be chosen again, for example after the person changed model or
+speed in the middle of a turn. Keep the value from the last account question and
+ask again only when the new one is different. The text has no meaning of its own:
+only compare it, and don't log it. `undefined` means the host doesn't say, so
+keep asking once per turn. Nothing is cached, and there is no I/O.
+
 **Billing reports.** Callers send one `kind: 'billing'` report per physical model
 request, after the request ends (including a cut or failed request), not a start
 report or a report with a `final` member. The accessor does not deduplicate.
@@ -1905,8 +1915,28 @@ out without dropping the report. Input names are camelCase; the handle receives
 only `kind`, `attempt_id`, `request_kind`, `credential_id`, `provider`, `model`,
 `outcome` and the valid optional `account_id`, `provider_request_id`,
 `provider_response_id`, `user_message_id`, `status`, `attempt`, `charge_basis`,
-`paid_credits`, `usage`, `usage_by_model`, `cache` and `fallback`. The session id is used to find
+`paid_credits`, `billing_exhausted`, `sign_in`, `usage`, `usage_by_model`, `cache` and `fallback`. The session id is used to find
 the handle, not sent in the payload. Unknown input members are never copied.
+
+**Sign-in facts.** `signIn` is `{ provider?: string, authMethod?: string }`, sent
+as `sign_in: { provider, auth_method }`. It says what was known about the
+credential when it was chosen for this attempt, so Thalamus can record whose
+sign-in paid. Build it with
+`billingSignIn(receipt.rowFacts, provider)`, using the receipt this attempt was
+sent with:
+
+- `receipt.rowFacts` is what the vault's list said about the credential when the
+  receipt was served. Don't replace it with a later reading.
+- `provider` is the provider id the plugin asked for. It is reported only if the
+  vault's row lists exactly that id. Never pass the first id of the row or the
+  host's own provider name to fill a gap.
+
+Leave a member out when it is unknown. Each must be a non-empty string of at
+most 64 characters without control characters; a bad member is left out alone
+and the report is still sent. Without a valid member there is no `sign_in`, and
+a report without `signIn` has the same bytes as before. Unlike
+`billing_exhausted`, `sign_in` is sent to every runner, because Thalamus 0.1.3
+and newer ignore a billing member they don't know.
 
 `BillingUsage` accepts optional `input`, `output`, `cacheRead`, `cacheWrite`,
 `cacheWrite5m`, `cacheWrite1h` and `reasoning` counts, plus the optional boolean
@@ -2622,6 +2652,8 @@ The `/claustrum` subpath lets a plugin enroll with a credential vault and use th
 | connection | `connect()`, typically `connectClaustrumScopedClient({ connectionFile, identity \| projectRoot+storagePath })` | the request-path client that lists and fetches this consumer's vault credentials; `connectClaustrumEnrollmentClient` is the separate setup-only enrollment connection |
 
 **What it gets.**
+
+`ClaustrumScopedAttempt.rowFacts?: { readonly providerIds?: readonly string[]; readonly authMethod?: string }` is what the vault's list said about this credential when the receipt was served, for the `signIn` of a billing report. It comes from the newest list this process held in memory when it asked for the receipt, and only if that row describes the served record: the same version, or an older one with the same account and person. It is absent before the first list (also when the roster was read from disk), after the enrollment token changed until the next list, when the list has no single row for the credential, and when another sign-in has taken the credential's id. An empty provider list is left out, because the vault client also returns one when the vault sent none. A kept receipt repeats the facts it was first served with. It is not secret, is visible in JSON and object spreads of the receipt, and is never written to the roster file.
 
 `ClaustrumScopedAttempt.projectId?: string` is the non-secret Google Cloud project id served by the vault's `get_scoped` for that attempt, never taken from `list_scoped`, the roster or a token parse; it is absent when not served, visible in JSON and object spreads, and a vault project change takes effect on the next send without changing refresh or reporting decisions.
 

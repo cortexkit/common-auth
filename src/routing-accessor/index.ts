@@ -15,6 +15,8 @@ import { routingHandle, supportsBillingContinuation } from './handle.js'
 
 const REQUEST_ID_MAX_LENGTH = 128
 const ADMISSION_ID_MAX_LENGTH = 128
+const ACCOUNT_CHOICE_MAX_LENGTH = 256
+const SIGN_IN_FACT_MAX_LENGTH = 64
 // Give the bridge time to abandon the ask without waiting forever on a broken bridge.
 const ASK_JOIN_GRACE_MS = 500
 const CAPACITY_RETRY_MS = 1_000
@@ -49,6 +51,35 @@ export function canContinueBilling(sessionId: string): boolean {
     return supportsBillingContinuation(routingHandle(sessionId))
   } catch {
     return false
+  }
+}
+
+/**
+ * An opaque value that the host changes when the session's account must be
+ * chosen again, for example after the person changed model or speed in the
+ * middle of a turn. Compare it with the value read at the last account question
+ * and ask again only when it differs; its content means nothing here.
+ *
+ * Read it afresh on every decision. `undefined` means the host doesn't say.
+ * There is no I/O and no exception, and nothing is logged: the value belongs
+ * to the host.
+ */
+export function accountChoice(sessionId: string): string | undefined {
+  try {
+    const handle = routingHandle(sessionId)
+    const read = handle?.account_choice
+    if (typeof read !== 'function') return undefined
+    const answer: unknown = read.call(handle)
+    if (isObject(answer) && typeof answer.then === 'function') {
+      // Absorb a rejection from a bridge that broke the synchronous contract.
+      void Promise.resolve(answer).catch(() => {})
+      return undefined
+    }
+    return isBoundedControlFreeString(answer, ACCOUNT_CHOICE_MAX_LENGTH)
+      ? answer
+      : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -275,6 +306,41 @@ export interface BillingUsage {
   reasoningIncludedInOutput?: boolean
 }
 
+/** What was known about a credential's sign-in when it was chosen. */
+export interface BillingSignIn {
+  /** The provider id the sign-in was matched for. */
+  provider?: string
+  /** The sign-in method as the vault names it. */
+  authMethod?: string
+}
+
+/**
+ * The `signIn` of a billing report, from the `rowFacts` of the receipt this
+ * attempt was sent with and the provider id the plugin asked for.
+ *
+ * The provider is named only when the vault's row lists exactly that id. A row
+ * can list several ids, so its first one doesn't show which was matched, and a
+ * host's own provider name is no evidence that the vault knows the sign-in by
+ * it. A wrong provider in a spending record is worse than none.
+ */
+export function billingSignIn(
+  facts:
+    | {
+        readonly providerIds?: readonly string[]
+        readonly authMethod?: string
+      }
+    | undefined,
+  provider: string,
+): BillingSignIn | undefined {
+  const matched = facts?.providerIds?.includes(provider)
+  const authMethod = facts?.authMethod
+  if (!matched && !authMethod) return undefined
+  return {
+    ...(matched ? { provider } : {}),
+    ...(authMethod ? { authMethod } : {}),
+  }
+}
+
 type FallbackBy = 'client' | 'provider'
 type FallbackCause = 'refused_here' | 'round'
 
@@ -484,6 +550,14 @@ export type ReportRoutingInput =
        * runner may refuse a report with a member it doesn't know.
        */
       billingExhausted?: true
+      /**
+       * What was known about the credential when it was chosen for this attempt;
+       * see `billingSignIn`. Leave unknown members out, and never fill them in
+       * from a later vault reading. Unlike `billingExhausted` it is sent to
+       * every runner: Thalamus 0.1.3 and newer ignore a billing member they
+       * don't know.
+       */
+      signIn?: BillingSignIn
       usage?: BillingUsage
       usageByModel?: readonly { modelUsed: string; usage: BillingUsage }[]
       cache?: {
@@ -655,6 +729,32 @@ function continueExhaustion(value: unknown) {
       ? { retry_after_s: Math.floor(retryAfterS) }
       : {}),
   }
+}
+
+function billingSignInPayload(
+  input: Extract<ReportRoutingInput, { kind: 'billing' }>,
+): Record<string, string> | undefined {
+  let signIn: unknown
+  try {
+    signIn = input.signIn
+  } catch {
+    // Unreadable sign-in facts must not suppress billing.
+  }
+  if (!isObject(signIn)) return
+  const facts: Record<string, string> = {}
+  for (const [inputKey, payloadKey] of [
+    ['provider', 'provider'],
+    ['authMethod', 'auth_method'],
+  ] as const) {
+    try {
+      const value = signIn[inputKey]
+      if (isBoundedControlFreeString(value, SIGN_IN_FACT_MAX_LENGTH))
+        facts[payloadKey] = value
+    } catch {
+      // An unreadable member must not hide the other one or suppress billing.
+    }
+  }
+  return Object.keys(facts).length > 0 ? facts : undefined
 }
 
 // Readers class an unknown reason as unexplained, so a reason a plugin adds
@@ -1578,6 +1678,7 @@ export function reportRouting(input: ReportRoutingInput): void {
             return
           const usage = billingUsage(inputUsage)
           const cache = billingCache(inputCache)
+          const signIn = billingSignInPayload(input)
           let fallback: ReturnType<typeof billingFallback>
           try {
             fallback = billingFallback(input.fallback)
@@ -1633,6 +1734,7 @@ export function reportRouting(input: ReportRoutingInput): void {
             ...(billingExhausted === true && canContinueBilling(sessionId)
               ? { billing_exhausted: true }
               : {}),
+            ...(signIn ? { sign_in: signIn } : {}),
             ...(usage ? { usage } : {}),
             ...(usageByModel.length > 0
               ? { usage_by_model: usageByModel }

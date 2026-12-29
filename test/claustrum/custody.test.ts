@@ -10,6 +10,7 @@ import {
   ClaustrumUnreachableError,
   decideScopedRetryAfter401,
   isScopedCredentialRotation,
+  projectVaultRoster,
 } from '../../src/claustrum/index.ts'
 import type {
   ScopedWatchEnd,
@@ -2103,4 +2104,224 @@ test('records both arms of a scoped 401 retry decision without credential materi
     },
   ])
   expect(JSON.stringify(logs.records)).not.toContain('secret')
+})
+
+describe('what the vault listed about a receipt', () => {
+  // Object.assign keeps the members out of the oldest supported client's types.
+  const listed = (facts: { providerIds?: unknown; authMethod?: unknown }) =>
+    Object.assign(inventoryRow(), facts)
+
+  function listing(...first: ReturnType<typeof listed>[]) {
+    let rows = first
+    let refuse: Error | undefined
+    const s = fixture({
+      listScoped: async () => ({ rows, view: 'view-1', ...unknownGrants }),
+      getScoped: async () => {
+        if (refuse) throw refuse
+        return {
+          ...served,
+          material: 'test-access',
+          recordVersion: 7,
+          expiresAtMs: 1_000_000,
+        }
+      },
+    })
+    return {
+      ...s,
+      list: async (...next: ReturnType<typeof listed>[]) => {
+        rows = next
+        return s.custody.discover()
+      },
+      refuse: (error: Error) => {
+        refuse = error
+      },
+    }
+  }
+
+  test('a receipt has no facts before the first list and the listed ones after it', async () => {
+    const s = listing(listed({ providerIds: ['a', 'b'], authMethod: 'oauth' }))
+    expect(await s.custody.authorize(identity)).not.toHaveProperty('rowFacts')
+    await s.custody.discover()
+    const receipt = await s.custody.authorize(identity)
+    expect(receipt.rowFacts).toEqual({
+      providerIds: ['a', 'b'],
+      authMethod: 'oauth',
+    })
+    expect(Object.isFrozen(receipt.rowFacts)).toBe(true)
+    expect(Object.isFrozen(receipt.rowFacts?.providerIds)).toBe(true)
+  })
+
+  test('receipts served before and after a changed row keep their own facts', async () => {
+    const s = listing(listed({ providerIds: ['a'], authMethod: 'oauth' }))
+    await s.custody.discover()
+    const before = await s.custody.authorize(identity)
+    await s.list(listed({ providerIds: ['b'], authMethod: 'chatgpt' }))
+    const after = await s.custody.authorize(identity)
+    expect(before.rowFacts).toEqual({ providerIds: ['a'], authMethod: 'oauth' })
+    expect(after.rowFacts).toEqual({
+      providerIds: ['b'],
+      authMethod: 'chatgpt',
+    })
+  })
+
+  test('a kept receipt repeats the facts it was served with', async () => {
+    const s = listing(listed({ providerIds: ['a'], authMethod: 'oauth' }))
+    await s.custody.discover()
+    await s.custody.authorize(identity)
+    await s.list(listed({ providerIds: ['b'], authMethod: 'chatgpt' }))
+    s.refuse(new ClaustrumUnreachableError())
+    const kept = await s.custody.authorize(identity)
+    expect(kept.fromKeptReceipt).toBe(true)
+    expect(kept.rowFacts).toEqual({ providerIds: ['a'], authMethod: 'oauth' })
+  })
+
+  test('a list that arrives during the request does not describe the served record', async () => {
+    let rows = [listed({ providerIds: ['a'], authMethod: 'oauth' })]
+    const reply = Promise.withResolvers<void>()
+    const s = fixture({
+      listScoped: async () => ({ rows, view: 'view-1', ...unknownGrants }),
+      getScoped: async () => {
+        await reply.promise
+        return {
+          ...served,
+          material: 'test-access',
+          recordVersion: 7,
+          expiresAtMs: 1_000_000,
+        }
+      },
+    })
+    await s.custody.discover()
+    const pending = s.custody.authorize(identity)
+    rows = [
+      Object.assign(listed({ providerIds: ['b'], authMethod: 'chatgpt' }), {
+        accountId: 'account-2',
+        recordVersion: 8,
+      }),
+    ]
+    await s.custody.discover()
+    reply.resolve()
+    expect((await pending).rowFacts).toEqual({
+      providerIds: ['a'],
+      authMethod: 'oauth',
+    })
+  })
+
+  // The served record is version 7 of account-1.
+  test.each([
+    ['the same version', { recordVersion: 7 }, {}, true],
+    ['an older version of the same account', { recordVersion: 6 }, {}, true],
+    ['a newer version', { recordVersion: 8 }, {}, false],
+    [
+      'another account',
+      { recordVersion: 7, accountId: 'account-2' },
+      {},
+      false,
+    ],
+    [
+      'an older version of another account',
+      { recordVersion: 6, accountId: 'account-2' },
+      {},
+      false,
+    ],
+    [
+      'an older version without an account',
+      { recordVersion: 6, accountId: undefined },
+      {},
+      false,
+    ],
+    [
+      'the same version without an account',
+      { recordVersion: 7, accountId: undefined },
+      {},
+      true,
+    ],
+    [
+      'an older version of another person',
+      { recordVersion: 6, personId: 'one' },
+      { personId: 'two' },
+      false,
+    ],
+    [
+      'an older version without its person',
+      { recordVersion: 6 },
+      { personId: 'two' },
+      false,
+    ],
+    [
+      'an older version of the same person',
+      { recordVersion: 6, personId: 'two' },
+      { personId: 'two' },
+      true,
+    ],
+  ] as const)(
+    'facts of a listed row with %s',
+    async (_name, listedAs, servedAs, used) => {
+      const s = fixture({
+        listScoped: async () => ({
+          rows: [Object.assign(listed({ authMethod: 'oauth' }), listedAs)],
+          view: 'view-1',
+          ...unknownGrants,
+        }),
+        getScoped: async () => ({
+          ...served,
+          ...servedAs,
+          material: 'test-access',
+          recordVersion: 7,
+          expiresAtMs: 1_000_000,
+        }),
+      })
+      await s.custody.discover()
+      expect((await s.custody.authorize(identity)).rowFacts).toEqual(
+        used ? { authMethod: 'oauth' } : undefined,
+      )
+    },
+  )
+
+  test('facts from a list read with another enrollment are left out', async () => {
+    const s = listing(listed({ providerIds: ['a'], authMethod: 'oauth' }))
+    await s.custody.discover()
+    s.rotate()
+    expect(await s.custody.authorize(identity)).not.toHaveProperty('rowFacts')
+  })
+
+  test('only readable facts of the one listed row are taken', async () => {
+    const s = listing()
+    const facts = async (...rows: ReturnType<typeof listed>[]) => {
+      await s.list(...rows)
+      return (await s.custody.authorize(identity)).rowFacts
+    }
+    expect(await facts()).toBeUndefined()
+    const other = Object.assign(listed({ authMethod: 'oauth' }), {
+      id: 'oauth:test:other',
+    })
+    expect(await facts(other)).toBeUndefined()
+    const row = listed({ providerIds: ['a'], authMethod: 'oauth' })
+    expect(await facts(row, listed({ authMethod: 'chatgpt' }))).toBeUndefined()
+    expect(
+      await facts(listed({ providerIds: undefined, authMethod: undefined })),
+    ).toBeUndefined()
+    expect(
+      await facts(listed({ providerIds: ['a', 1], authMethod: 'oauth' })),
+    ).toEqual({ authMethod: 'oauth' })
+    expect(await facts(listed({ providerIds: [] }))).toBeUndefined()
+    const unreadable = Object.defineProperty(listed({}), 'providerIds', {
+      get() {
+        throw new Error('unreadable')
+      },
+    })
+    expect(await facts(unreadable)).toBeUndefined()
+  })
+
+  test('the facts change neither the inventory nor the roster', async () => {
+    const plain = await listing(listed({ providerIds: undefined })).list(
+      listed({ providerIds: undefined }),
+    )
+    const known = await listing().list(
+      listed({ providerIds: ['a'], authMethod: 'oauth' }),
+    )
+    expect(JSON.stringify(known)).toBe(JSON.stringify(plain))
+    const project = (inventory: typeof known) =>
+      JSON.stringify(projectVaultRoster(undefined, inventory, { now: 1 }))
+    expect(project(known)).toBe(project(plain))
+  })
 })
