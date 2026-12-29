@@ -1673,6 +1673,9 @@ async function readUnlockedCommitTarget(
     // file either way.
     const before = await fileStamp(path)
     const current = await readFreshVaultRoster(path)
+    // A confirmed absence cannot match the next roster. The locked path
+    // reads again, so it will see a file that appears after this probe.
+    if (!current) return 'commit'
     let target: VaultRosterFile | undefined
     let local: VaultRosterFile | undefined
     let changed: boolean

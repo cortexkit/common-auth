@@ -847,7 +847,10 @@ fingerprint is 16 hex digits of a SHA-256 over the canonical JSON of
 `classifierInput`, the sorted member set, `routePrefix`, `mapAccount`'s
 source text and, only when it is true, `groupByPerson` (a `classifierInput` that is not plain JSON throws
 `invalid-state`). Every lock file of a roster sits beside it. The member's
-quota writer, `authorize` re-read and `close` use that path. A member never
+quota writer, `authorize` re-read and `close` use that path. If a member lists
+no rows and has no current or older roster, it saves no file. Its running
+consumer still reports a listed, empty snapshot. An existing file is kept
+up to date even when the member has no rows. A member never
 connects, lists, watches or ticks: `start()` starts the hub's tick;
 `refresh()` is the hub's coalesced refresh and resolves after the hub pushed
 this member's committed roster into memory (`undefined` while vault mode is

@@ -2687,6 +2687,127 @@ async function eventually(predicate: () => boolean) {
   }
 }
 
+test('hub empty member: a list with no rows commits only to memory with no file writes or locks', async () => {
+  const f = await hubFixture()
+  const beta = f.member('beta')
+  f.vault.rows = []
+  f.vault.grants = 1
+  const path = f.hub.rosterPath('beta')
+  const acquire = spyOn(refreshLockModule, 'acquireRefreshFileLock')
+  const writes = spyOn(fsPromises, 'rename')
+  const reads = spyOn(rosterModule, 'readFreshVaultRoster')
+  try {
+    expect(beta.snapshot()).toBeUndefined()
+    await beta.refresh()
+    expect(beta.snapshot()).toMatchObject({ view: 'v1', rows: [] })
+    expect(
+      acquire.mock.calls.filter(([options]) => options.path === path),
+    ).toEqual([])
+    expect(writes.mock.calls.filter(([, target]) => target === path)).toEqual(
+      [],
+    )
+    expect(reads.mock.calls.filter(([target]) => target === path)).toHaveLength(
+      2,
+    )
+    expect(await readVaultRoster(path)).toBeUndefined()
+    expect(f.hub.refusals()?.view).toBe('v1')
+    expect(beta.grantReach()?.grants).toBe(1)
+  } finally {
+    reads.mockRestore()
+    writes.mockRestore()
+    acquire.mockRestore()
+  }
+  expect(await beta.reorder([])).toEqual({ ids: [], outcome: 'unchanged' })
+  await expect(beta.accept('unknown')).rejects.toMatchObject({
+    kind: 'route-unavailable',
+  })
+  await expect(beta.decline('unknown')).rejects.toMatchObject({
+    kind: 'route-unavailable',
+  })
+  expect(beta.snapshot()).toMatchObject({ view: 'v1', rows: [] })
+})
+
+test('hub empty member: a peer file appearing during the list wins without a member lock', async () => {
+  const f = await hubFixture()
+  const beta = f.member('beta')
+  f.vault.rows = []
+  const gate = deferred<void>()
+  hooks.lifetime.unpark(() => gate.resolve())
+  f.vault.listGate = gate.promise
+  const refreshing = beta.refresh()
+  await until(() => f.vault.lists === 1, 'the held empty list')
+  const peer = await hubFixture({ dir: f.dir })
+  peer.vault.view = 'v2'
+  await peer.member('beta').refresh()
+  const acquire = spyOn(refreshLockModule, 'acquireRefreshFileLock')
+  try {
+    gate.resolve()
+    await refreshing
+    expect(beta.snapshot()).toEqual(
+      await readVaultRoster(f.hub.rosterPath('beta')),
+    )
+    expect(beta.snapshot()).toMatchObject({
+      view: 'v2',
+      rows: [{ credentialId: 'apikey:beta:main' }],
+    })
+    expect(acquire.mock.calls).toEqual([])
+    expect(f.hub.refusals()).toBeUndefined()
+  } finally {
+    acquire.mockRestore()
+  }
+})
+
+test('hub empty member: a malformed peer file appearing during the list is not absence', async () => {
+  const f = await hubFixture()
+  const beta = f.member('beta')
+  f.vault.rows = []
+  const gate = deferred<void>()
+  hooks.lifetime.unpark(() => gate.resolve())
+  f.vault.listGate = gate.promise
+  const refreshing = beta.refresh()
+  await until(() => f.vault.lists === 1, 'the held empty list')
+  const peer = await hubFixture({ dir: f.dir })
+  await peer.member('beta').refresh()
+  const path = f.hub.rosterPath('beta')
+  const malformed = '{"rows": ['
+  await writeFile(path, malformed)
+  gate.resolve()
+  await expect(refreshing).rejects.toMatchObject({ kind: 'invalid-state' })
+  expect(beta.snapshot()).toBeUndefined()
+  expect(f.hub.refusals()).toBeUndefined()
+  expect(await readFile(path, 'utf8')).toBe(malformed)
+})
+
+test('hub empty member: an existing roster or older-key decline still commits to disk', async () => {
+  const f = await hubFixture()
+  const beta = f.member('beta')
+  await beta.refresh()
+  const routeId = f.route(beta, 'beta')
+  await beta.decline(routeId)
+  f.vault.rows = []
+  f.vault.view = 'v2'
+  const emptied = {
+    view: 'v2',
+    rows: [],
+    declined: [
+      { credentialId: 'apikey:beta:main', accountIdentity: 'beta-main' },
+    ],
+  }
+  await beta.refresh()
+  expect(await readVaultRoster(f.hub.rosterPath('beta'))).toMatchObject(emptied)
+
+  const next = await hubFixture({
+    dir: f.dir,
+    hub: { classifierInput: { ...CLASSIFIER_INPUT, version: 2 } },
+  })
+  next.vault.rows = []
+  next.vault.view = 'v2'
+  await next.member('beta').refresh()
+  expect(await readVaultRoster(next.hub.rosterPath('beta'))).toMatchObject(
+    emptied,
+  )
+})
+
 test('hub commits: every member of one list commits its own share, and the commits overlap rather than run one after another', async () => {
   const f = await hubFixture()
   const consumers = f.members()

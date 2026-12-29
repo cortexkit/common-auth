@@ -49,6 +49,7 @@ import {
   decodedVaultRoster,
   forgetPendingVaultDiscovery,
   isVaultRosterLockRefusal,
+  projectVaultRoster,
   readFreshVaultRoster,
   refreshVaultRoster,
   type VaultRosterFile,
@@ -273,7 +274,7 @@ interface Run {
 
 /** How one member's roster commit ended: its roster, or why it failed. */
 type MemberCommit =
-  | { readonly roster: VaultRosterFile | undefined }
+  | { readonly roster: VaultRosterFile | undefined; readonly memoryOnly?: true }
   | { readonly error: unknown }
 
 /** Lowercase ASCII, safe as a file name on every OS. */
@@ -1079,7 +1080,7 @@ export class ClaustrumDiscoveryHub {
     }
     if (!this.#live(generation)) return undefined
     // Every member's commit starts at once and none waits for another: each
-    // touches only its own roster file and takes only that file's locks (its
+    // touches only its own roster file and, if needed, takes its locks (its
     // discovery lease, then its write lock, as `refreshVaultRoster` always
     // does), so no commit ever holds two members' locks and no order between
     // members is needed. The results are then published in member order.
@@ -1141,7 +1142,11 @@ export class ClaustrumDiscoveryHub {
         continue
       }
       // The push: memory holds the committed roster before refresh resolves.
-      this.#publishRoster(entry, roster)
+      if (commit.memoryOnly) {
+        // A memory-only commit has no disk edit to broadcast to peer hubs.
+        entry.seen = undefined
+        hooks.install(roster, true)
+      } else this.#publishRoster(entry, roster)
     }
     if (!this.#live(generation)) return undefined
     this.#retainUnion()
@@ -1200,6 +1205,21 @@ export class ClaustrumDiscoveryHub {
               logger: this.#logger,
               phase: `seed read ${entry.provider} end`,
             })
+        }
+      }
+      if (!base.file && !seed && !hooks.roster()?.rows.length) {
+        const projected = projectVaultRoster(
+          undefined,
+          share,
+          hooks.projection(),
+        )
+        if (projected.rows.length === 0) {
+          // A fresh empty member has nothing to persist. Re-read once so a
+          // peer that created the file during the list wins without a lock.
+          const peer = await readFreshVaultRoster(entry.path)
+          return peer
+            ? { roster: peer }
+            : { roster: projected, memoryOnly: true }
         }
       }
       const roster = await refreshVaultRoster({

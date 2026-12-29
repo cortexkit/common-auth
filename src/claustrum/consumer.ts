@@ -228,7 +228,7 @@ export interface HubMemberHooks extends ClaustrumTransportCallbacks {
    * Set the roster in memory as a consumer's own refresh does (pending quota
    * readings included) and notify `onRoster` when its view changed.
    */
-  install(roster: VaultRosterFile): void
+  install(roster: VaultRosterFile, memoryOnly?: boolean): void
   /** Vault mode went off: forget the roster. */
   reset(): void
   roster(): VaultRosterFile | undefined
@@ -303,6 +303,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   #connecting?: Promise<ClaustrumScopedCustody>
   #refreshing?: Promise<VaultRosterFile | undefined>
   #roster?: VaultRosterFile
+  #memoryOnlyRoster = false
   /**
    * The grants named by this instance's latest discovery, with the view that
    * discovery committed. Memory only: the roster file never carries it.
@@ -1010,10 +1011,11 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
         )
         this.#notifyDiscovery(discovery)
       },
-      install: (roster) => {
+      install: (roster, memoryOnly = false) => {
         if (this.#shutdown.signal.aborted) return
         const changed = roster.view !== this.#roster?.view
         this.#roster = pendingVaultQuota(this.#options.rosterPath, roster)
+        this.#memoryOnlyRoster = memoryOnly
         // One subscriber's failure must not stop the hub's fan-out.
         if (changed)
           try {
@@ -1024,6 +1026,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       },
       reset: () => {
         this.#roster = undefined
+        this.#memoryOnlyRoster = false
       },
       roster: () => this.#roster,
       projection: () => ({
@@ -1405,8 +1408,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   async decline(routeId: string): Promise<void> {
     this.#assertOpen()
     await declineVaultRoute(this.#options.rosterPath, routeId)
-    this.#roster = await this.#readRoster()
-    if (this.#roster) this.#hub?.publishRoster(this.#roster)
+    await this.#readEditedRoster()
     // A hub member shares kept receipts with every other member, so they are
     // retained against all members' rosters, never against this one alone.
     if (this.#hub) this.#hub.retainUnion()
@@ -1416,8 +1418,7 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
   async accept(routeId: string): Promise<void> {
     this.#assertOpen()
     await acceptVaultRoute(this.#options.rosterPath, routeId)
-    this.#roster = await this.#readRoster()
-    if (this.#roster) this.#hub?.publishRoster(this.#roster)
+    await this.#readEditedRoster()
   }
 
   /**
@@ -1435,9 +1436,17 @@ export class ClaustrumConsumer<Q = QuotaObservation> {
       routeIds,
       options,
     )
-    this.#roster = await this.#readRoster()
-    if (this.#roster) this.#hub?.publishRoster(this.#roster)
+    await this.#readEditedRoster()
     return result
+  }
+
+  async #readEditedRoster(): Promise<void> {
+    const roster = await this.#readRoster()
+    // Editing no routes writes nothing; a listed-empty hub member keeps
+    // its memory roster even though there is still no file to read back.
+    if (!roster && this.#memoryOnlyRoster) return
+    this.#roster = roster
+    if (roster) this.#hub?.publishRoster(roster)
   }
 
   /**
