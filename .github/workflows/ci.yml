@@ -68,6 +68,27 @@ jobs:
         run: |
           bun --version
           bun test test/claustrum/hub.test.ts test/claustrum/consumer.test.ts test/limits/registry-races.test.ts
+  # Intel Macs run another build of Bun than Apple silicon: the same tests as
+  # in the macOS job above, and the OpenCode 2 placement contract.
+  macos-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Discovery hub and consumer tests
+        run: bun test test/claustrum/hub.test.ts test/claustrum/consumer.test.ts test/limits/registry-races.test.ts
+      - name: OpenCode 2 placement contract
+        env:
+          COMMON_AUTH_OPENCODE2_E2E: "1"
+        run: bun test test/opencode2/e2e/placement.e2e.test.ts
   # Runs the real OpenCode 2 CLI (installed from npm at test time, pinned in
   # the test) against a loopback mock provider. It fails when a host release
   # stops firing, or moves, one of the hooks the /opencode2 subpath relies on.

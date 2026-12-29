@@ -109,6 +109,7 @@ async function latestMainPushRun(workflowFile) {
 // or entry the run lacks blocks the release, because a run can still conclude
 // success when one of its jobs was skipped or never created.
 const requiredCiJobs = [
+  'macos-intel',
   ...['1.3.14', '1.4.2', '1.4.4'].map((bun) => `check (${bun})`),
   ...['1.3.14', '1.4.2'].map((bun) => `claustrum-hub-macos (${bun})`),
   ...['ubuntu-latest', 'macos-latest', 'windows-latest'].map(
