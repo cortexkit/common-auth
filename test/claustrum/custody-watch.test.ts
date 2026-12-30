@@ -358,6 +358,37 @@ test.if(clientWatches)(
 )
 
 test.if(clientWatches)(
+  'an unreadable notice is reported and neither an outage nor a refusal',
+  async () => {
+    const s = await scenario()
+    const watch = s.open()
+    await watching(s, watch)
+    s.served().notify({ view: 1 })
+    await until(() => s.errors.length === 1, 'the report')
+    expect(s.errors[0]).toMatchObject({ code: 'invalid_notice' })
+    expect(watch.mode).toBe('fallback')
+    expect(s.refusals).toEqual([])
+    expect(logged(s, 'serving kept vault receipt')).toBe(false)
+    expect(s.timers.pending()).toEqual([WATCH_RETRY_MS])
+  },
+)
+
+test.if(clientWatches)(
+  'an unreadable list that should explain a refused watch is no outage',
+  async () => {
+    const s = await scenario({ watch: { refuse: 'not_found' } })
+    s.daemon.listRefusal = { code: 'not_found', class: 'unknown to clients' }
+    const watch = s.open()
+    await until(() => s.errors.length === 1, 'the report')
+    expect(s.errors[0]).toMatchObject({ code: 'invalid_response' })
+    expect(watch.mode).toBe('fallback')
+    expect(s.refusals).toEqual([])
+    expect(logged(s, 'serving kept vault receipt')).toBe(false)
+    expect(s.timers.pending()).toEqual([WATCH_RETRY_MS])
+  },
+)
+
+test.if(clientWatches)(
   'a lost watch transport starts the custody outage and its next first notice ends it',
   async () => {
     // onView lists nothing here, so only the watch can end the outage.

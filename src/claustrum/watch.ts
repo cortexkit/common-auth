@@ -184,6 +184,14 @@ export interface ScopedRosterWatchOptions {
   clearTimeoutImpl?: typeof clearTimeout
 }
 
+/**
+ * Whether the client gave up on a watch without having lost the vault. Judged
+ * by name, because the oldest supported clients don't export this class.
+ */
+function isWatchFault(error: unknown): boolean {
+  return error instanceof Error && error.name === 'ScopedWatchError'
+}
+
 interface OpenWatch {
   readonly handle: ScopedWatchHandle
   notices: number
@@ -318,9 +326,22 @@ export class ScopedRosterWatch {
     const opened = watch
     handle.closed.then(
       (end) => this.#closed(opened, end),
-      (error: unknown) =>
-        this.#closed(opened, { kind: 'transport_lost', error }),
+      (error: unknown) => {
+        if (isWatchFault(error)) this.#failed(opened, error)
+        else this.#closed(opened, { kind: 'transport_lost', error })
+      },
     )
+  }
+
+  /**
+   * The vault sent something unreadable over a connection that works, so this
+   * is no outage and doesn't judge the enrollment. The next poll does that.
+   */
+  #failed(watch: OpenWatch, error: unknown): void {
+    if (this.#stopped || this.#watch !== watch) return
+    this.#watch = undefined
+    this.#fallback('watch-failed')
+    this.#options.onError?.(error)
   }
 
   #closed(watch: OpenWatch, end: ScopedWatchEnd): void {
