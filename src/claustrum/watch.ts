@@ -4,6 +4,7 @@
 // stream is a durable history: a notice may be shed, and a watch can end at
 // any time, so every rule here falls back to reading (and, failing that, to
 // the polling a host did before watches existed), never to nothing.
+import { isPassingRefusal } from './availability.js'
 import type { ClaustrumLogger } from './errors.js'
 
 /**
@@ -124,10 +125,11 @@ export interface ScopedWatchNoticeShape extends ChangeNotice {
 }
 
 /**
- * How a vault watch ended, as claustrum-client 0.12.0 reports it. `refused`
- * and `not_accepting` both mean the watch closed before its first notice; the
+ * How a vault watch ended. Up to claustrum-client 0.27, `refused` and
+ * `not_accepting` both mean the watch closed before its first notice; the
  * client then made one `list_scoped` read to learn why, and `refused` carries
- * that read's refusal.
+ * that read's refusal. Newer clients read the vault's final reply, so an
+ * accepted watch can end as `refused` too, also for a reason that passes.
  */
 export type ScopedWatchEnd =
   | { readonly kind: 'refused'; readonly error: unknown }
@@ -166,9 +168,10 @@ export interface ScopedRosterWatchOptions {
    */
   discover: (view: string) => Promise<unknown>
   /**
-   * The vault refused the watch, and the confirming `list_scoped` read it
-   * with this error (a revoked enrollment ends both with `not_found`). Handle
-   * it as discovery handles the same refusal from `list_scoped`.
+   * The vault refused the watch or the confirming `list_scoped` read with this
+   * error (a revoked enrollment ends both with `not_found`). Handle it as
+   * discovery handles the same refusal from `list_scoped`. Not called for a
+   * refusal that passes by itself; the watch is then opened again.
    */
   onRefused: (error: unknown) => void
   onTransportLost?: () => void
@@ -331,7 +334,8 @@ export class ScopedRosterWatch {
       this.#setMode('fallback', 'vault-without-watch')
       return
     }
-    if (end.kind === 'refused') {
+    const passing = end.kind === 'refused' && isPassingRefusal(end.error)
+    if (end.kind === 'refused' && !passing) {
       this.#fallback('refused')
       try {
         this.#options.onRefused(end.error)
@@ -340,10 +344,11 @@ export class ScopedRosterWatch {
       }
       return
     }
-    if (watch.notices > 0) {
+    if (watch.notices > 0 || passing) {
       // An accepted watch that closed (the vault restarted, or a revocation
       // ended it) gets one new watch. A revocation then shows up as that
-      // watch's refusal.
+      // watch's refusal, if the client didn't already report it. A refusal
+      // that passes by itself waits the same way, longer each time.
       const now = (this.#options.now ?? Date.now)()
       if (
         watch.acceptedAt !== undefined &&

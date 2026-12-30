@@ -318,9 +318,9 @@ test.if(clientWatches)(
 test.if(clientWatches)(
   'a watch closed before any notice reads once and is not re-subscribed',
   async () => {
-    // The vault answers the watch with a reply instead of holding it open, as
-    // a draining vault does; the client confirms with one list_scoped.
-    const s = await scenario({ watch: { refuse: 'daemon_draining' } })
+    // A vault without room for another watch answers `not_found`, as one that
+    // doesn't know the caller does; the client confirms with one list_scoped.
+    const s = await scenario({ watch: { refuse: 'not_found' } })
     s.consumer.start()
     await until(() => s.consumer.watchState().vault === 'fallback', 'fallback')
     await Bun.sleep(50)
@@ -428,11 +428,6 @@ test.if(clientWatches)(
     // and from then on list_scoped refuses the same way.
     s.daemon.revoked = true
     s.watch().refuse('not_found')
-    await until(
-      () => s.timers.pending().includes(RESUBSCRIBE_BACKOFF_MS),
-      'backoff',
-    )
-    s.timers.fire(RESUBSCRIBE_BACKOFF_MS)
     await until(() => s.errors.length === 1, 'refusal')
     const [refusal] = s.errors
     expect(refusal).toBeInstanceOf(ClaustrumCredentialError)
@@ -442,13 +437,13 @@ test.if(clientWatches)(
       since: null,
     })
     expect(s.consumer.watchState().vault).toBe('fallback')
-    expect(s.daemon.vaultWatchRequests).toBe(2)
+    expect(s.daemon.vaultWatchRequests).toBe(1)
     // Polling resumes and meets the same refusal, exactly as before watches.
     expect(s.timers.pending()).toContain(POLL_MS)
     s.timers.fire(POLL_MS)
     await until(() => s.errors.length === 2, 'polled refusal')
     expect((s.errors[1] as ClaustrumCredentialError).code).toBe('not_found')
-    expect(s.daemon.vaultWatchRequests).toBe(2)
+    expect(s.daemon.vaultWatchRequests).toBe(1)
   },
 )
 

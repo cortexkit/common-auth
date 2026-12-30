@@ -16,6 +16,7 @@ import {
   type ClaustrumTransportCallbacks,
   ClaustrumUnreachableError,
   classifyVaultFailure,
+  isPassingRefusal,
   notifyVaultTransport,
 } from './availability.js'
 import { readClaustrumEnrollmentToken } from './enrollment.js'
@@ -1385,7 +1386,7 @@ export class ClaustrumScopedCustody {
     signal?: AbortSignal,
     /** Which listing failures drop every kept receipt. */
     dropsReceipts = (error: unknown) =>
-      classifyVaultFailure(error) !== 'unreachable',
+      classifyVaultFailure(error) !== 'unreachable' && !isPassingRefusal(error),
   ): Promise<VaultInventory> {
     let inventory: Awaited<ReturnType<ClaustrumScopedClient['listScoped']>>
     let token: string
@@ -1515,16 +1516,17 @@ export class ClaustrumScopedCustody {
   }
 
   /**
-   * Apply a failed account listing: any answer from the vault (a refusal such
+   * Apply a failed account listing: an answer from the vault (a refusal such
    * as a revoked enrollment's `not_found`) drops every kept receipt, while an
-   * unreachable vault keeps them. A vault watch that ends with the same
-   * refusal calls this too, so both paths treat it alike.
+   * unreachable vault and a refusal that passes by itself keep them. A vault
+   * watch that ends with the same refusal calls this too, so both paths treat
+   * it alike.
    */
   listFailed(error: unknown): void {
     if (classifyVaultFailure(error) === 'unreachable') this.transportLost(error)
     else {
       this.reachable()
-      this.#dropAllReceipts()
+      if (!isPassingRefusal(error)) this.#dropAllReceipts()
     }
   }
 

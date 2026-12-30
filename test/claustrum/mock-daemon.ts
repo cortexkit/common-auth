@@ -90,7 +90,10 @@ export interface MockCredential {
  * it with that code before any notice (the vault with a refusal reply,
  * insula with an error frame).
  */
-export type MockWatchMode = 'accept' | 'unknown_method' | { refuse: string }
+export type MockWatchMode =
+  | 'accept'
+  | 'unknown_method'
+  | { refuse: string; class?: string }
 
 /** One held-open watch the mock accepted. */
 export interface MockWatch {
@@ -108,7 +111,7 @@ export interface MockWatch {
   /** End the stream with STREAM_END, as a module shutting down does. */
   end(): void
   /** End the stream with a refusal reply, as a vault revocation does. */
-  refuse(code: string): void
+  refuse(code: string, errorClass?: string): void
   /**
    * Destroy the connection carrying the watch, as a lost transport does. The
    * mock keeps listening, so the client can connect again.
@@ -171,6 +174,8 @@ export interface MockDaemon {
   usageEpoch: string
   /** While set, list_scoped refuses with not_found, as for a revoked enrollment. */
   revoked: boolean
+  /** While set, list_scoped refuses with this code and class. */
+  listRefusal?: { code: string; class: string }
   /** Drop scoped calls at the transport, without sending a vault refusal. */
   outage: boolean
   /**
@@ -349,6 +354,8 @@ export async function startMockDaemon(input: {
     if (method === 'credential.list_scoped') {
       state.lists++
       if (state.revoked) return error('not_found')
+      if (state.listRefusal)
+        return error(state.listRefusal.code, state.listRefusal.class)
       if (input.listScopedResult) return { result: input.listScopedResult }
       return inventory()
     }
@@ -494,7 +501,9 @@ export async function startMockDaemon(input: {
         writeResponse(
           socket,
           header,
-          error(mode === 'accept' ? 'not_found' : mode.refuse),
+          mode === 'accept'
+            ? error('not_found')
+            : error(mode.refuse, mode.class),
         )
         return
       }
@@ -538,7 +547,8 @@ export async function startMockDaemon(input: {
           socket.write(Buffer.from(subc.encodeFrame(frame)))
         },
         end: () => finish(subc.FrameType.StreamEnd, {}),
-        refuse: (code) => finish(subc.FrameType.Response, error(code)),
+        refuse: (code, errorClass) =>
+          finish(subc.FrameType.Response, error(code, errorClass)),
         drop: () => socket.destroy(),
       }
       watches.set(key, watch)

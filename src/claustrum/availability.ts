@@ -160,3 +160,19 @@ export function classifyVaultFailure(error: unknown): VaultFailureClass {
     return 'answered'
   return VAULT_FAILURE_CLASSES[code as keyof typeof VAULT_FAILURE_CLASSES]
 }
+
+/**
+ * Whether the vault answered that it refuses only for now: it is locked, or
+ * can't read its store or its delayed revocations. That says nothing about the
+ * enrollment, so the receipts kept for an outage survive it. The vault marks
+ * such a refusal by its class; its codes are an open list. An answer without a
+ * readable code isn't one.
+ */
+export function isPassingRefusal(error: unknown): boolean {
+  return (
+    error instanceof ClaustrumCredentialError &&
+    error.class === 'transient' &&
+    error.code !== 'invalid_response' &&
+    classifyVaultFailure(error) === 'answered'
+  )
+}

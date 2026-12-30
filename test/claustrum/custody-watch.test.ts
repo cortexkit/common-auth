@@ -7,6 +7,7 @@ import {
   type ClaustrumRosterWatch,
   type ClaustrumScopedClient,
   ClaustrumScopedCustody,
+  ClaustrumUnreachableError,
   connectClaustrumScopedClient,
   RESUBSCRIBE_BACKOFF_MS,
   WATCH_RETRY_MS,
@@ -18,6 +19,7 @@ import {
   cleanupDirs,
   clientWatches,
   deferred,
+  exhaustReceiptWait,
   fakeTimers,
   family,
   tempDir,
@@ -61,6 +63,7 @@ async function scenario(
     watch?: MockWatchMode
     /** Hide watchScoped, as a claustrum-client before 0.12.0 has none. */
     withoutWatch?: boolean
+    now?: () => number
     /**
      * The host's answer to onView. By default it runs its discovery, which
      * lists the vault through custody.
@@ -100,6 +103,7 @@ async function scenario(
     family,
     tokenPath: await writeToken(dir),
     logger: logs.logger,
+    ...(options.now && { now: options.now }),
     ...timers,
   })
   custodies.push(custody)
@@ -234,9 +238,9 @@ test.if(clientWatches)(
 test.if(clientWatches)(
   'a custody watch closed before any notice reads once and does not loop',
   async () => {
-    // The vault answers the watch instead of holding it open, as a draining
-    // vault does; the client confirms with one list_scoped.
-    const s = await scenario({ watch: { refuse: 'daemon_draining' } })
+    // A vault without room for another watch answers `not_found`, as one that
+    // doesn't know the caller does; the client confirms with one list_scoped.
+    const s = await scenario({ watch: { refuse: 'not_found' } })
     const watch = s.open()
     await until(() => watch.mode === 'fallback', 'fallback')
     await Bun.sleep(50)
@@ -286,19 +290,70 @@ test.if(clientWatches)(
     // and from then on list_scoped refuses the same way.
     s.daemon.revoked = true
     s.served().refuse('not_found')
-    await until(
-      () => s.timers.pending().includes(RESUBSCRIBE_BACKOFF_MS),
-      'backoff',
-    )
-    s.timers.fire(RESUBSCRIBE_BACKOFF_MS)
     await until(() => s.refusals.length === 1, 'refusal')
     const [refusal] = s.refusals
     expect(refusal).toBeInstanceOf(ClaustrumCredentialError)
     expect((refusal as ClaustrumCredentialError).code).toBe('not_found')
     expect(s.custody.keptReceiptState()).toEqual({ active: false, since: null })
     expect(watch.mode).toBe('fallback')
-    expect(s.daemon.vaultWatchRequests).toBe(2)
+    expect(s.daemon.vaultWatchRequests).toBe(1)
     expect(s.views).toEqual([])
+  },
+)
+
+test.each([
+  { code: 'vault_locked', class: 'transient', kept: true },
+  { code: 'not_found', class: 'permanent', kept: false },
+])('a list refused with $code keeps the receipts: $kept', async (refusal) => {
+  // The request's wait is armed for exactly its limit only on a fixed clock.
+  const now = Date.now()
+  const s = await scenario({ now: () => now })
+  await s.warmKeptReceipt()
+  s.daemon.listRefusal = refusal
+  await expect(s.custody.discover()).rejects.toMatchObject({
+    code: refusal.code,
+  })
+  s.record.refuse = 'unavailable'
+  const served = exhaustReceiptWait(
+    s.custody.authorize({
+      credentialId: ID,
+      credentialType: 'oauth',
+      accountIdentity: 'account-work',
+    }),
+    s.timers,
+  )
+  if (refusal.kept) expect((await served).fromKeptReceipt).toBe(true)
+  else await expect(served).rejects.toBeInstanceOf(ClaustrumUnreachableError)
+})
+
+test.if(clientWatches)(
+  'a refusal that passes by itself keeps the receipts and opens the watch again, waiting longer each time',
+  async () => {
+    const s = await scenario()
+    const watch = s.open()
+    await watching(s, watch)
+    await s.warmKeptReceipt()
+    // Ends the outage that warming needed, with its own timers.
+    await s.custody.discover()
+    s.daemon.vaultWatch = {
+      refuse: 'grant_revocations_pending',
+      class: 'transient',
+    }
+    s.served().refuse('grant_revocations_pending', 'transient')
+    // The second refusal comes before any notice, the third pause is longer.
+    for (const pause of [1, 2, 4]) {
+      const wait = pause * RESUBSCRIBE_BACKOFF_MS
+      await until(() => s.timers.pending().includes(wait), `pause ${wait}`)
+      expect(watch.mode).toBe('polling')
+      if (pause === 4) s.daemon.vaultWatch = 'accept'
+      s.timers.fire(wait)
+    }
+    await until(() => watch.mode === 'watching', 'the watch after the refusals')
+    expect(s.daemon.vaultWatchRequests).toBe(4)
+    expect(s.refusals).toEqual([])
+    // The receipt from before still serves when the vault goes away.
+    s.served().drop()
+    await until(() => logged(s, 'serving kept vault receipt'), 'outage')
   },
 )
 
