@@ -10,9 +10,9 @@
       },
       "devDependencies": {
         "@biomejs/biome": "2.5.14",
-        "@cortexkit/claustrum-client": "^0.29.0",
+        "@cortexkit/claustrum-client": "^0.29.1",
         "@cortexkit/opencode-sidebar": "0.3.1",
-        "@cortexkit/subc-client": "0.29.0",
+        "@cortexkit/subc-client": "0.30.0",
         "@earendil-works/pi-coding-agent": "1.0.4",
         "@opencode/plugin": "2.0.21",
         "@opentui/core": ">=0.5.12",
@@ -30,7 +30,7 @@
       "peerDependencies": {
         "@cortexkit/claustrum-client": ">=0.6.2",
         "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0",
-        "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0",
+        "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0 || ^0.30.0",
         "@opencode/plugin": ">=2.0.21",
         "@opentui/core": ">=0.4.5",
         "@opentui/solid": ">=0.4.5",
@@ -190,7 +190,7 @@
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.5.14", "", { "os": "win32", "cpu": "x64" }, "sha512-oJWmBhoHsnhUKIke+0gXDX0mltJrWHA1UyHsrTlXwX0TL64ilVZAo+TYZm97baecV0esBdpzy3k96q+09JaZUQ=="],
 
-    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.29.0", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.30.0" } }, "sha512-SppbpOfsWBD/JoAMoVf6WRdUeuFl1Mz3TWI7AJDMJAmxvoRs6sblB8FSPFD1FhvjfbfTf9SJqhBRXGTrcRleCw=="],
+    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.29.1", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.31.0" } }, "sha512-jMTYh3Fulh5L7rB+R+kNrf2cVgumObieWlm2HOplhiAEYtM1h/6oRNiiVPy5LkRjHS/Xq5TvTGPKJKsZCoflMg=="],
 
     "@cortexkit/opencode-sidebar": ["@cortexkit/opencode-sidebar@0.3.1", "", { "peerDependencies": { "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" } }, "sha512-Kytl4aFfyudq7cpXGi4l4BEtM3aKarPTPLaBf3VBn8z/VQYKtiKHcw6XtQTrB5By0UIGXzgNe+TS6y4s3tX+Bg=="],
 
@@ -198,7 +198,7 @@
 
     "@cortexkit/store": ["@cortexkit/store@0.2.3", "", { "dependencies": { "@cortexkit/private-files": "^0.2.0" } }, "sha512-cOCjAhb2rJp9u71xHXTlb2tS67237hHVN5DCB+aVh9S/FSu1UjOj8j/LjTSnVAZYXrNuWWb8eoQghiEcDtNT8g=="],
 
-    "@cortexkit/subc-client": ["@cortexkit/subc-client@0.29.0", "", {}, "sha512-iIKmELnTY9zRS4yQUU1M2cH1jEuOIdEXpvCbt6oaedT3AAXr21oNPyy9gvRFQv1FJt2/qP1e6WtErp1sH4wGgA=="],
+    "@cortexkit/subc-client": ["@cortexkit/subc-client@0.30.0", "", {}, "sha512-0i8PhvvfHc+CHjTJ8X2GlBrHgdaLRCuYdKEGSBrfnvxVuhDifubtxktHIqmu4qdGsLE40uLV0W3kzlfZMxLA6Q=="],
 
     "@earendil-works/chord": ["@earendil-works/chord@1.1.0", "", { "dependencies": { "esbuild": "0.28.2" } }, "sha512-gsHzKfyQ3t0ZIQ3cLBjJ5Vqy1TYnFyruHIV3g3BwmulCDYe5BW4yT9vaJk9QzN6YANILIO75uzuq+Gdxtzz1og=="],
 
