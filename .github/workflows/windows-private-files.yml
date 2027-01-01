@@ -178,7 +178,10 @@ jobs:
             bun install --frozen-lockfile
           }
           if ($LASTEXITCODE) { throw 'Install failed' }
-          bun test test/claustrum/hub.test.ts test/limits/registry-races.test.ts
+          # Each test starts another process and writes private files. On a busy
+          # runner one of them took 5.6 s instead of about 1 s, and none of them
+          # measures time, so they get more than Bun's 5 s.
+          bun test --timeout 20000 test/claustrum/hub.test.ts test/limits/registry-races.test.ts
           if ($LASTEXITCODE) { throw 'Discovery hub tests failed' }
       - name: Lock contention and Windows private IO tests
         if: always()
