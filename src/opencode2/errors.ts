@@ -59,3 +59,17 @@ export class AccountLimitError extends Error {
     this.limit = limit
   }
 }
+
+/**
+ * Thrown by an adapter's `accountHeaders` when the account can't serve until a
+ * person acts, for example because its login needs a new sign-in. Nothing was
+ * sent and no limit was met. The installer asks `chooseAccount` for another
+ * account, and the request fails with this error when there is none or when it
+ * continues a reply that this account has shown.
+ */
+export class AccountUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'AccountUnavailableError'
+  }
+}

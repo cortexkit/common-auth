@@ -96,7 +96,8 @@ export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
   /** Revalidate the held account before dispatch, even if the target is not due. */
   readonly wake?: RetryWake
   /**
-   * Accounts refused by earlier reroutes of this logical request. Absent means
+   * Accounts refused by earlier reroutes of this logical request, and those
+   * whose `accountHeaders` threw `AccountUnavailableError`. Absent means
    * empty. Holds and wakes do not exclude the held account. A snapshot, not a
    * live set; supplied whether or not enforcement is enabled.
    */
@@ -117,6 +118,13 @@ export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
     readonly accountId: string
     readonly limit: LimitSignal
   }
+  /**
+   * Set when the choice is asked again because `accountHeaders` just threw
+   * `AccountUnavailableError` for this account. It is in `excluded`, too, and
+   * returning it ends the request. Every other field is as in the choice before,
+   * without `wake` and `hostAttempt`.
+   */
+  readonly unavailableAccountId?: string
   /**
    * Set while the request continues a reply whose output was already shown: the
    * account that showed it. Any other answer is released and ends the turn, so
@@ -390,7 +398,8 @@ export interface OpenCode2AuthAdapter<
    * model or agent, a user interrupt, a non-shutdown terminal event for a retry
    * that isn't pinned to the account that started producing output, session
    * forgetting/deletion, record eviction or a targeted hold's wake re-check.
-   * A hold releases the refused account's choice.
+   * Also releases any choice whose `accountHeaders` threw
+   * `AccountUnavailableError`. A hold releases the refused account's choice.
    * Called once with the original choose input plus its returned accountId,
    * never for a used choice. Awaited before any later chooseAccount for the
    * same session and kind, but not for other kinds, whose calls may overlap
@@ -415,6 +424,10 @@ export interface OpenCode2AuthAdapter<
    * Throw `AccountLimitError` with an `exhausted` limit when the account turns
    * out to be used up: `chooseAccount` is then asked for another one, even for
    * the continuation of a reply that this account has shown.
+   *
+   * Throw `AccountUnavailableError` when the account can't serve until a person
+   * acts. Its choice is released, and `chooseAccount` is asked for another one,
+   * with `unavailableAccountId`. Each account can do that once per request.
    */
   accountHeaders(
     input: AccountRequest & AdapterHookInput,

@@ -10,6 +10,7 @@ import {
 } from 'bun:test'
 import { hasUnsafeWording } from '../../src/limits/wording.js'
 import {
+  AccountUnavailableError,
   ATTEMPT_HEADER,
   type ChooseAccountInput,
   type ChooseAccountResult,
@@ -138,6 +139,24 @@ async function setup(
     retry,
   }
 }
+
+test('the reply is local when only limited accounts are left after an unavailable one', async () => {
+  const fx = await setup(
+    (input) => (input.unavailableAccountId ? local : 'A'),
+    {
+      accountHeaders: () => {
+        throw new AccountUnavailableError('A needs a sign-in')
+      },
+    },
+  )
+  try {
+    expect((await fx.reply()).response.status).toBe(429)
+    expect(fx.choices).toHaveLength(2)
+    expect(fx.drops.mock.calls.map(([c]) => c.accountId)).toEqual(['A'])
+  } finally {
+    await fx.auth.dispose()
+  }
+})
 
 for (const [retryAfterMs, ms, seconds] of [
   [15, '1000', '1'],

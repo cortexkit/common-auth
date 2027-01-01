@@ -1,7 +1,11 @@
 import type { SessionRetryDecision } from '@opencode/plugin/promise/session'
 import { MAX_TERMINAL_HOLD_MS } from '../limits/hold-bounds.js'
 import { hasVaultHost } from '../util/vault-host.js'
-import { AccountLimitError, OpenCode2AuthError } from './errors.js'
+import {
+  AccountLimitError,
+  AccountUnavailableError,
+  OpenCode2AuthError,
+} from './errors.js'
 import { placeholderSecret } from './integration.js'
 import { watchServerSentEvents } from './sse.js'
 import type {
@@ -876,6 +880,16 @@ async function installAuth<Q, A>(
     }
   }
 
+  const localLimitOf = (choice: ChooseAccountResult) =>
+    choice &&
+    typeof choice === 'object' &&
+    'rateLimited' in choice &&
+    Number.isFinite(choice.rateLimited.retryAfterMs) &&
+    choice.rateLimited.retryAfterMs > 0 &&
+    !hasVaultHost()
+      ? choice.rateLimited
+      : undefined
+
   const selectAttempt = async (
     scope: RequestScope,
     hook: SelectingHook,
@@ -995,15 +1009,7 @@ async function installAuth<Q, A>(
           choice = fallback.route.accountId
       }
       if (disposal) assertActive()
-      const local =
-        choice &&
-        typeof choice === 'object' &&
-        'rateLimited' in choice &&
-        Number.isFinite(choice.rateLimited.retryAfterMs) &&
-        choice.rateLimited.retryAfterMs > 0 &&
-        !hasVaultHost()
-          ? choice.rateLimited
-          : undefined
+      const local = localLimitOf(choice)
       let accountId = typeof choice === 'string' ? choice : undefined
       if (
         (outputRoute &&
@@ -1034,11 +1040,15 @@ async function installAuth<Q, A>(
         },
         request,
         handoff,
+        choiceInput: committed?.input ?? input,
+        recovered: sameRoute ? sameAccount : undefined,
       }
     })
     assertActive()
-    const { local, request } = selected
-    let { input, accountId, recovery, handoff } = selected
+    const { request } = selected
+    let { local, input, accountId, recovery, handoff } = selected
+    // What to release when the account turns out to be unavailable.
+    let { choiceInput, recovered } = selected
     let preparedAccountId = accountId
     let headers: HeaderEdits = {}
     let data: A | undefined
@@ -1073,6 +1083,8 @@ async function installAuth<Q, A>(
             previousAccountId: account,
             rerouteFrom: { accountId: account, limit: error.limit },
           }
+          choiceInput = input
+          recovered = undefined
           const next = await afterChoiceWork(key, async () =>
             trackAdapterWork(() => adapter.chooseAccount(input)),
           )
@@ -1090,6 +1102,49 @@ async function installAuth<Q, A>(
             continue
           }
           throw error
+        }
+        // A shown reply stays on its account, so only a request without a pin
+        // may ask for another one.
+        if (
+          error instanceof AccountUnavailableError &&
+          input.pinnedAccountId === undefined &&
+          !mixed(scope.sessionID)
+        ) {
+          assertActive()
+          const unused = { accountId: account, input: choiceInput }
+          const retry = recovered
+          await inChoiceOrder(key, () =>
+            retry ? releaseSameAccount(retry) : releaseChoice(unused),
+          )
+          assertActive()
+          request.excluded.add(account)
+          const { wake: _wake, hostAttempt: _hostAttempt, ...before } = input
+          input = {
+            ...before,
+            ...exclusions(request),
+            unavailableAccountId: account,
+          }
+          choiceInput = input
+          recovered = undefined
+          recovery = { sameAccountRetry: false, continuesRead: false }
+          const next = await afterChoiceWork(key, async () =>
+            trackAdapterWork(() => adapter.chooseAccount(input)),
+          )
+          assertActive()
+          local = localLimitOf(next)
+          if (local) {
+            preparedAccountId = undefined
+            break
+          }
+          if (typeof next !== 'string') throw error
+          if (request.excluded.has(next) || mixed(scope.sessionID)) {
+            await inChoiceOrder(key, () =>
+              releaseChoice({ accountId: next, input }),
+            )
+            throw error
+          }
+          accountId = preparedAccountId = next
+          continue
         }
         if (!handoff) throw error
         assertActive()

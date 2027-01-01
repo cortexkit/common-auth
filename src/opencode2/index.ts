@@ -1,5 +1,9 @@
 export type { OpenCode2AuthFailureKind } from './errors.js'
-export { AccountLimitError, OpenCode2AuthError } from './errors.js'
+export {
+  AccountLimitError,
+  AccountUnavailableError,
+  OpenCode2AuthError,
+} from './errors.js'
 export {
   ATTEMPT_HEADER,
   applyHeaderEdits,
