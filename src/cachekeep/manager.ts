@@ -5,6 +5,7 @@ import type {
   SessionToolWait,
 } from '../routing-accessor/cache-policy.js'
 import { combineAbortSignals } from '../util/any-signal.js'
+import { type PackedText, packText, unpackBytes } from './compression.js'
 import { type CacheKeepDecision, decideCacheKeep } from './decision.js'
 import { classifyFailure, type Failure } from './failure.js'
 import { type CacheKeepWindow, isWithinCacheKeepWindow } from './window.js'
@@ -33,6 +34,7 @@ export interface CacheKeepProfile {
 export interface CacheKeepTargetView<M> {
   sessionKey: string
   accountId: string | undefined
+  /** Read lazily from the capture; repeated reads may rebuild the text. */
   bodyText: string
   isSubagent: boolean
   meta: M
@@ -92,6 +94,7 @@ export interface CacheKeepAdapter<M> {
   }): Record<string, unknown> | undefined
   /** Per-target TTL, warm cap and idle bound, from the captured request. */
   profile?(input: {
+    /** Read only when the profile needs the captured text. */
     bodyText: string
     isSubagent: boolean
     accountId: string | undefined
@@ -170,19 +173,30 @@ export type CacheKeepTrackResult =
         | 'session-ended'
     }
 
+/** A captured body that its owner keeps in compact form and builds when read. */
+export interface CacheKeepBodySource {
+  /** UTF-8 bytes of the whole text. */
+  readonly bytes: number
+  /** Must give the same text for as long as a target holds the source. */
+  text(): string
+}
+
 export type CacheKeepTrackInput<M> = {
   sessionKey: string
-  bodyText: string
   /** The account that served this request; the one a warm replays on. */
   accountId?: string
   isSubagent?: boolean
-} & (undefined extends M
-  ? {
-      /** Plugin data handed back to the adapter, e.g. replay headers. */ meta?: M
-    }
-  : {
-      /** Plugin data handed back to the adapter, e.g. replay headers. */ meta: M
-    })
+} & (
+  | { bodyText: string; body?: never }
+  | { body: CacheKeepBodySource; bodyText?: never }
+) &
+  (undefined extends M
+    ? {
+        /** Plugin data handed back to the adapter, e.g. replay headers. */ meta?: M
+      }
+    : {
+        /** Plugin data handed back to the adapter, e.g. replay headers. */ meta: M
+      })
 
 export interface CacheKeepTargetStatus {
   sessionKey: string
@@ -214,6 +228,24 @@ export interface CacheKeepStatus {
   targets: CacheKeepTargetStatus[]
 }
 
+interface Capture {
+  body:
+    | { kind: 'text'; text: string }
+    | { kind: 'packed'; packed: PackedText }
+    | { kind: 'source'; source: CacheKeepBodySource }
+}
+
+function readBody({ body }: Capture): string {
+  switch (body.kind) {
+    case 'text':
+      return body.text
+    case 'packed':
+      return unpackBytes(body.packed).toString(body.packed.encoding)
+    case 'source':
+      return body.source.text()
+  }
+}
+
 interface Target<M> {
   plan?: CacheKeepPlan
   planTimer?: ReturnType<typeof setInterval>
@@ -221,7 +253,7 @@ interface Target<M> {
   warmCostSoFar: number
   lastWarmWaitSince?: number
   hasWarmed: boolean
-  bodyText: string
+  capture: Capture
   bodyBytes: number
   accountId: string | undefined
   isSubagent: boolean
@@ -246,6 +278,7 @@ const DEFAULT_MAX_SUBAGENT_IDLE_MS = 30 * 60_000
 const DEFAULT_TICK_INTERVAL_MS = 60_000
 const DEFAULT_MAX_TARGETS = 32
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+const MIN_COMPRESS_BYTES = 16 * 1024
 const DEFAULT_WARM_TIMEOUT_MS = 30_000
 const DEFAULT_BACKOFF_MS = 10 * 60_000
 const TRANSIENT_RETRY_STEP_MS = 20_000
@@ -315,6 +348,13 @@ export class CacheKeepManager<M = undefined> {
   private startedAt: number | null = null
   private totalBytes = 0
   private tickPromise: Promise<void> | null = null
+  private readonly compressionQueue = new Set<string>()
+  private compressionWake: ReturnType<typeof setImmediate> | undefined
+  // An active job that has lost its target is null; undefined means idle.
+  private compressionJob:
+    | { sessionKey: string; target: Target<M> }
+    | null
+    | undefined
   private inFlightWarms = 0
   private readonly queuedWarms = new Map<
     Target<M>,
@@ -371,7 +411,7 @@ export class CacheKeepManager<M = undefined> {
    * Arms the timer.
    */
   track(input: CacheKeepTrackInput<M>): CacheKeepTrackResult {
-    const { sessionKey, bodyText } = input
+    const { sessionKey } = input
     const previous = this.targets.get(sessionKey)
     const plan = this.readPlan(sessionKey)
     if (!plan && previous?.plan) {
@@ -384,7 +424,13 @@ export class CacheKeepManager<M = undefined> {
     }
     this.pruneStale(plan ? sessionKey : undefined)
 
-    const bodyBytes = Buffer.byteLength(bodyText, 'utf8')
+    const body = input.body
+      ? ({ kind: 'source', source: input.body } as const)
+      : ({ kind: 'text', text: input.bodyText } as const)
+    const bodyBytes =
+      body.kind === 'source'
+        ? body.source.bytes
+        : Buffer.byteLength(body.text, 'utf8')
     if (bodyBytes > this.maxBytes) {
       // The new request supersedes the old replay even if it cannot be stored.
       this.drop(sessionKey, 'evicted')
@@ -419,8 +465,11 @@ export class CacheKeepManager<M = undefined> {
 
     const isSubagent = input.isSubagent === true
     const accountId = input.accountId || undefined
+    const capture: Capture = { body }
     const profile = this.adapter.profile?.({
-      bodyText,
+      get bodyText() {
+        return readBody(capture)
+      },
       isSubagent,
       accountId,
       meta: input.meta as M,
@@ -431,7 +480,7 @@ export class CacheKeepManager<M = undefined> {
       plan,
       warmCostSoFar: 0,
       hasWarmed,
-      bodyText,
+      capture,
       bodyBytes,
       accountId,
       isSubagent,
@@ -453,10 +502,57 @@ export class CacheKeepManager<M = undefined> {
     this.targets.set(sessionKey, target)
     this.lastDropReasons.delete(sessionKey)
     this.totalBytes += bodyBytes
+    if (body.kind === 'text' && bodyBytes >= MIN_COMPRESS_BYTES) {
+      this.compressionQueue.add(sessionKey)
+      this.scheduleCompression()
+    }
     this.log?.debug('cachekeep captured target', { sessionKey, accountId })
     this.start()
     if (plan) this.planDecision(sessionKey, target)
     return { tracked: true }
+  }
+
+  private scheduleCompression(): void {
+    if (
+      this.compressionWake ||
+      this.compressionJob !== undefined ||
+      !this.compressionQueue.size
+    )
+      return
+    // Let capture and an already-due warm use the string without waiting for zlib.
+    this.compressionWake = setImmediate(() => {
+      this.compressionWake = undefined
+      const next = this.compressionQueue.values().next()
+      if (next.done) return
+      const sessionKey = next.value
+      this.compressionQueue.delete(sessionKey)
+      const target = this.targets.get(sessionKey)
+      const body = target?.capture.body
+      if (!target || body?.kind !== 'text') return
+
+      this.compressionJob = { sessionKey, target }
+      try {
+        packText(body.text, target.bodyBytes, this.finishCompression)
+      } catch {
+        this.finishCompression(true)
+      }
+    })
+    this.compressionWake.unref()
+  }
+
+  private readonly finishCompression = (
+    failed: boolean,
+    packed?: PackedText,
+  ): void => {
+    const job = this.compressionJob
+    this.compressionJob = undefined
+    this.scheduleCompression()
+    if (!job) return
+    if (packed) job.target.capture.body = { kind: 'packed', packed }
+    else if (failed)
+      this.log?.debug('cachekeep kept uncompressed body (compression failed)', {
+        sessionKey: job.sessionKey,
+      })
   }
 
   /** Forget a session, e.g. when the host deletes it. */
@@ -684,7 +780,9 @@ export class CacheKeepManager<M = undefined> {
     return {
       sessionKey,
       accountId: target.accountId,
-      bodyText: target.bodyText,
+      get bodyText() {
+        return readBody(target.capture)
+      },
       isSubagent: target.isSubagent,
       meta: target.meta,
       warmCount: target.warmCount,
@@ -1219,6 +1317,12 @@ export class CacheKeepManager<M = undefined> {
     this.clearPlanTimer(target)
     this.totalBytes -= target.bodyBytes
     this.targets.delete(sessionKey)
+    this.compressionQueue.delete(sessionKey)
+    if (this.compressionJob?.target === target) this.compressionJob = null
+    if (this.compressionWake && !this.compressionQueue.size) {
+      clearImmediate(this.compressionWake)
+      this.compressionWake = undefined
+    }
     if (reason !== null) {
       this.lastDropReasons.delete(sessionKey)
       this.lastDropReasons.set(sessionKey, reason)

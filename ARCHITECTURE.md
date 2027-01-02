@@ -46,7 +46,7 @@ Paths below are relative to the repository root.
 | `./routing-accessor` | `src/routing-accessor/` | Optional Thalamus routing advice and refusals, plugin reports (results, billing, waits), cache policy and turn notes. |
 | `./catalog-trust` | `src/catalog-trust/` | Before-send check that refuses model requests if the Model Catalog trust file says the catalog was withdrawn, its id differs from the launch id, or the file cannot be checked. |
 | `./certificates` | `src/certificates/` | Finds an HTTPS certificate problem behind a failed request and says what the person can do. |
-| `./cachekeep` | `src/cachekeep/` | The keep-warm scheduler and the cache-policy decision. |
+| `./cachekeep` | `src/cachekeep/` | The keep-warm scheduler, cache-policy decision, and `PackedJsonItems` for growing conversations. Targets keep compact snapshots (background-compressed strings or plugin-supplied body sources) and expose the request text lazily. Byte limits count the uncompressed UTF-8 size. |
 | `./fs` | `src/fs/` | Atomic writes, file locks and leases, Windows owner-only files, a read cache, and the canonical path of a file other processes replace (`canonicalFilePath`). |
 | `./logger`, `./redaction`, `./dump`, `./rpc` | same names | Logging, credential redaction, request dumps, the loopback RPC. |
 
