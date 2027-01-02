@@ -263,6 +263,8 @@ export interface ClaustrumScopedAuthorizeOptions {
    * Set false for background work (keep-warm, quota, priming). On a transient
    * vault `refresh_failed` answer, refuse immediately instead of serving a
    * usable kept receipt or retrying within the vault receipt wait budget.
+   * The same applies while the vault that holds the login is away, but then the
+   * kept receipt stays for the next send.
    * Does not change handling of an unreachable vault.
    */
   refreshRetry?: boolean
@@ -335,8 +337,9 @@ export interface ClaustrumScopedAttempt {
   /**
    * True when this receipt was not freshly served but is the last token kept
    * from an earlier read, used because the vault was unreachable or answered
-   * with a transient `refresh_failed`. A 401 with such a receipt must not be
-   * retried or reported to the vault.
+   * with a transient `refresh_failed`, or because the vault that holds the login
+   * was away. A 401 with such a receipt must not be retried or reported to the
+   * vault.
    */
   readonly fromKeptReceipt?: true
 }
@@ -542,7 +545,20 @@ export const VAULT_RECEIPT_WAIT_MS = 10_000
 /** Longest wait for the listing that confirms a kept receipt before it serves. */
 const KEPT_RECEIPT_LISTING_WAIT_MS = 2_000
 
-const RETRYABLE_REFRESH_CODES: ReadonlySet<string> = new Set(['refresh_failed'])
+/**
+ * The vault has only a reference to the login, and the vault that holds it is
+ * off or receives it now. This says nothing about the login itself.
+ */
+const HOME_AWAY_CODES: ReadonlySet<string> = new Set([
+  'home_unreachable',
+  'home_unavailable',
+  'credential_moving',
+])
+
+const RETRYABLE_REFRESH_CODES: ReadonlySet<string> = new Set([
+  'refresh_failed',
+  ...HOME_AWAY_CODES,
+])
 
 function isRetryableRefreshFailure(
   error: unknown,
@@ -552,6 +568,10 @@ function isRetryableRefreshFailure(
     error.class === 'transient' &&
     RETRYABLE_REFRESH_CODES.has(error.code)
   )
+}
+
+function isHomeAway(error: unknown): boolean {
+  return isRetryableRefreshFailure(error) && HOME_AWAY_CODES.has(error.code)
 }
 
 /** A vault answer that refuses the caller, rather than a passing vault problem. */
@@ -1777,10 +1797,13 @@ export class ClaustrumScopedCustody {
       this.#check(signal)
       if (classifyVaultFailure(error) !== 'unreachable') {
         // A refusal after refresh retries must not drop a concurrently replaced receipt.
+        // A read without retries keeps the receipt while another vault is away. A read
+        // with retries gets here when the listing no longer has the login, so it drops it.
         if (
-          !handlingRefreshFailure ||
-          !isRetryableRefreshFailure(error) ||
-          this.#kept.get(credentialId) === kept
+          handlingRefreshFailure
+            ? !isRetryableRefreshFailure(error) ||
+              this.#kept.get(credentialId) === kept
+            : !isHomeAway(error)
         )
           this.forget(credentialId)
         throw error
