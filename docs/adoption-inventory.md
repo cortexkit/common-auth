@@ -2941,6 +2941,13 @@ cancel the others; when no callers are left the retry stops. A different vault
 answer ends the retry and follows the usual handling. If the budget runs out,
 authorization throws the last refresh error unchanged.
 
+**Logins that another vault holds.** A vault can have only a reference to a
+login. While the vault that holds the login is off or receives it, the answer
+has class `transient` and code `home_unreachable`, `home_unavailable` or
+`credential_moving`. Custody handles these codes like `refresh_failed`, with one
+difference: a call with `refreshRetry: false` is also refused on the first
+answer, but the kept receipt stays for the next send.
+
 **Changed enrollments and replaced records.** A kept receipt is valid only for
 the enrollment token that read it. When custody next reads a different token, it
 drops every receipt of the earlier enrollment, before any of them can serve.
