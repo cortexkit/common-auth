@@ -426,6 +426,25 @@ describe('request dumps', () => {
     expect(meta.diff.currentBytes).toBe(dumped.length)
   })
 
+  test('compares with the folder, not with a copy held in memory', async () => {
+    const d = dumper()
+    const send = async (input: string) => {
+      const bodyText = JSON.stringify({ input })
+      return (await d.dump({ session: 'ses', channel: 'http', bodyText }))!
+    }
+    const diffOf = async (result: Awaited<ReturnType<typeof send>>) =>
+      (await readJson(result.files.metadata.split('/').pop()!)).diff
+    const first = await send('one')
+    const second = await send('two')
+    await rm(second.files.body)
+    // The last body is gone, so the newest one that is left counts.
+    const third = await send('one')
+    expect((await diffOf(third)).changed).toBe(false)
+    await rm(first.files.body)
+    await rm(third.files.body)
+    expect(await diffOf(await send('one'))).toBeNull()
+  })
+
   test('setEnabled switches dumps at runtime without recreating the dumper', async () => {
     const d = createDumper({ dir: dumpDir })
     expect(d.isEnabled()).toBe(false)

@@ -195,7 +195,7 @@ export interface Dumper {
   sweep(protectedPaths?: readonly string[]): Promise<DumpSweepResult>
 }
 
-const PREVIOUS_BODY_LIMIT = 100
+const PREVIOUS_DUMP_LIMIT = 100
 const UNKNOWN_SESSION = 'session-unknown'
 const DEFAULT_SWEEP_INTERVAL_MS = 5 * 60 * 1000
 const DEFAULT_SWEEP_MIN_AGE_MS = 60 * 1000
@@ -519,11 +519,12 @@ export function createDumper(options: DumpOptions): Dumper {
   })
   const schemaKeys = new Set(options.schemaKeys ?? ['tools'])
   /**
-   * Last dumped (redacted) body per baseline key, in memory for this process.
-   * A key missing here, on its first dump or after eviction, is looked up on
-   * disk.
+   * The body file of the last dump per baseline key in this process. Only the
+   * path is kept: bodies are whole conversations of megabytes, and the next
+   * dump can read the file. A key missing here, on its first dump or after
+   * eviction, is looked up in the folder.
    */
-  const previousBodies = new Map<string, string>()
+  const previousDumps = new Map<string, string>()
 
   const resolveDir = () =>
     typeof options.dir === 'function' ? options.dir() : options.dir
@@ -585,7 +586,7 @@ export function createDumper(options: DumpOptions): Dumper {
 
   /**
    * The newest earlier dump of this baseline key, read back from the dump
-   * directory. The in-memory baseline dies with the process, and the first
+   * directory. The remembered path dies with the process, and the first
    * request after a restart is the one most likely to break the prompt cache,
    * so it is the one whose diff matters most. Reading the dumps themselves
    * needs no extra state, and clearing the directory clears the baseline with
@@ -633,15 +634,15 @@ export function createDumper(options: DumpOptions): Dumper {
     return undefined
   }
 
-  function remember(key: string, text: string): void {
-    if (!previousBodies.has(key)) {
-      while (previousBodies.size >= PREVIOUS_BODY_LIMIT) {
-        const oldest = previousBodies.keys().next().value
+  function remember(key: string, bodyFile: string): void {
+    if (!previousDumps.has(key)) {
+      while (previousDumps.size >= PREVIOUS_DUMP_LIMIT) {
+        const oldest = previousDumps.keys().next().value
         if (oldest === undefined) break
-        previousBodies.delete(oldest)
+        previousDumps.delete(oldest)
       }
     }
-    previousBodies.set(key, text)
+    previousDumps.set(key, bodyFile)
   }
 
   async function dump(input: DumpInput): Promise<DumpResult | undefined> {
@@ -681,7 +682,14 @@ export function createDumper(options: DumpOptions): Dumper {
         await chmod(dir, 0o700)
       }
 
-      let previous = previousBodies.get(memoryKey)
+      const previousFile = previousDumps.get(memoryKey)
+      // The size cap can have removed it; then the folder is searched.
+      let previous =
+        previousFile === undefined
+          ? undefined
+          : await readPrivateText(previousFile, windowsPrivateFiles).catch(
+              () => undefined,
+            )
       let baselineSource: 'memory' | 'disk' | undefined =
         previous === undefined ? undefined : 'memory'
       if (previous === undefined) {
@@ -755,7 +763,7 @@ export function createDumper(options: DumpOptions): Dumper {
         if (options.cleanupFailedDumps) await removeGroup(writes, settled)
         throw failed.reason
       }
-      remember(memoryKey, body.text)
+      remember(memoryKey, files.body)
       report(log, 'debug', 'dumped request', {
         id,
         session: shortSession(session),
