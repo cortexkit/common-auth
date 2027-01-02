@@ -1053,12 +1053,15 @@ describe('scoped credential refresh failure', () => {
       const { custody, client } = fixture({}, clock())
       const fresh = await custody.authorize(identity)
       client.getScoped = failAway(code)
-      for (let send = 0; send < 2; send++)
+      // The listing of the first send names the login; the one of the second fails.
+      for (const list of [client.listScoped, failAway(code)]) {
+        client.listScoped = list
         expect(await custody.authorize(identity)).toMatchObject({
           fromKeptReceipt: true,
           accessToken: fresh.accessToken,
           recordVersion: 7,
         })
+      }
       client.getScoped = async () => refreshed
       const attempt = await custody.authorize(identity)
       expect(attempt.fromKeptReceipt).toBeUndefined()
@@ -1120,8 +1123,9 @@ describe('scoped credential refresh failure', () => {
         await expect(custody.authorize(identity)).rejects.toMatchObject({
           code,
         })
-        // Even without an answer from the next listing, nothing old may serve.
-        client.listScoped = () => new Promise(() => {})
+        // No receipt is left, so the next send has nothing to check in a listing.
+        const list = mock(() => new Promise<never>(() => {}))
+        client.listScoped = list
         const pending = custody.authorize(identity)
         await timers.waitForArmed(250)
         client.getScoped = async () => refreshed
@@ -1129,6 +1133,7 @@ describe('scoped credential refresh failure', () => {
         const attempt = await pending
         expect(attempt.fromKeptReceipt).toBeUndefined()
         expect(attempt.accessToken).toBe('refreshed-access')
+        expect(list).not.toHaveBeenCalled()
         custody.close()
       },
     )
