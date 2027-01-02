@@ -218,6 +218,7 @@ for (const transport of ['http', 'ws'] as const) {
         rerouteFrom: { accountId: 'A', limit: { exhausted: true } },
       })
       expect(t.choices[1]).not.toHaveProperty('pinnedAccountId')
+      expect(t.choices[1]?.choiceId).not.toBe(t.choices[0]?.choiceId)
       await t.cut(next.request)
       expect(await t.lost(4)).toEqual({ retry: true, delay: 37 })
       expect((await t.send()).account).toBe('B')

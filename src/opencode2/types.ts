@@ -91,6 +91,13 @@ interface AdapterHookContext {
 export interface ChooseAccountInput extends RequestScope, AdapterHookInput {
   /** The retry hook's advance choice (which may hold), or a request's own choice. */
   readonly phase: 'retry' | 'request'
+  /**
+   * Names this one call, and differs for every call of an installation.
+   * `dropChoice` gets the same value, so an adapter that reserved something for
+   * the choice knows which of several open ones is released. The installer
+   * always sets it; it is optional only for code that builds this input itself.
+   */
+  readonly choiceId?: string
   /** Next-attempt label (first retry is 2); also carried by a consumed hold's wake. */
   readonly hostAttempt?: number
   /** Revalidate the held account before dispatch, even if the target is not due. */

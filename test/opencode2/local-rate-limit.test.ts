@@ -432,6 +432,7 @@ for (const [label, choose] of [
         kind: scope.kind,
         phase: 'retry',
         signal: expect.any(AbortSignal),
+        choiceId: expect.any(String),
         hostAttempt: 2,
         localLimit: local.rateLimited,
       })

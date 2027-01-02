@@ -82,6 +82,7 @@ async function setup(options: { maxRecords?: number } = {}) {
 
 const retryInput: ChooseAccountInput = {
   signal: expect.any(AbortSignal),
+  choiceId: expect.any(String),
   // Retry choices carry the hostAttempt from the host's retry draft.
   hostAttempt: 1,
   providerID: PROVIDER,
@@ -136,6 +137,7 @@ describe('committed retry choice', () => {
     expect(s.choices).toEqual([
       {
         signal: expect.any(AbortSignal),
+        choiceId: expect.any(String),
         providerID: PROVIDER,
         modelID: 'mock-model',
         sessionID: 'ses_1',
@@ -146,6 +148,7 @@ describe('committed retry choice', () => {
       retryInput,
       {
         signal: expect.any(AbortSignal),
+        choiceId: expect.any(String),
         providerID: PROVIDER,
         modelID: 'mock-model',
         sessionID: 'ses_1',
@@ -201,6 +204,7 @@ describe('committed retry choice', () => {
       expect(s.choices).toHaveLength(3)
       expect(s.choices[2]).toEqual({
         signal: expect.any(AbortSignal),
+        choiceId: expect.any(String),
         providerID: PROVIDER,
         modelID: scope.model.id,
         sessionID: 'ses_1',

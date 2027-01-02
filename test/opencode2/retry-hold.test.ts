@@ -107,6 +107,7 @@ async function setup(gated = false) {
 
 const expectedDrop: ChooseAccountInput & { accountId: string } = {
   signal: expect.any(AbortSignal),
+  choiceId: expect.any(String),
   // Retry choices carry the hostAttempt from the host's retry draft.
   hostAttempt: 1,
   sessionID: 'ses_1',

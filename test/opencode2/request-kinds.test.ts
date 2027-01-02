@@ -141,6 +141,7 @@ async function setup() {
     plan,
     choosing,
     recovering,
+    chooseAccount,
     dropChoice,
     dropSameAccountRetry,
     retries,
@@ -156,6 +157,29 @@ async function setup() {
 }
 
 describe('request kinds of one session', () => {
+  test('a released choice carries the id of the call that made it', async () => {
+    await using t = await setup()
+    for (const kind of ['primary', 'title'] as const) {
+      await t.fail(kind)
+      expect((await t.retry(kind)).decision).toEqual(reroute)
+    }
+    const inputs = t.chooseAccount.mock.calls.map(([input]) => input)
+    expect(new Set(inputs.map(({ choiceId }) => choiceId)).size).toBe(4)
+    // The main task now asks with another model, so its kept choice goes back.
+    await t.host.fire('model.request', {
+      ...scope('primary'),
+      model: { ...scope('primary').model, id: 'mock-other' },
+      headers: {},
+    })
+    const made = inputs.find(
+      ({ kind, phase }) => kind === 'primary' && phase === 'retry',
+    )
+    expect(made?.choiceId).toBeString()
+    expect(t.dropChoice.mock.calls.map(([input]) => input.choiceId)).toEqual([
+      made?.choiceId,
+    ])
+  })
+
   for (const [waiting, other] of [
     ['primary', 'title'],
     ['compaction', 'primary'],

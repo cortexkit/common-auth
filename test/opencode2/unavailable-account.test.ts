@@ -108,6 +108,11 @@ test('an unavailable account is released and another one serves the request', as
     for (const choice of t.choices)
       expect(choice).not.toHaveProperty('rerouteFrom')
     // Each account is handed back with the question that chose it.
+    const ids = t.choices.map(({ choiceId }) => choiceId)
+    expect(new Set(ids).size).toBe(3)
+    expect(t.dropChoice.mock.calls.map(([c]) => c.choiceId)).toEqual(
+      ids.slice(0, 2) as string[],
+    )
     expect(
       t.dropChoice.mock.calls.map(([c]) => [c.accountId, c.excluded]),
     ).toEqual([

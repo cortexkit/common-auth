@@ -431,6 +431,8 @@ async function installAuth<Q, A>(
     Set<(payload: never) => void | Promise<void>>
   >()
   let seq = 0
+  let choiceSeq = 0
+  const newChoiceId = () => `choice-${++choiceSeq}`
   let attemptOrder = 0
   /** Only active hook calls are held; forgetting never leaves a session tombstone. */
   const inFlight = new Map<
@@ -969,6 +971,7 @@ async function installAuth<Q, A>(
         ...scope,
         signal,
         phase: 'request',
+        choiceId: newChoiceId(),
         ...exclusions(request),
         ...(previousAccountId === undefined ? {} : { previousAccountId }),
         ...(retried?.rerouteFrom ? { rerouteFrom: retried.rerouteFrom } : {}),
@@ -1081,6 +1084,7 @@ async function installAuth<Q, A>(
             phase: 'request',
             ...exclusions(request),
             previousAccountId: account,
+            choiceId: newChoiceId(),
             rerouteFrom: { accountId: account, limit: error.limit },
           }
           choiceInput = input
@@ -1122,6 +1126,7 @@ async function installAuth<Q, A>(
           input = {
             ...before,
             ...exclusions(request),
+            choiceId: newChoiceId(),
             unavailableAccountId: account,
           }
           choiceInput = input
@@ -2285,6 +2290,7 @@ async function installAuth<Q, A>(
                   ...rec.scope,
                   signal: abort.signal,
                   phase: 'retry',
+                  choiceId: newChoiceId(),
                   ...exclusions(rec.request),
                   hostAttempt: draft.attempt,
                   ...(local
