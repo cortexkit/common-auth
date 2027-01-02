@@ -957,6 +957,11 @@ describe('scoped credential refresh failure', () => {
       undefined,
     ],
     [
+      'home_unreachable',
+      { code: 'home_unreachable', class: 'permanent' },
+      undefined,
+    ],
+    [
       'refresh_failed',
       { code: 'refresh_failed', class: 'transient' },
       { refreshRetry: false },
@@ -1030,6 +1035,103 @@ describe('scoped credential refresh failure', () => {
   const failTransport = async () => {
     throw new ClaustrumUnreachableError()
   }
+
+  // The vault has only a reference to the login. The vault that holds it is off,
+  // or receives it now.
+  const awayCodes = [
+    'home_unreachable',
+    'home_unavailable',
+    'credential_moving',
+  ]
+  const failAway = (code: string) => async () => {
+    throw new ClaustrumCredentialError(code, 'transient', 'retry')
+  }
+
+  test.each(awayCodes)(
+    '%s serves the kept receipt until the other vault answers again',
+    async (code) => {
+      const { custody, client } = fixture({}, clock())
+      const fresh = await custody.authorize(identity)
+      client.getScoped = failAway(code)
+      for (let send = 0; send < 2; send++)
+        expect(await custody.authorize(identity)).toMatchObject({
+          fromKeptReceipt: true,
+          accessToken: fresh.accessToken,
+          recordVersion: 7,
+        })
+      client.getScoped = async () => refreshed
+      const attempt = await custody.authorize(identity)
+      expect(attempt.fromKeptReceipt).toBeUndefined()
+      expect(attempt.recordVersion).toBe(8)
+      custody.close()
+    },
+  )
+
+  test.each(awayCodes)(
+    '%s without a kept receipt retries within the receipt budget',
+    async (code) => {
+      const timers = clock()
+      const { custody, client } = fixture({ getScoped: failAway(code) }, timers)
+      const pending = custody.authorize(identity)
+      await timers.waitForArmed(250)
+      client.getScoped = async () => refreshed
+      await timers.fireAfterArmed(250)
+      expect((await pending).recordVersion).toBe(8)
+      custody.close()
+    },
+  )
+
+  test.each(awayCodes)(
+    '%s refuses a background read at once and keeps the receipt',
+    async (code) => {
+      const timers = clock()
+      const { custody, client } = fixture({}, timers)
+      await custody.authorize(identity)
+      client.getScoped = failAway(code)
+      await expect(
+        custody.authorize(identity, undefined, 'vault', {
+          refreshRetry: false,
+        }),
+      ).rejects.toMatchObject({ code })
+      expect(timers.pending()).toEqual([])
+      expect((await custody.authorize(identity)).fromKeptReceipt).toBe(true)
+      custody.close()
+    },
+  )
+
+  const departed: [string, ReturnType<typeof inventoryRow>[]][] = [
+    ['gone', []],
+    ['not active', [inventoryRow({ state: 'needs_reauth' })]],
+    ['another account', [inventoryRow({ accountId: 'other-account' })]],
+  ]
+  for (const code of awayCodes)
+    test.each(departed)(
+      `${code} drops the receipt of a login that the listing shows as %s`,
+      async (_, rows) => {
+        const timers = clock()
+        const { custody, client } = fixture({}, timers)
+        await custody.authorize(identity)
+        client.getScoped = failAway(code)
+        client.listScoped = async () => ({
+          rows,
+          view: 'view-2',
+          ...unknownGrants,
+        })
+        await expect(custody.authorize(identity)).rejects.toMatchObject({
+          code,
+        })
+        // Even without an answer from the next listing, nothing old may serve.
+        client.listScoped = () => new Promise(() => {})
+        const pending = custody.authorize(identity)
+        await timers.waitForArmed(250)
+        client.getScoped = async () => refreshed
+        await timers.fireAfterArmed(250)
+        const attempt = await pending
+        expect(attempt.fromKeptReceipt).toBeUndefined()
+        expect(attempt.accessToken).toBe('refreshed-access')
+        custody.close()
+      },
+    )
 
   test.each(['refresh_failed', 'unreachable', 'known outage'])(
     'does not serve a receipt of an earlier enrollment (%s)',
