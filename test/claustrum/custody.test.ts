@@ -700,6 +700,164 @@ describe('scoped custody dispatch authorization', () => {
   })
 })
 
+describe('scoped credential moving', () => {
+  const moving = new ClaustrumCredentialError(
+    'credential_moving',
+    'transient',
+    'retry',
+  )
+  const request = {
+    credentialId: identity.credentialId,
+    enrollmentToken: '01'.repeat(32),
+  }
+  // Without retries, the refusal itself reaches the caller.
+  const once = { refreshRetry: false }
+  const response = {
+    ...served,
+    material: 'moving-access',
+    recordVersion: 7,
+    expiresAtMs: 121_000,
+  }
+
+  test('serves a moving OAuth token with two minutes left without asking for a minimum again', async () => {
+    const getScoped = mock<ClaustrumScopedClient['getScoped']>(
+      async () => response,
+    )
+    getScoped.mockRejectedValueOnce(moving)
+    const { custody } = fixture({ getScoped }, fakeTimers())
+    const attempt = await custody.authorize(identity)
+    expect(attempt.accessToken).toBe('moving-access')
+    expect(attempt.fromKeptReceipt).toBeUndefined()
+    expect(getScoped.mock.calls).toEqual([
+      [{ ...request, minTtlMs: 300_000 }],
+      [request],
+    ])
+    custody.close()
+  })
+
+  test.each([
+    ['30 seconds left', { expiresAtMs: 31_000 }],
+    ['another account', { accountId: 'other-account' }],
+    ['an invalid record version', { recordVersion: -1 }],
+  ] as const)(
+    'reports the first refusal when the second answer has %s',
+    async (_, fields) => {
+      const getScoped = mock<ClaustrumScopedClient['getScoped']>(async () => ({
+        ...response,
+        ...fields,
+      }))
+      getScoped.mockRejectedValueOnce(moving)
+      const { custody } = fixture({ getScoped }, fakeTimers())
+      await expect(
+        custody.authorize(identity, undefined, 'vault', once),
+      ).rejects.toBe(moving)
+      expect(getScoped).toHaveBeenCalledTimes(2)
+      custody.close()
+    },
+  )
+
+  test('reports the first refusal when the vault refuses both reads', async () => {
+    const getScoped = mock<ClaustrumScopedClient['getScoped']>(async () => {
+      throw new ClaustrumCredentialError('grant_denied', 'permanent', 'gone')
+    })
+    getScoped.mockRejectedValueOnce(moving)
+    const { custody } = fixture({ getScoped }, fakeTimers())
+    await expect(
+      custody.authorize(identity, undefined, 'vault', once),
+    ).rejects.toBe(moving)
+    expect(getScoped).toHaveBeenCalledTimes(2)
+    custody.close()
+  })
+
+  test('a cancellation between the two reads stops the second ask', async () => {
+    const cancel = new AbortController()
+    const reason = new Error('caller cancelled')
+    const getScoped = mock<ClaustrumScopedClient['getScoped']>(async () => {
+      throw moving
+    })
+    const { custody } = fixture(
+      { getScoped },
+      {
+        ...fakeTimers(),
+        onFirstAnswer: () => cancel.abort(reason),
+      },
+    )
+    await expect(custody.authorize(identity, cancel.signal)).rejects.toBe(
+      reason,
+    )
+    expect(getScoped).toHaveBeenCalledTimes(1)
+    custody.close()
+  })
+
+  test('the second ask uses only the remaining deadline and surfaces the outage', async () => {
+    let now = 1_000
+    const timers = fakeTimers()
+    const second = deferred<typeof response>()
+    const started = deferred<void>()
+    const getScoped = mock<ClaustrumScopedClient['getScoped']>(async () => {
+      started.resolve()
+      return second.promise
+    })
+    getScoped.mockImplementationOnce(async () => {
+      now += 2_000
+      throw moving
+    })
+    const { custody } = fixture({ getScoped }, { ...timers, now: () => now })
+    const pending = custody.authorize(identity)
+    await started.promise
+    expect(timers.pending()).toEqual([8_000])
+    now += 8_000
+    timers.fire(8_000)
+    await expect(pending).rejects.toBeInstanceOf(ClaustrumUnreachableError)
+    expect(getScoped).toHaveBeenCalledTimes(2)
+    custody.close()
+    second.resolve(response)
+  })
+
+  test.each([
+    [
+      'another transient code',
+      new ClaustrumCredentialError('vault_locked', 'transient', 'retry'),
+      identity,
+    ],
+    [
+      'a permanent moving refusal',
+      new ClaustrumCredentialError('credential_moving', 'permanent', 'gone'),
+      identity,
+    ],
+    [
+      'an API key',
+      moving,
+      { credentialId: 'apikey:test', credentialType: 'api_key' },
+    ],
+  ] as const)(
+    'does not retry %s without a minimum',
+    async (_, refusal, binding) => {
+      const getScoped = mock<ClaustrumScopedClient['getScoped']>(async () => {
+        throw refusal
+      })
+      const { custody } = fixture({ getScoped }, fakeTimers())
+      await expect(
+        custody.authorize(binding, undefined, 'vault', once),
+      ).rejects.toBe(refusal)
+      expect(getScoped).toHaveBeenCalledTimes(1)
+      custody.close()
+    },
+  )
+
+  test('keeps the five-minute expiry check for the first answer', async () => {
+    const getScoped = mock<ClaustrumScopedClient['getScoped']>(
+      async () => response,
+    )
+    const { custody } = fixture({ getScoped }, fakeTimers())
+    await expect(custody.authorize(identity)).rejects.toMatchObject({
+      kind: 'insufficient-validity',
+    })
+    expect(getScoped).toHaveBeenCalledTimes(1)
+    custody.close()
+  })
+})
+
 describe('scoped credential refresh failure', () => {
   function refreshFailure() {
     return new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
@@ -1024,11 +1182,18 @@ describe('scoped credential refresh failure', () => {
     },
   )
 
-  const listing = (recordVersion: number) => async () => ({
-    rows: [inventoryRow({ recordVersion })],
-    view: 'view-1',
-    ...unknownGrants,
-  })
+  const listing =
+    (
+      recordVersion: number,
+      metadata: Parameters<typeof inventoryRow>[0] & {
+        incarnation?: string
+      } = {},
+    ) =>
+    async () => ({
+      rows: [inventoryRow({ recordVersion, ...metadata })],
+      view: 'view-1',
+      ...unknownGrants,
+    })
   const failRefresh = async () => {
     throw refreshFailure()
   }
@@ -1120,8 +1285,6 @@ describe('scoped credential refresh failure', () => {
         await expect(custody.authorize(identity)).rejects.toMatchObject({
           code,
         })
-        // Even without an answer from the next listing, nothing old may serve.
-        client.listScoped = () => new Promise(() => {})
         const pending = custody.authorize(identity)
         await timers.waitForArmed(250)
         client.getScoped = async () => refreshed
@@ -1263,6 +1426,154 @@ describe('scoped credential refresh failure', () => {
       fromKeptReceipt: true,
       recordVersion: 8,
     })
+  })
+
+  test('refresh_failed serves the kept OAuth receipt after a renewal of the same incarnation', async () => {
+    const timers = clock()
+    const { custody, client, logs } = fixture(
+      { listScoped: listing(7, { incarnation: 'test-login-1' }) },
+      {
+        ...timers,
+        sameAccount: (recorded, observed) => `${recorded}@org` === observed,
+      },
+    )
+    await custody.discover()
+    const fresh = await custody.authorize(identity)
+    client.listScoped = listing(8, {
+      incarnation: 'test-login-1',
+      accountId: 'account-1@org',
+    })
+    await custody.discover()
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    // Let a superseded receipt reach the retry instead of making a broken
+    // fallback test hang waiting for the clock.
+    try {
+      const first = await Promise.race([pending, timers.waitForArmed(250)])
+      expect(first).toMatchObject({ fromKeptReceipt: true, recordVersion: 7 })
+      expect(first?.accessToken).toBe(fresh.accessToken)
+      expect(first).not.toHaveProperty('incarnation')
+      expect(JSON.stringify(logs.records)).not.toContain('test-login-1')
+    } finally {
+      custody.close()
+    }
+  })
+
+  test.each([
+    ['a changed incarnation', 8, { incarnation: 'test-login-2' }],
+    [
+      'a changed incarnation at the same version',
+      7,
+      { incarnation: 'test-login-2' },
+    ],
+    ['no incarnation', 8, {}],
+    ['an empty incarnation', 8, { incarnation: '' }],
+    ['no account', 8, { incarnation: 'test-login-1', accountId: undefined }],
+    [
+      'another account',
+      8,
+      { incarnation: 'test-login-1', accountId: 'other-account' },
+    ],
+    [
+      'a throwing comparison',
+      8,
+      { incarnation: 'test-login-1', accountId: 'account-1@org' },
+    ],
+  ] as const)(
+    'does not keep serving after a list shows %s',
+    async (_, version, metadata) => {
+      const timers = clock()
+      const { custody, client } = fixture(
+        { listScoped: listing(7, { incarnation: 'test-login-1' }) },
+        {
+          ...timers,
+          sameAccount: (_recorded, observed) => {
+            if (observed === 'account-1@org')
+              throw new Error('comparison failed')
+            return false
+          },
+        },
+      )
+      await custody.discover()
+      await custody.authorize(identity)
+      client.listScoped = listing(version, metadata)
+      await custody.discover()
+      // Returning to the original listing must not revive the receipt.
+      client.listScoped = listing(7, { incarnation: 'test-login-1' })
+      await custody.discover()
+      client.getScoped = failRefresh
+      const pending = custody.authorize(identity)
+      await timers.waitForArmed(250)
+      await timers.fireAfterArmed(10_000)
+      await expect(pending).rejects.toMatchObject({ code: 'refresh_failed' })
+      custody.close()
+    },
+  )
+
+  test.each([
+    ['same', 8, 'test-login-1'],
+    ['changed', 6, 'test-login-2'],
+  ] as const)(
+    'a list arriving during the OAuth read shows the %s incarnation',
+    async (kind, version, incarnation) => {
+      const timers = clock()
+      const read = deferred<typeof refreshed>()
+      const started = deferred<void>()
+      const { custody, client } = fixture(
+        {
+          listScoped: listing(7, { incarnation: 'test-login-1' }),
+          getScoped: async () => {
+            started.resolve()
+            return read.promise
+          },
+        },
+        timers,
+      )
+      await custody.discover()
+      const first = custody.authorize(identity)
+      await started.promise
+      client.listScoped = listing(version, { incarnation })
+      await custody.discover()
+      if (kind === 'changed') {
+        client.listScoped = listing(8, { incarnation: 'test-login-1' })
+        await custody.discover()
+      }
+      read.resolve({ ...refreshed, recordVersion: 7 })
+      expect((await first).fromKeptReceipt).toBeUndefined()
+
+      client.getScoped = failRefresh
+      const pending = custody.authorize(identity)
+      if (kind === 'same') {
+        expect(await pending).toMatchObject({
+          fromKeptReceipt: true,
+          recordVersion: 7,
+        })
+      } else {
+        await timers.waitForArmed(250)
+        await timers.fireAfterArmed(10_000)
+        await expect(pending).rejects.toMatchObject({ code: 'refresh_failed' })
+      }
+      custody.close()
+    },
+  )
+
+  test('a list from another enrollment cannot identify an OAuth renewal', async () => {
+    const timers = clock()
+    const { custody, client, rotate } = fixture(
+      { listScoped: listing(7, { incarnation: 'test-login-1' }) },
+      timers,
+    )
+    await custody.discover()
+    rotate()
+    await custody.authorize(identity)
+    client.listScoped = listing(8, { incarnation: 'test-login-1' })
+    await custody.discover()
+    client.getScoped = failRefresh
+    const pending = custody.authorize(identity)
+    await timers.waitForArmed(250)
+    await timers.fireAfterArmed(10_000)
+    await expect(pending).rejects.toMatchObject({ code: 'refresh_failed' })
+    custody.close()
   })
 
   test('refresh_failed throws after the retry budget when the receipt is superseded', async () => {
@@ -1446,15 +1757,19 @@ describe('scoped credential refresh failure', () => {
       const key = {
         credentialId: 'apikey:test',
         credentialType: 'api_key' as const,
+        accountIdentity: identity.accountIdentity,
       }
       const keyRead = (material: string, recordVersion: number) => ({
         credentialId: key.credentialId,
+        accountId: key.accountIdentity,
         material,
         recordVersion,
         expiresAtMs: null,
       })
       const oldRead = deferred<ReturnType<typeof keyRead>>()
       const readStarted = deferred<void>()
+      let listedVersion = 7
+      const incarnation = { incarnation: 'test-key-1' }
       const { custody, client } = fixture(
         {
           getScoped: async () => {
@@ -1465,10 +1780,11 @@ describe('scoped credential refresh failure', () => {
             rows: [
               inventoryRow({
                 id: key.credentialId,
-                accountId: undefined,
+                accountId: key.accountIdentity,
                 credentialType: 'api_key',
                 refreshAdapter: undefined,
-                recordVersion: 8,
+                recordVersion: listedVersion,
+                ...incarnation,
               }),
             ],
             view: 'view-1',
@@ -1477,6 +1793,8 @@ describe('scoped credential refresh failure', () => {
         },
         { ...timers, family: { ...family, apiKeys: true } },
       )
+      await custody.discover()
+      listedVersion = 8
       const first = custody.authorize(key)
       await readStarted.promise
       if (lateRead) await custody.discover()

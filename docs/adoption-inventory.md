@@ -2923,9 +2923,13 @@ unless a listing already answered after this send's vault read began. Concurrent
 sends share that listing. It commits no roster and does not replace the host's
 own discovery. The outcome decides what happens to the receipt:
 
-- *Same record version:* the receipt serves (`fromKeptReceipt: true`).
-- *Newer record version:* the receipt does not serve. Authorization retries as
-  if there were no kept receipt.
+- *Same or older record version, with no known change of login:* the receipt
+  can serve (`fromKeptReceipt: true`).
+- *Newer record version:* for OAuth, the receipt can still serve if both
+  incarnations are known and equal and the listed account matches the receipt.
+  Otherwise authorization retries as if there were no kept receipt.
+- *Different known OAuth incarnation:* the receipt does not serve, even if the
+  listed version is not newer.
 - *Credential no longer listed, listed for another account, or not active:* the
   receipt is dropped and authorization throws the refresh error. An account
   that `sameAccount` accepts as another spelling is not another account.
@@ -2948,20 +2952,29 @@ has class `transient` and code `home_unreachable`, `home_unavailable` or
 difference: a call with `refreshRetry: false` is also refused on the first
 answer, but the kept receipt stays for the next send.
 
+**OAuth logins moving between vaults.** The first read still asks for five
+minutes of validity. After a transient `credential_moving` refusal, custody asks
+once more without a minimum, using the same cancellation signal and deadline.
+It accepts a fully validated reply with at least 60 seconds left. A refused
+or invalid second answer leaves the first refusal in place; cancellation and
+transport failures follow their usual paths.
+
 **Changed enrollments and replaced records.** A kept receipt is valid only for
 the enrollment token that read it. When custody next reads a different token, it
 drops every receipt of the earlier enrollment, before any of them can serve.
 Every listing also compares record versions. For an API key, a newer listed
-version means another key, so the receipt is dropped at once. For OAuth it can
-also be an ordinary refresh, so the receipt is only marked superseded: it can
+version means another key, so the receipt is dropped at once. For OAuth, the
+incarnation from the last list before the read under the same enrollment stays
+in memory only. An unchanged known incarnation and matching listed account let
+custody recognize a version increase as a renewal. A different known incarnation
+or a newer version without that evidence marks the receipt superseded. It can
 still serve while the vault is unreachable, within its usual limits, but never
-after `refresh_failed`. The next successful read replaces it. A listing with the
-same or an older version changes nothing. During an outage, custody cannot know
-about a replacement that no listing has shown yet: the listing's `view` leaves
-out record versions, so replacing a record for the same account sends no watch
-notice, and custody learns of it from the next vault read or listing (every five
-minutes while a watch is open, every `pollIntervalMs`, 5 s by default, without
-one).
+after `refresh_failed`. No later list clears that mark; a successful read can
+replace the receipt. During an outage, custody cannot know about a replacement
+that no listing has shown yet: the listing's `view` leaves out record versions,
+so a version change alone sends no watch notice. Custody learns of it from the
+next vault read or listing (every five minutes while a watch is open, every
+`pollIntervalMs`, 5 s by default, without one).
 
 For **keep-warm, quota polling and priming**, pass `refreshRetry: false` to
 `consumer.authorize(routeId, signal, { refreshRetry: false })` or

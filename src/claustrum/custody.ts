@@ -43,6 +43,7 @@ import {
 type ScopedRow = Omit<ScopedInventoryRow, 'authMethod' | 'condition'> & {
   readonly authMethod?: string
   readonly condition?: { readonly reason: string; readonly sinceMs: number }
+  readonly incarnation?: string
 }
 
 type ScopedInventory = Omit<
@@ -354,9 +355,8 @@ interface KeptReceipt {
   readonly routeId: string
   since: number | null
   /**
-   * A listing showed a newer version of this OAuth record. That may be an
-   * ordinary refresh or a replacement, so the receipt serves only while the
-   * vault is unreachable, never when the vault answers.
+   * A listing showed a possible replacement for this OAuth login. The
+   * receipt can still serve during an outage, but not after a refresh refusal.
    */
   superseded: boolean
 }
@@ -366,6 +366,15 @@ interface ReceiptProvenance {
   readonly token: string
   /** How many listings custody had applied when the read was sent. */
   readonly listing: number
+  readonly incarnation?: string
+}
+
+interface ListedVersion {
+  readonly recordVersion: number
+  readonly listing: number
+  readonly enrollment?: number
+  readonly accountIdentity?: string
+  readonly incarnation?: string
 }
 
 /** The last listing the vault answered. */
@@ -721,11 +730,16 @@ interface ListedRowFacts {
   readonly recordVersion: number
   readonly accountIdentity?: string
   readonly personId?: string
-  readonly facts: NonNullable<ClaustrumScopedAttempt['rowFacts']>
+  readonly incarnation?: string
+  readonly facts: ClaustrumScopedAttempt['rowFacts']
+}
+
+function knownIncarnation(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
 /**
- * A frozen copy of what the one row listed for `credentialId` says, with the
+ * A snapshot of what the one row listed for `credentialId` says, with the
  * record it said it about. Rows are read only when a receipt is requested, not
  * while listing, because discovery for a `ClaustrumFamily` must not depend on
  * `providerIds`. These facts only describe a send, so a row that cannot be
@@ -750,12 +764,12 @@ function listedRowFacts(
         }),
       ...(typeof authMethod === 'string' && authMethod && { authMethod }),
     }
-    if (Object.keys(facts).length === 0) return undefined
     return {
       recordVersion: row.recordVersion,
       accountIdentity: row.accountId?.trim() ? row.accountId : undefined,
       personId: personIdOf(row),
-      facts: Object.freeze(facts),
+      incarnation: knownIncarnation(row.incarnation),
+      facts: Object.keys(facts).length > 0 ? Object.freeze(facts) : undefined,
     }
   } catch {
     return undefined
@@ -779,7 +793,8 @@ function factsOfServedRecord(
   },
   sameAccount: SameAccount | undefined,
 ): ClaustrumScopedAttempt['rowFacts'] {
-  if (!listed || listed.recordVersion > served.recordVersion) return undefined
+  if (!listed?.facts || listed.recordVersion > served.recordVersion)
+    return undefined
   const sameVersion = listed.recordVersion === served.recordVersion
   const { accountIdentity, personId } = listed
   // One version is one record, so there a missing name is no contradiction.
@@ -904,12 +919,12 @@ export class ClaustrumScopedCustody {
   readonly #keptAttempts = new WeakMap<ClaustrumScopedAttempt, string>()
   /** The enrollment token of the last completed token read. */
   #enrollmentToken?: string
+  #enrollmentGeneration = 0
   #listings = 0
   /** The newest version listed per credential, and the last listing to show it. */
-  readonly #listedVersions = new Map<
-    string,
-    { readonly recordVersion: number; readonly listing: number }
-  >()
+  readonly #listedVersions = new Map<string, ListedVersion>()
+  /** The latest listings of up to two distinct incarnations per credential. */
+  readonly #listedIncarnations = new Map<string, readonly ListedVersion[]>()
   #lastListing?: AppliedListing
   /** One listing shared by the sends that must confirm a kept receipt. */
   #keptListing?: { readonly done: Promise<void>; readonly until: number }
@@ -1170,23 +1185,47 @@ export class ClaustrumScopedCustody {
   #useEnrollment(token: string): string {
     if (token !== this.#enrollmentToken) {
       this.#enrollmentToken = token
+      this.#enrollmentGeneration++
+      this.#listedIncarnations.clear()
       for (const [id, { attempt }] of this.#kept)
         if (this.#provenance.get(attempt)?.token !== token) this.forget(id)
     }
     return token
   }
 
-  /** Compare listed versions with the kept receipts and with reads in flight. */
-  #applyListedVersions(rows: readonly ScopedRow[]): number {
+  /** Compare listed records with the kept receipts and with reads in flight. */
+  #applyListedVersions(rows: readonly ScopedRow[], token: string): number {
     const listing = ++this.#listings
-    for (const { id, recordVersion } of rows) {
+    const enrollment =
+      token === this.#enrollmentToken ? this.#enrollmentGeneration : undefined
+    for (const row of rows) {
+      const { id, recordVersion, accountId } = row
       if (!Number.isSafeInteger(recordVersion)) continue
-      const listed = this.#listedVersions.get(id)
+      const incarnation = knownIncarnation(row.incarnation)
+      const listed: ListedVersion = {
+        recordVersion,
+        listing,
+        enrollment,
+        incarnation,
+        accountIdentity:
+          typeof accountId === 'string' && accountId.trim()
+            ? accountId
+            : undefined,
+      }
+      const previous = this.#listedVersions.get(id)
       // Listings can answer out of order; an older one must not hide a newer.
-      if (!listed || recordVersion >= listed.recordVersion)
-        this.#listedVersions.set(id, { recordVersion, listing })
+      if (!previous || recordVersion >= previous.recordVersion)
+        this.#listedVersions.set(id, listed)
+      if (incarnation !== undefined && enrollment !== undefined) {
+        // A replacement may have a lower version. Remember the most recent
+        // other incarnation even if a later listing repeats the original one.
+        const other = this.#listedIncarnations
+          .get(id)
+          ?.find((row) => row.incarnation !== incarnation)
+        this.#listedIncarnations.set(id, other ? [listed, other] : [listed])
+      }
       const kept = this.#kept.get(id)
-      if (!kept || recordVersion <= kept.attempt.recordVersion) continue
+      if (!kept || !this.#supersedes(listed, kept.attempt)) continue
       // API keys are never refreshed, so a newer version is another key.
       if (kept.attempt.credentialType === 'api_key') this.forget(id)
       else {
@@ -1198,18 +1237,57 @@ export class ClaustrumScopedCustody {
   }
 
   /**
-   * Whether a listing that arrived after this read was sent shows a newer
-   * version. A read sent after the listing is newer evidence than the listing.
+   * Whether a listing that arrived after this read was sent shows a possible
+   * replacement. A read sent after the listing is newer evidence.
    */
   #supersededDuringRead(attempt: ClaustrumScopedAttempt): boolean {
     const listed = this.#listedVersions.get(attempt.credentialId)
     const read = this.#provenance.get(attempt)
-    return (
-      listed !== undefined &&
-      read !== undefined &&
+    if (!read) return false
+    if (
+      listed &&
       listed.listing > read.listing &&
-      listed.recordVersion > attempt.recordVersion
+      this.#supersedes(listed, attempt)
     )
+      return true
+    return (
+      attempt.credentialType === 'oauth' &&
+      read.token === this.#enrollmentToken &&
+      read.incarnation !== undefined &&
+      (this.#listedIncarnations
+        .get(attempt.credentialId)
+        ?.some(
+          (candidate) =>
+            candidate.listing > read.listing &&
+            candidate.incarnation !== read.incarnation,
+        ) ??
+        false)
+    )
+  }
+
+  #supersedes(listed: ListedVersion, attempt: ClaustrumScopedAttempt): boolean {
+    const newer = listed.recordVersion > attempt.recordVersion
+    const read = this.#provenance.get(attempt)
+    if (
+      attempt.credentialType !== 'oauth' ||
+      listed.enrollment !== this.#enrollmentGeneration ||
+      !read ||
+      read.token !== this.#enrollmentToken ||
+      read.incarnation === undefined ||
+      listed.incarnation === undefined
+    )
+      return newer
+    if (listed.incarnation !== read.incarnation) return true
+    if (!newer || listed.accountIdentity === undefined) return newer
+    try {
+      return !accountIdentityMatches(
+        attempt.accountIdentity,
+        listed.accountIdentity,
+        this.#sameAccount,
+      )
+    } catch {
+      return newer
+    }
   }
 
   /**
@@ -1434,7 +1512,7 @@ export class ClaustrumScopedCustody {
           phase: 'list scoped end',
         })
     }
-    const listing = this.#applyListedVersions(inventory.rows)
+    const listing = this.#applyListedVersions(inventory.rows, token)
     const { rows } = inventory
     this.#lastListing = { listing, token, rows }
     const decodeFailures = inventoryDecodeFailures(inventory)
@@ -2153,16 +2231,71 @@ export class ClaustrumScopedCustody {
       this.#lastListing?.token === token
         ? listedRowFacts(this.#lastListing.rows, credentialId)
         : undefined
-    const served = await this.#call(
-      () =>
-        this.#client.getScoped({
-          credentialId,
-          enrollmentToken: token,
-          ...(credentialType === 'oauth' && { minTtlMs: SERVING_MARGIN_MS }),
-        }),
-      signal,
-      { deadline },
-    )
+    const get = (minTtlMs?: number) =>
+      this.#call(
+        () =>
+          this.#client.getScoped({
+            credentialId,
+            enrollmentToken: token,
+            ...(minTtlMs !== undefined && { minTtlMs }),
+          }),
+        signal,
+        { deadline },
+      )
+    let served: Awaited<ReturnType<ClaustrumScopedClient['getScoped']>>
+    let moving: ClaustrumCredentialError | undefined
+    try {
+      served = await get(
+        credentialType === 'oauth' ? SERVING_MARGIN_MS : undefined,
+      )
+    } catch (error) {
+      if (
+        credentialType !== 'oauth' ||
+        !(error instanceof ClaustrumCredentialError) ||
+        error.code !== 'credential_moving' ||
+        error.class !== 'transient'
+      )
+        throw error
+      this.#check(signal)
+      if (deadline !== undefined && this.#now() >= deadline) throw error
+      // The vault cannot renew a login in transit, but may still have a usable token.
+      moving = error
+      try {
+        served = await get()
+      } catch (failure) {
+        this.#check(signal)
+        if (failure instanceof ClaustrumUnreachableError) throw failure
+        throw moving
+      }
+    }
+    try {
+      const attempt = this.#checkedAttempt(
+        { credentialId, credentialType, accountIdentity },
+        served,
+        listed,
+        moving ? KEPT_RECEIPT_MARGIN_MS : SERVING_MARGIN_MS,
+      )
+      this.#provenance.set(attempt, {
+        token,
+        listing,
+        incarnation: listed?.incarnation,
+      })
+      return attempt
+    } catch (error) {
+      if (moving) {
+        this.#check(signal)
+        throw moving
+      }
+      throw error
+    }
+  }
+
+  #checkedAttempt(
+    { credentialId, credentialType, accountIdentity }: ClaustrumScopedIdentity,
+    served: Awaited<ReturnType<ClaustrumScopedClient['getScoped']>>,
+    listed: ListedRowFacts | undefined,
+    margin: number,
+  ): ClaustrumScopedAttempt {
     // Older clients may omit the descriptor. Keep the older decoder's
     // refusal for schemes the dispatch path does not support.
     const { auth } = served as typeof served & { auth?: { scheme: unknown } }
@@ -2187,8 +2320,7 @@ export class ClaustrumScopedCustody {
       served.recordVersion < 0 ||
       (expiresAtMs === null && credentialType === 'oauth') ||
       (expiresAtMs !== null &&
-        (!Number.isFinite(expiresAtMs) ||
-          expiresAtMs - this.#now() < SERVING_MARGIN_MS))
+        (!Number.isFinite(expiresAtMs) || expiresAtMs - this.#now() < margin))
     ) {
       throw new ClaustrumConsumerError(
         'insufficient-validity',
@@ -2262,7 +2394,7 @@ export class ClaustrumScopedCustody {
       },
       this.#sameAccount,
     )
-    const attempt = Object.freeze(
+    return Object.freeze(
       Object.defineProperty(
         {
           credentialId,
@@ -2295,8 +2427,6 @@ export class ClaustrumScopedCustody {
         { value: accessToken, enumerable: false },
       ),
     ) as ClaustrumScopedAttempt
-    this.#provenance.set(attempt, { token, listing })
-    return attempt
   }
 
   /**
